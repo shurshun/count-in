@@ -82,7 +82,7 @@
   <section id="s2">
     <h2>Tap tempo</h2>
     <ul>
-      <li>Tap Tempo loops the selected passage. Each press of Space plays a click over the song.</li>
+      <li>Tap Tempo loops the selected passage. The click joins after two beats without a tap.</li>
       <li>Tap Space along with the beat, at least three times. The taps are timed by the computer clock, so the tempo is right to a tenth of a BPM.</li>
       <li>Stop, and two beats after your last tap the song carries on with a click at the tapped tempo and phase. You hear at once whether it matches the song.</li>
       <li>If the click drifts from the song, tap again. A gap of more than two seconds starts over.</li>
@@ -93,7 +93,7 @@
     <h2>Count-in</h2>
     <ul>
       <li>“Even” clicks on every beat. “Build-up” switches to eighths over the second half of the last bar and gets louder with every hit. MIDI takes the pattern from your file.</li>
-      <li>“Click through the whole song” carries the click on after the count-in, on every beat to the end of the song. The click sound and volume are set under the checkbox, and pause fill is not needed then.</li>
+      <li>“Click through the whole song” starts the metronome after the count-in. With pause fill enabled, the pause click takes over inside each pause.</li>
       <li>The count-in lasts one or two bars; the meter is 4/4, 3/4 or 6/8.</li>
       <li>Count-in and metronome have separate sounds and levels. By default they use sticks and closed hi-hat respectively, both at 0 dB.</li>
       <li>“Count-in bar when starting mid-song” adds a bar of clicks before the point where playback starts and before each new loop pass. It never reaches the saved file.</li>
@@ -118,9 +118,12 @@
   <section id="s5">
     <h2>Loop and speed trainer</h2>
     <ul>
-      <li>Drag across bars with ⇧ or along the ruler under the waveform and choose Play in a Loop. The selected bars repeat while the loop is on.</li>
+      <li>Drag the waveform with the left mouse button to select a beat-aligned range. Hold Option/Alt during the drag for free selection. Escape clears the selection.</li>
+      <li>Hold the pointer near an edge to scroll as you select. Select to End of Song (Shift+End) selects from the playhead to the end of the recording.</li>
+      <li>Enter selection bounds in seconds or as bar:beat. Use the actions menu to zoom in, export the selection with a count-in, or audition a cut join.</li>
+      <li>Choose “Save Named Loop” to give the loop a name and a speed. Switch between saved loops using the Loops menu.</li>
       <li>The L key and the loop button under the waveform turn it on and off.</li>
-      <li>Speed Trainer in the Playback menu adds 5% of speed every two laps until it reaches 100%. Slow the song down, turn the loop on and play along.</li>
+      <li>The speed trainer adds 5 percentage points every two laps. Slow parts of the loop gradually reach 100%.</li>
     </ul>
   </section>
   <section id="s6">
@@ -135,8 +138,9 @@
   <section id="s7">
     <h2>Section markers</h2>
     <ul>
-      <li>The M key adds a section marker at the playhead and asks for its name, such as Verse or Solo.</li>
-      <li>Keys 1–9 jump to the first nine markers.</li>
+      <li>Click + Marker or press M to add a marker at the playhead. Enter a name such as Verse or Solo.</li>
+      <li>Import Guitar Pro loads section names along with tempo and time signatures.</li>
+      <li>Click a section name in the overview to jump to its start. Keys 1–9 jump to the first nine markers.</li>
       <li>A right-click on a marker's name on the ruler renames or removes it.</li>
       <li>In a multitrack the markers go into the tempo map tempo.mid, and the DAW shows them on its ruler.</li>
     </ul>
@@ -144,10 +148,10 @@
   <section id="s8">
     <h2>Pauses</h2>
     <ul>
-      <li>A pause is a run of bars that are quiet once the removed instruments are gone. A hi-hat plays on every beat in it. The stick count-in plays only at the start of the song.</li>
+      <li>A pause can play a hi-hat fill and end with a count-in in the next section’s tempo and meter.</li>
       <li>With “Fill pauses with hi-hat” on, the app finds pauses by itself in the track without the parts you turned down. “Silence threshold” gets fitted to it automatically; move it and the pauses rebuild. Turning a part back on keeps the pauses.</li>
-      <li>Pause edges drag along the bars. The current pause is brighter.</li>
-      <li>The + button in “Pause fill” makes a pause of the bar under the playhead. For several bars, drag across them with ⇧ or along the ruler and choose Make a Hi-Hat Pause.</li>
+      <li>Pause edges snap to beats. Hold Option/Alt to drag freely. The current pause is brighter.</li>
+      <li>The + button in “Pause fill” makes a pause of the bar under the playhead. For several bars, drag across the waveform and choose Make a Hi-Hat Pause.</li>
       <li>The cross in its header, the − button in “Pause fill” or a right-click removes a pause.</li>
       <li>A click on a pause header opens its own tempo and meter.</li>
       <li>“Build-up at the end of a pause” turns the last bar of a pause into a lead-in to the entry, like the build-up count-in.</li>
