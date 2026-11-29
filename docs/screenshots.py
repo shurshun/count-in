@@ -101,7 +101,6 @@ def run(song: Path, lang: str, tmp: Path) -> None:
 
     # Each run starts from a song nobody has opened, with the settings of a fresh install
     songs.folder = lambda: tmp / f"songs-light{sfx}"
-    gui.cloud_key = lambda: False
 
     w = gui.Window()
     w.models_warm = True
@@ -120,6 +119,9 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             if change is not None and change < track.t0 + 6:
                 w._set_map(gui.tempo.edit_span(track.sections, change, track.duration, track.duration,
                                                bpm=round(track.bpm + 6), meter="3/4", grid=track.bars))
+            names = ("Вступление", "Куплет", "Припев") if lang == "ru" else ("Intro", "Verse", "Chorus")
+            starts = (track.t0, track.duration * .28, track.duration * .61)
+            w._set_markers(list(zip(starts, names)))
             w.vocals.setValue(gui.MUTE)
             w.guitar.setValue(gui.MUTE)
             w._set_speed(80)  # the speed control shows a slowed song, as in the promo
@@ -142,7 +144,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
                 w.zone_timer.stop()
                 app.processEvents()
                 w.grab().save(str(OUT / f"main-light-{name}{sfx}.png"))
-            widgets = (w.lane, w.style_seg, w.click_voice, w.fill, w.guitar, w.speed_l, w.vocals)
+            widgets = (w.lane, w.style_seg, w.click_voice, w.fill, w.guitar, w.speed_l, w.vocals, w.import_gp_b)
             centers = [widget.mapTo(w, widget.rect().center()) for widget in widgets]
             centers[0] = w.lane.mapTo(w, w.lane._badge(0)[0].center().toPoint())
             marker = w.wave.mapTo(w, QPoint(round(w.wave.x_of(w.current.t0)), 24))

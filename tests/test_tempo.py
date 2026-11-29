@@ -97,12 +97,13 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
     QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path))
     app.setOrganizationName("Count-In tests")
     app.setApplicationName("Tempo memory")
-    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs-tempo-dev")
     legacy = tmp_path / "songs" / "song.json"
     legacy.parent.mkdir()
     legacy.write_text(json.dumps({"bpm": 120, "t0": 1, "speed": 85, "meter": "4/4", "bpm_manual": True,
                                   "zones": [{"first": 2, "last": 3, "beats": 3, "manual": True}],
                                   "dismissed": [1], "fill": False, "loop": [7., 9.], "markers": [[7., "verse"]]}))
+    old_contents = legacy.read_bytes()
     w = gui.Window()
     try:
         beats, downs = np.arange(1, 21, .5), np.arange(1, 21, 2.)
@@ -128,6 +129,7 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
         assert t.sections[1].shift == pytest.approx(.137)
         assert zones.bounds(t.bars, t.zones[0]) == pytest.approx((5., 9.))
         assert (w.speed, w.loop, t.markers, t.dismissed_times) == (85, (7., 9.), [(7., "verse")], [(3., 5.)])
+        assert legacy.read_bytes() == old_contents
     finally:
         w.close()
         app.setOrganizationName(org)

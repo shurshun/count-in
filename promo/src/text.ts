@@ -11,7 +11,7 @@ export const COPY: Record<Lang, {
 }> = {
   en: {
     shot: "screenshots/main-light-en.png",
-    size: [2626, 2002],
+    size: [2626, 2098],
     syllables: ["Ev", "ery ", "song ", "de", "serves ", "a ", "Count-", "In"],
     tagline: "Free for macOS and Windows · works offline",
     first: { text: "A count-in for every song", accent: "every song" },
@@ -20,7 +20,7 @@ export const COPY: Record<Lang, {
       { bars: 0, text: "Count-In" },
       { bars: 1, text: "Tempo by section", accent: "Tempo" },
       { bars: 2, text: "Finds the “one”", accent: "“one”" },
-      { bars: 3, text: "Clicks on the exact sample", accent: "exact" },
+      { bars: 3, text: "Import Guitar Pro", accent: "Guitar Pro" },
       { bars: 4, text: "Your count-in pattern", accent: "count-in" },
       { bars: 5, text: "Hi-hat fills the pauses", accent: "Hi-hat" },
       { at: "guitar", text: "Guitar out", accent: "out" },
@@ -31,7 +31,7 @@ export const COPY: Record<Lang, {
   },
   ru: {
     shot: "screenshots/main-light.png",
-    size: [2668, 2002],
+    size: [2668, 2098],
     syllables: ["У ", "каж", "дой ", "пес", "ни ", "свой ", "от", "счёт"],
     tagline: "Бесплатно для macOS и Windows · работает без интернета",
     first: { text: "Отсчёт перед любой песней", accent: "любой песней" },
@@ -40,7 +40,7 @@ export const COPY: Record<Lang, {
       { bars: 0, text: "Count-In" },
       { bars: 1, text: "Темп по участкам", accent: "Темп" },
       { bars: 2, text: "Находит «раз»", accent: "«раз»" },
-      { bars: 3, text: "Клики точно в сэмпл", accent: "точно" },
+      { bars: 3, text: "Импорт Guitar Pro", accent: "Guitar Pro" },
       { bars: 4, text: "Свой рисунок отсчёта", accent: "рисунок" },
       { bars: 5, text: "Хай-хэт в паузах — сам", accent: "Хай-хэт" },
       { at: "guitar", text: "Без гитары", accent: "гитары" },
