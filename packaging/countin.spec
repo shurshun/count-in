@@ -25,9 +25,11 @@ datas.append((str(root / "LICENSE"), "."))
 
 # Package metadata carries the version the update check compares against.
 datas += copy_metadata("countin")
+datas += copy_metadata("pyguitarpro")  # carries the legacy Guitar Pro reader's license
 
 a = Analysis([str(root / "packaging" / f) for f in ("countin_app.py", "countin_cli.py")],
              pathex=[str(root / "src")], datas=datas,
+             module_collection_mode={"guitarpro": "py"},  # keep the LGPL reader as replaceable source
              excludes=["tkinter", "matplotlib", "IPython"])
 pyz = PYZ(a.pure)
 

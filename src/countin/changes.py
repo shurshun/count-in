@@ -8,6 +8,36 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.0", "2026-11-30", [
+        ("**Guitar Pro import.** Bring in tempo, time signatures and section names. Align the score to the audio "
+         "by its first bar and, optionally, a second bar near the end.",
+         "**Импорт Guitar Pro.** Перенесите темп, размеры и названия частей. Привяжите табулатуру к аудио по "
+         "первому такту и при желании уточните привязку вторым тактом ближе к концу."),
+        ("**Section markers.** Add a marker with + Marker or M. Click a section name on the overview waveform "
+         "to jump to its start. Select several tempo sections to merge them from the context menu.",
+         "**Метки частей.** Добавьте метку кнопкой «+ Метка» или клавишей M. Щёлкните по названию на мини-волне "
+         "для перехода к началу части. Несколько участков темпотрека можно объединить через контекстное меню."),
+        ("**Selection and editing.** Drag on the waveform to select by beat, with scrolling at the edges. "
+         "Option/Alt frees the snap, Esc clears the range and Shift+End selects to the end. Enter exact bounds, "
+         "trim or cut audio, preview a cut, or export a selection with a count-in.",
+         "**Выделение и монтаж.** Потяните по волне для выделения по долям с прокруткой у краёв. "
+         "Option/Alt отключает привязку, Esc снимает выделение, Shift+End выделяет до конца. "
+         "Границы можно ввести вручную, звук подрезать или вырезать, стык прослушать, а фрагмент сохранить с отсчётом."),
+        ("**Practice passages.** Set a different playback speed for a passage or save a named loop with its speed. "
+         "In looped Tap Tempo, Space records taps silently, the automatic click starts after two beats, "
+         "and ÷2 and ×2 adjust the measured tempo.",
+         "**Репетиция фрагментов.** Задайте отдельную скорость участку или сохраните именованную петлю со скоростью. "
+         "В Tap Tempo пробел беззвучно отмечает долю, автоматический клик вступает через две доли, "
+         "а ÷2 и ×2 меняют измеренный темп."),
+        ("**Pauses and count-ins.** Move pause edges by beat and delete a pause from the waveform. "
+         "Give pauses their own click settings and use the end of a pause for a count-in in the next section's tempo and meter.",
+         "**Паузы и отсчёт.** Двигайте края пауз по долям и удаляйте паузы прямо на волне. "
+         "Для пауз есть свои настройки клика, а в конце можно добавить отсчёт в темпе и размере следующего участка."),
+        ("**Playback and updates.** Pause, seek and press Play to reuse prepared audio when it covers the new position. "
+         "Open existing audio downloads from File. Choose an update channel in Settings.",
+         "**Воспроизведение и обновления.** После паузы и перемотки Play использует готовое аудио, если "
+         "новая позиция в него входит. Скачанные файлы можно открыть из меню «Файл», канал обновлений выбрать в настройках."),
+    ]),
     ("0.11.0", "2026-11-22", [
         ("**Editable tempo track.** Review automatically detected sections, then click the BPM and meter badge "
          "to edit a section. Changes, grid offsets and hi-hat fills are saved with the song.",
