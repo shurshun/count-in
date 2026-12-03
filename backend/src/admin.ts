@@ -91,7 +91,7 @@ function errorCell(e: string | null): string {
 
 function jobsTable(rows: any[], withUser: boolean): string {
   if (!rows.length) return `<p class="muted">Разделений нет.</p>`;
-  const head = `<tr><th>Когда (UTC)</th>${withUser ? "<th>Ключ</th>" : ""}<th>Статус</th><th>Трек</th><th class="num">Длительность</th>
+  const head = `<tr><th>Когда (UTC)</th>${withUser ? "<th>Ключ</th>" : ""}<th>Статус</th><th>Трек</th><th>Версия приложения</th><th class="num">Длительность</th>
     <th class="num">Файл</th><th class="num">Ожидание</th><th class="num">GPU</th><th>Окна</th><th>Ошибка</th></tr>`;
   const body = rows.map((j) => {
     const [label, cls] = state(j);
@@ -102,6 +102,7 @@ function jobsTable(rows: any[], withUser: boolean): string {
       ${withUser ? `<td><a href="/admin/u/${esc(j.token_hash)}">${esc(j.name)}</a></td>` : ""}
       <td><span class="pill ${cls}">${esc(label)}${esc(progress)}</span></td>
       <td class="wrap">${esc(j.track_title || "—")}</td>
+      <td>${esc(j.app_version ?? "—")}</td>
       <td class="num">${mmss(j.duration_s)}</td>
       <td class="num">${j.input_bytes ? (j.input_bytes / 1e6).toFixed(1) + " МБ" : ""}
         ${j.input_uploaded_at > now() - KEEP_INPUT_S ? `<br><a href="/admin/jobs/${esc(j.id)}/input">Скачать FLAC</a>` : ""}</td>

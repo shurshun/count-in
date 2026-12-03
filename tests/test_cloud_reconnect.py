@@ -1,0 +1,108 @@
+import http.client
+import io
+import json
+import urllib.error
+from collections import Counter
+from email.message import Message
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from countin.core import cloud
+
+
+def response(body, content_type, size=None):
+    result = io.BytesIO(body)
+    result.headers = Message()
+    result.headers["Content-Type"] = content_type
+    result.headers["Content-Length"] = str(len(body) if size is None else size)
+    return result
+
+
+def http_error(request, code):
+    return urllib.error.HTTPError(request.full_url, code, "", None, io.BytesIO(b""))
+
+
+def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
+    monkeypatch.setattr(cloud, "key", lambda: "test-token")
+    ticks = iter(range(1_000))
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(sleep=lambda _seconds: None, monotonic=ticks.__next__))
+    pcm = np.full((64, 2), .125, dtype=np.float32)
+    wav = io.BytesIO()
+    sf.write(wav, pcm, 8000, format="FLAC")
+    flac = wav.getvalue()
+    job_path = "/v1/jobs/test-job"
+    stems = {part: f"{job_path}/stems/{part}.flac" for part in ("guitar", "vocals")}
+    opens = Counter()
+    create_bodies = []
+    uploads = []
+    progress = []
+
+    def open_request(request, _timeout):
+        path = request.selector
+        opens[path] += 1
+        attempt = opens[path]
+        if path == "/v1/jobs":
+            create_bodies.append(json.loads(request.data))
+            if attempt < 3:
+                raise http.client.RemoteDisconnected()
+            result = {"id": "test-job", "status": "uploading", "upload": job_path + "/input"}
+        elif path == job_path + "/input":
+            uploads.append(request.data.read())
+            if attempt == 1:
+                raise BrokenPipeError()
+            result = {"ok": True}
+        elif path == job_path + "/start":
+            if attempt == 1:
+                raise http_error(request, 502)
+            result = {"id": "test-job", "status": "queued"}
+        elif path == job_path:
+            if not opens[job_path + "/start"]:
+                result = {"id": "test-job", "status": "uploading", "input_uploaded": False}
+            elif attempt == 2:
+                raise http_error(request, 503)
+            else:
+                result = {"id": "test-job", "status": "done", "stems": stems}
+        elif path == stems["vocals"] and attempt == 1:
+            return response(flac[:len(flac) // 2], "audio/flac", size=len(flac))
+        else:
+            assert path in stems.values()
+            return response(flac, "audio/flac")
+        return response(json.dumps(result).encode(), "application/json")
+
+    monkeypatch.setattr(cloud, "_open", open_request)
+    parts = cloud.separate(pcm, 8000, "1" * 32, lambda *args: progress.append(args), lambda: False)
+
+    assert len(create_bodies[0]["request_id"]) == 32
+    assert create_bodies == [create_bodies[0]] * 3
+    assert len(uploads) == 2 and uploads[0] == uploads[1]
+    assert opens == {"/v1/jobs": 3, job_path + "/input": 2, job_path + "/start": 2,
+                     job_path: 3, stems["guitar"]: 1, stems["vocals"]: 2}
+    assert set(parts) == {"guitar", "vocals"}
+    for part in parts.values():
+        np.testing.assert_array_equal(part, pcm)
+    assert sum("восстановления соединения" in text or "reconnect" in text for text, _, _ in progress) == 6
+
+
+@pytest.mark.parametrize("code,expected", [(503, cloud.Cancelled), (429, cloud.CloudError)])
+def test_cloud_retry_can_be_cancelled_and_does_not_retry_quota(monkeypatch, code, expected):
+    monkeypatch.setattr(cloud, "key", lambda: "test-token")
+    cancelled = False
+    opens = 0
+
+    def open_request(request, _timeout):
+        nonlocal opens
+        opens += 1
+        raise http_error(request, code)
+
+    def report(_text, _done, _total):
+        nonlocal cancelled
+        cancelled = opens > 0
+
+    monkeypatch.setattr(cloud, "_open", open_request)
+    with pytest.raises(expected):
+        cloud.separate(np.zeros((64, 2)), 8000, "1" * 32, report, lambda: cancelled)
+    assert opens == 1
+    assert cancelled == (code == 503)

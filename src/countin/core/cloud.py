@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from uuid import uuid4
 
 import numpy as np
 
@@ -33,6 +34,10 @@ STEPS = 1000  # progress resolution while files move
 
 class CloudError(Exception):
     """The backend refused or failed; the message is for the user."""
+
+
+class _TemporaryCloudError(CloudError):
+    """A request can be retried without changing the separation job."""
 
 
 class Cancelled(Exception):
@@ -152,9 +157,9 @@ def _socks_connect(proxy: urllib.parse.SplitResult, host: str, port: int, timeou
         if method == 2 and user:
             sock.sendall(bytes([1, len(user)]) + user + bytes([len(password)]) + password)
             if read(2)[1] != 0:
-                raise OSError("SOCKS proxy refused the password")
+                raise CloudError("SOCKS proxy refused the password")
         elif method != 0 or user:
-            raise OSError("SOCKS proxy wants another login method")
+            raise CloudError("SOCKS proxy wants another login method")
         name = host.encode()
         sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
         reply = read(4)
@@ -198,7 +203,7 @@ def _open(req: urllib.request.Request, timeout: float):
     try:
         proxy = _parse_proxy(value)
     except ValueError as exc:
-        raise OSError(str(exc)) from None
+        raise CloudError(str(exc)) from None
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _SocksHandler(proxy, context=_tls())
     ).open(req, timeout=timeout)
@@ -238,6 +243,8 @@ def _call(method: str, path: str, token: str, body: bytes | dict | None = None, 
                 raw += chunk
                 if progress:
                     progress(len(raw), size)
+            if size and len(raw) != size:
+                raise _TemporaryCloudError("incomplete response from the server")
             return bytes(raw)
     except urllib.error.HTTPError as e:
         try:
@@ -245,9 +252,12 @@ def _call(method: str, path: str, token: str, body: bytes | dict | None = None, 
             msg = payload.get("error") or payload.get("detail", "")
         except Exception:
             msg = ""
-        raise CloudError(f"{e.code} {msg}".strip()) from None
-    except OSError as e:
-        raise CloudError(f"no connection to {API}: {e}") from None
+        error = _TemporaryCloudError if e.code in (408, 500, 502, 503, 504) or 520 <= e.code <= 527 else CloudError
+        raise error(f"{e.code} {msg}".strip()) from None
+    except (OSError, http.client.HTTPException) as e:
+        reason = e.reason if isinstance(e, urllib.error.URLError) else e
+        error = CloudError if isinstance(reason, ssl.SSLCertVerificationError) else _TemporaryCloudError
+        raise error(f"no connection to {API}: {e}") from None
 
 
 def me(token: str | None = None) -> dict:
@@ -271,6 +281,17 @@ def _flac(x: np.ndarray, sr: int) -> bytes:
     return buf.getvalue()
 
 
+def _wait(seconds, cancelled):
+    until = time.monotonic() + seconds
+    while True:
+        if cancelled():
+            raise Cancelled
+        left = until - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, .2))
+
+
 def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overlap: int = 4,
              *, track_title: str | None = None) -> dict[str, np.ndarray]:
     """Stems for the whole song, sample-aligned with pcm. report(text, done, total) shows progress;
@@ -284,50 +305,72 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     if not token:
         raise CloudError("no key")
 
+    def progress(text, done, total):
+        if cancelled():
+            raise Cancelled
+        report(text, done, total)
+
+    def request(method, path, body=None, *, transfer=None, recover=None):
+        delay = 1
+        while not cancelled():
+            try:
+                return _call(method, path, token, body, progress=transfer)
+            except _TemporaryCloudError:
+                progress(_("Жду восстановления соединения с сервером"), 0, 0)
+                _wait(delay, cancelled)
+                delay = min(delay * 2, 15)
+                if recover is not None:
+                    current = recover()
+                    if current is not None:
+                        return current
+        raise Cancelled
+
     # Loud masters decode above full scale; the song goes up scaled down, the parts come back scaled up.
     peak = float(np.abs(pcm).max()) if len(pcm) else 0.0
     gain = 1.0 / peak if peak > 1.0 else 1.0
 
-    report(_("Проверка песни на сервере"), 0, 0)
-    payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap}
+    progress(_("Проверка песни на сервере"), 0, 0)
+    payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap, "request_id": uuid4().hex}
     app_version = current_version()
     if app_version != "0":
         payload["app_version"] = app_version
     if track_title:
         payload["track_title"] = track_title
-    job = _call("POST", "/v1/jobs", token, payload)
+    job = request("POST", "/v1/jobs", payload)
+    path = f"/v1/jobs/{job['id']}"
     if job["status"] == "uploading":
-        report(_("Подготовка песни к загрузке"), 0, 0)
-        flac = _flac(pcm * gain, sr)
-        mb = len(flac) / 1e6
-        _call("PUT", job["upload"], token, flac, timeout=600,
-              progress=lambda d, n: report(_("Загрузка песни на сервер, {mb:.0f} МБ", mb=mb), int(d * STEPS / n), STEPS))
-        report(_("Песня загружена, отправляю на обработку"), 0, 0)
-        _call("POST", f"/v1/jobs/{job['id']}/start", token)
-        while True:
-            if cancelled():
-                raise Cancelled
-            time.sleep(POLL_S)
-            job = _call("GET", f"/v1/jobs/{job['id']}", token)
-            if job["status"] == "queued":
-                report(_("В очереди на облачный GPU"), 0, 0)
-            elif job["status"] == "running":
-                p = job.get("progress") or {}
-                report(_("Разделение в облаке"), p.get("done", 0), p.get("total", 0))
-            elif job["status"] == "done":
-                break
-            else:
-                raise CloudError(job.get("error") or job["status"])
-    else:
-        report(_("Дорожки этой песни уже есть на сервере"), 0, 0)
+        if not job.get("input_uploaded"):
+            def check_upload():
+                current = request("GET", path)
+                if current["status"] != "uploading" or current.get("input_uploaded"):
+                    return current
+
+            progress(_("Подготовка песни к загрузке"), 0, 0)
+            flac = _flac(pcm * gain, sr)
+            mb = len(flac) / 1e6
+            request("PUT", job["upload"], flac, recover=check_upload,
+                    transfer=lambda d, n: progress(_("Загрузка песни на сервер, {mb:.0f} МБ", mb=mb),
+                                                   int(d * STEPS / n), STEPS))
+        progress(_("Песня загружена, отправляю на обработку"), 0, 0)
+        job = request("POST", f"{path}/start")
+    elif job["status"] == "done":
+        progress(_("Дорожки этой песни уже есть на сервере"), 0, 0)
+    while job["status"] != "done":
+        if job["status"] == "queued":
+            progress(_("В очереди на облачный GPU"), 0, 0)
+        elif job["status"] == "running":
+            p = job.get("progress") or {}
+            progress(_("Разделение в облаке"), p.get("done", 0), p.get("total", 0))
+        else:
+            raise CloudError(job.get("error") or job["status"])
+        _wait(POLL_S, cancelled)
+        job = request("GET", path)
     out = {}
     names = list(job["stems"])
     for i, name in enumerate(names):
-        if cancelled():
-            raise Cancelled
-        got = _call("GET", job["stems"][name], token, timeout=600,
-                    progress=lambda d, n, i=i: report(_("Скачивание дорожек"), int((i + (d / n if n else 0)) * STEPS / len(names)),
-                                                      STEPS))
+        got = request("GET", job["stems"][name],
+                      transfer=lambda d, n, i=i: progress(_("Скачивание дорожек"),
+                                                          int((i + (d / n if n else 0)) * STEPS / len(names)), STEPS))
         x, _sr = sf.read(io.BytesIO(got), dtype="float32", always_2d=True)
         x = x[: len(pcm)]
         if len(x) < len(pcm):

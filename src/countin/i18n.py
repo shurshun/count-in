@@ -185,6 +185,7 @@ EN = {
     "{v} МБ/с": "{v} MB/s",
     "Облако недоступно, разделяю на этом компьютере": "The cloud is unavailable, separating on this computer",
     "Проверка песни на сервере": "Checking the song on the server",
+    "Жду восстановления соединения с сервером": "Waiting to reconnect to the server",
     "Перекрытие": "Overlap",
     "в облаке": "in the cloud",
     "на этом компьютере": "on this computer",
