@@ -9,7 +9,6 @@ import threading
 import random
 import time
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from html import escape
 from itertools import groupby
 from pathlib import Path
@@ -80,7 +79,7 @@ GREEN = QColor(48, 209, 88)
 
 # What the centred progress card says under its title
 BUSY_WHY = {
-    "analysis": "Ищу темп, доли и первую сильную долю. Обычно это несколько секунд.",
+    "analysis": "Читаю аудио и готовлю сетку темпа.",
     "separation": "Раскладываю песню на гитару, вокал, бас, барабаны и пианино. Трек уже можно слушать и править.",
 }
 
@@ -230,6 +229,7 @@ class Cancelled(Exception):
 class Track:
     path: Path
     analysis: an.Analysis | None = None
+    info: io.AudioInfo | None = field(default=None, kw_only=True)
     bpm: float = 120.0
     bpm_manual: bool = False  # set by the BPM field, ×2/÷2 or Tap; a meter change then keeps it
     t0: float = 0.0
@@ -523,9 +523,12 @@ class Job(QRunnable):
         self.cancelled = threading.Event()
 
     def report(self, text: str, done: int = 0, total: int = 0) -> None:
+        self.check_cancel()
+        self.signals.progress.emit(text, done, total)
+
+    def check_cancel(self) -> None:
         if self.cancelled.is_set():
             raise Cancelled
-        self.signals.progress.emit(text, done, total)
 
     def run(self):
         try:
@@ -549,19 +552,38 @@ class Job(QRunnable):
 def analyze_job(job: Job, track: Track, default_meter="4/4"):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
-    job.report(_("Анализ: {name}", name=track.path.name))
+    job.report(_("Открываю: {name}", name=track.path.name))
     pcm, sr, env = None, 0, None
     try:
-        pcm, info = io.decode(track.path)
+        before = track.path.stat()
+        key = songs.key(track.path, check_cancel=job.check_cancel)
+        pcm, info = io.decode(track.path, check_cancel=job.check_cancel)
+        track.info = info
         sr = info.sr
         track.duration = len(pcm) / sr
-        raw = an.detect(pcm, sr)
-        try:
-            track.analysis = an.analyze(pcm, sr, raw)
-        except an.RhythmError:
-            track.analysis = an.Analysis(raw[0], raw[1], track.bpm, track.t0, 0, 0, 0, 0, manual=True)
-        track.key = songs.key(track.path)
-        track.tonal = an.detect_key(pcm, sr)
+        after = track.path.stat()
+        attrs = ("st_dev", "st_ino", "st_mtime_ns", "st_size")
+        if all(getattr(before, attr) == getattr(after, attr) for attr in attrs):
+            track.key = key
+        cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
+        if cached is not None:
+            track.analysis, track.tonal = cached
+        else:
+            job.report(_("Анализ: {name}", name=track.path.name))
+            raw = an.detect(pcm, sr)
+            job.check_cancel()
+            try:
+                track.analysis = an.analyze(pcm, sr, raw)
+            except an.RhythmError:
+                track.analysis = an.Analysis(raw[0], raw[1], track.bpm, track.t0, 0, 0, 0, 0, manual=True)
+            job.check_cancel()
+            track.tonal = an.detect_key(pcm, sr)
+            if track.key:
+                try:
+                    songs.save_analysis(track.key, sr, len(pcm), track.analysis, track.tonal)
+                except (OSError, TypeError, ValueError):
+                    log.warning("analysis cache not saved", exc_info=True)
+        job.check_cancel()
         track.bars = zn.bars_from(track.analysis.beats, track.analysis.downbeats, track.duration)
         track.ref_db = zn.level_db(pcm)
         track.proposed = tempo.propose(track.analysis.beats, track.analysis.downbeats, track.duration,
@@ -571,6 +593,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4"):
         power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
         track.energy = np.r_[0.0, np.cumsum(power, dtype=float)]
         env = peaks_per_ms(pcm, sr)
+    except Cancelled:
+        raise
     except Exception as e:
         log.exception("analysis of %s failed", track.path)
         track.error = str(e)
@@ -600,14 +624,7 @@ def cloud_overlap() -> int:
     return v if v in cloud.OVERLAPS else 4
 
 
-def stem_key(song: Path) -> str:
-    """Stem cache key; cloud stems of each overlap are kept apart from local ones."""
-    from .core import stemcache
-
-    return stemcache.key(song, cloud_overlap() if cloud_on() else None)
-
-
-def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None) -> dict[str, np.ndarray]:
+def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None) -> tuple[dict[str, np.ndarray], int | None]:
     """Stems from the separation process (core/worker.py), so the interface and the audio keep running. An
     urgent request, a preview excerpt, goes ahead of the whole-song separation. A whole song (song given) goes
     to the cloud when that is on; when the cloud fails, this computer separates it."""
@@ -625,10 +642,11 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             title = tags.get("title", "").strip()
             artist = tags.get("artist", "").strip()
             track_title = " — ".join(filter(None, (artist, title))) if title else song.name
-            st = cloud.separate(pcm, sr, stem_key(song), job.report, job.cancelled.is_set, cloud_overlap(),
+            overlap = cloud_overlap()
+            st = cloud.separate(pcm, sr, stemcache.key(song, overlap), job.report, job.cancelled.is_set, overlap,
                                 track_title=track_title)
             worker.separator().last = (time.monotonic() - began, _("в облаке"))
-            return st
+            return st, overlap
         except cloud.Cancelled:
             raise Cancelled
         except cloud.CloudError as e:
@@ -636,9 +654,10 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             label = _("Облако недоступно, разделяю на этом компьютере")
     job.report(label)
     try:
-        return worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
-                                           only=tuple(p[0] for p in PARTS), urgent=urgent,
-                                           cancelled=job.cancelled.is_set)
+        st = worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
+                                        only=tuple(p[0] for p in PARTS), urgent=urgent,
+                                        cancelled=job.cancelled.is_set)
+        return st, None
     except worker.Cancelled:
         raise Cancelled
 
@@ -662,6 +681,27 @@ class PreviewState:
 
     def source_at(self, seconds: float) -> float:
         return self.clock.source_at(self.origin + seconds) if self.clock else self.start + seconds * self.sound[0]
+
+
+def render_live_clicks(job: Job, track: Track, settings: Settings, state: PreviewState, source, sr: int):
+    base, stems = source
+    click = np.zeros(len(base), dtype=np.float32)
+    clicks = clicks_for(track, settings)
+    points = ((c, c.time - state.origin) for c in edited_clicks(track, settings, state.clock)) if state.clock else (
+        (c, state.seconds_at(c.time)) for c in clicks)
+    for c, seconds in points:
+        job.check_cancel()
+        at = round(seconds * sr)
+        if not 0 <= at < len(click):
+            continue
+        pair = rd.voice_samples(c.voice, sr)
+        x = (pair[0] if c.accent else pair[1]) * c.gain
+        n = min(len(x), len(click) - at)
+        click[at : at + n] += x[:n]
+    job.check_cancel()
+    mixed = base - stems["click"][0]
+    mixed += click[:, None]
+    return (mixed, {**stems, "click": (click[:, None], 0)}), clicks
 
 
 def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, cached, separate: bool,
@@ -692,7 +732,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
         c0, st = cached
         part = {k: v[i0 - c0 : i1 - c0] for k, v in st.items()}
     elif separate and not cloud_on():  # with the cloud the whole song is on its way; the excerpt plays as is
-        part = _stems(job, pcm[i0:i1], sr, _("Разделяю отрывок"), urgent=True)
+        part, _overlap = _stems(job, pcm[i0:i1], sr, _("Разделяю отрывок"), urgent=True)
         new_cache = (i0, part)
 
     job.report(_("Сборка отрывка"))
@@ -758,7 +798,7 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
     pcm, info = io.decode(t.path)
     full, st = None, None
     if s.levels:
-        st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, info.sr, _("{name}: разделение", name=t.path.name), song=t.path)
+        st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, info.sr, _("{name}: разделение", name=t.path.name), song=t.path)[0]
         full = (0, st)
     export_zones(t, pcm, info.sr, st, s)
     if s.levels:
@@ -797,15 +837,13 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         pcm_out = np.stack([r.click, (r.pcm - r.click[:, None]).mean(axis=1)], axis=1)
     if s.normalize:
         pcm_out = rd.normalize(pcm_out, info.sr)
-    if destination:
-        if out.resolve() == t.path.resolve() or (out.exists() and out.samefile(t.path)):
-            raise ValueError(_("Выберите имя, отличное от исходного файла."))
-        with TemporaryDirectory(dir=out.parent, prefix=".count-in-selection-") as tmp:
-            staged = Path(tmp) / out.name
-            io.encode(pcm_out, info, staged, tags_from=t.path)
-            staged.replace(out)
-    else:
-        io.encode(pcm_out, info, out, tags_from=t.path)
+    if out.resolve() == t.path.resolve() or (out.exists() and out.samefile(t.path)):
+        raise ValueError(_("Выберите имя, отличное от исходного файла."))
+    with TemporaryDirectory(dir=out.parent, prefix=".count-in-export-") as tmp:
+        staged = Path(tmp) / out.name
+        io.encode(pcm_out, info, staged, tags_from=t.path)
+        job.report(_("Сохраняю готовый файл"))
+        staged.replace(out)
     return t, out, full, r.clipped
 
 
@@ -826,7 +864,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict):
     pcm, info = io.decode(t.path)
     full, st = None, None
     if what["parts"] or s.levels:
-        st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, info.sr, _("{name}: разделение", name=t.path.name), song=t.path)
+        st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, info.sr, _("{name}: разделение", name=t.path.name), song=t.path)[0]
         full = (0, st)
     export_zones(t, pcm, info.sr, st, s)
     clicks = clicks_for(t, s)
@@ -879,7 +917,7 @@ def warm_models():
 
 def zones_job(job: Job, t: Track, s: Settings, pcm: np.ndarray, sr: int, cached):
     """Separates the whole song when needed and finds the pauses. Returns (track, zones, key, (0, stems))."""
-    st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, sr, _("{name}: поиск пауз", name=t.path.name), song=t.path)
+    st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, sr, _("{name}: поиск пауз", name=t.path.name), song=t.path)[0]
     job.report(_("Поиск пауз"))
     return t, find_zones(t, pcm, sr, st, s), zones_key(s), (0, st)
 
@@ -891,19 +929,21 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int):
 
     names = tuple(p[0] for p in PARTS)
     job.report(_("Разделение на дорожки"))
+    requested_overlap = cloud_overlap() if cloud_on() else None
     try:
-        k = stem_key(t.path)
+        k = stemcache.key(t.path, requested_overlap)
         st = stemcache.load(k, names, len(pcm))
     except Exception:
         log.exception("stem cache unreadable")
         k, st = None, None
     if st is not None:
         return t, (0, st), True
-    st = _stems(job, pcm, sr, _("Разделение на дорожки"), song=t.path)
+    st, actual_overlap = _stems(job, pcm, sr, _("Разделение на дорожки"), song=t.path)
     if k is not None:
         def keep():
             try:
-                stemcache.save(k, st, sr)
+                key = k if actual_overlap == requested_overlap else stemcache.key(t.path, actual_overlap)
+                stemcache.save(key, st, sr)
             except Exception:
                 log.exception("stem cache not written")
 
@@ -946,6 +986,8 @@ class Player:
         self.laps = 0  # times the loop came round
         self.low_latency = False
         self.frames_played = 0
+        self._transport_lock = threading.Lock()
+        self._transport_revision = 0
         self.periodic: tuple[float, float, np.ndarray] | None = None  # first sample, period, hit in unwrapped time
         self.solo: set[str] = set()  # stems played alone; empty plays the whole mix
 
@@ -955,8 +997,10 @@ class Player:
 
         if self.stream is not None and (self.sr, self.src[0].shape[1]) != (sr, base.shape[1]):
             self.stop()
-        self.src, self.sr, self.pos, self.done, self.ticks = (base, stems), sr, max(0, start), False, []
-        self.frames_played = 0
+        with self._transport_lock:
+            self.src, self.sr, self.pos, self.done, self.ticks = (base, stems), sr, max(0, start), False, []
+            self.frames_played = 0
+            self._transport_revision += 1
         if self.stream is not None:
             return
         self.dry = self.bad = 0
@@ -969,13 +1013,26 @@ class Player:
         log.info("audio output: %s", sd.query_devices(kind="output")["name"])
 
         # A large buffer keeps audio smooth while the GUI thread holds the interpreter.
-        self.stream = sd.OutputStream(samplerate=sr, channels=base.shape[1], dtype="float32",
-                                      blocksize=256 if self.low_latency else 2048,
-                                      latency="low" if self.low_latency else "high", callback=self._fill)
+        stream = sd.OutputStream(samplerate=sr, channels=base.shape[1], dtype="float32",
+                                 blocksize=256 if self.low_latency else 2048,
+                                 latency="low" if self.low_latency else "high", callback=self._fill)
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                log.exception("could not close failed audio output")
+            raise
+        self.stream = stream
         Player.streams += 1
-        self.stream.start()
 
-    def _segment(self, base: np.ndarray, stems: dict, a: int, b: int) -> np.ndarray:
+    def seek(self, sample: int, ticks) -> None:
+        with self._transport_lock:
+            self.ticks, self.pos, self.done = ticks, sample, False
+            self._transport_revision += 1
+
+    def _segment(self, base: np.ndarray, stems: dict, a: int, b: int, ticks) -> np.ndarray:
         solo = self.solo & stems.keys()
         x = np.zeros_like(base[a:b]) if solo else base[a:b].copy()
         for k, (st, off) in stems.items():
@@ -988,7 +1045,7 @@ class Player:
                     x[lo - a : hi - a] += (g or 1.0) * st[lo - off : hi - off]
             elif g != 1.0:
                 x[lo - a : hi - a] -= (1.0 - g) * st[lo - off : hi - off]
-        for p, hit in self.ticks:
+        for p, hit in ticks:
             lo, hi = max(a, p), min(b, p + len(hit))
             if lo < hi:
                 x[lo - a : hi - a] += hit[lo - p : hi - p, None]
@@ -997,32 +1054,40 @@ class Player:
     def _fill(self, out, frames, _time, status):
         if status.output_underflow:
             self.dry += 1
-        base, stems = self.src
+        with self._transport_lock:
+            base, stems = self.src
+            pos, done, ticks, loop = self.pos, self.done, self.ticks, self.loop
+            played, revision = self.frames_played, self._transport_revision
+        wraps = 0
         out[:] = 0
         n = 0
-        while n < frames and not self.done:
-            a, lp = self.pos, self.loop
-            end = lp[1] if lp and a < lp[1] else len(base)
-            b = min(a + frames - n, end, len(base))
-            out[n : n + b - a] = self._segment(base, stems, a, b)
-            n += b - a
-            self.pos = b
-            if lp and b == lp[1]:
-                self.pos, self.ticks = lp[0], []
-                self.laps += 1
+        while n < frames and not done:
+            end = loop[1] if loop and pos < loop[1] else len(base)
+            b = min(pos + frames - n, end, len(base))
+            if b > pos:
+                out[n : n + b - pos] = self._segment(base, stems, pos, b, ticks)
+                n += b - pos
+            pos = b
+            if loop and b == loop[1]:
+                pos, ticks = loop[0], []
+                wraps += 1
             elif b >= len(base):
-                self.done = True
+                done = True
         x = out[:n]
         if (pulse := self.periodic) is not None and n:
             first, period, hit = pulse
-            start, end = self.frames_played, self.frames_played + n
+            start, end = played, played + n
             k = max(0, int((start - first - len(hit)) // period + 1))
             while (at := round(first + k * period)) < end:
                 lo, hi = max(at, start), min(at + len(hit), end)
                 if lo < hi:
                     x[lo - start:hi - start] += hit[lo - at:hi - at, None]
                 k += 1
-        self.frames_played += n
+        with self._transport_lock:
+            if revision == self._transport_revision:
+                self.pos, self.done, self.ticks = pos, done, ticks
+                self.laps += wraps
+                self.frames_played = played + n
         x *= self.volume
         if not np.isfinite(x).all():  # one NaN makes Core Audio click and fall silent for the rest of the stream
             self.bad += 1
@@ -1038,8 +1103,15 @@ class Player:
         if s := self.stream:
             self.stream = None
             Player.streams -= 1
-            s.stop()
-            s.close()
+            try:
+                s.stop()
+            except Exception:
+                log.warning("could not stop audio output", exc_info=True)
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    log.warning("could not close audio output", exc_info=True)
             if self.dry or self.bad:
                 log.warning("preview audio ran dry in %d blocks, %d blocks had NaN or inf", self.dry, self.bad)
 
@@ -1343,12 +1415,16 @@ class Overview(QWidget):
         self.grab_dt = None
         self._cache = (None, None)
         self.marker_boxes: list[tuple[QRectF, int, str]] = []
+        self._span_clicks = None
+        self._span_start = 0.0
         self.pressed_marker = None
 
     def _span(self) -> tuple[float, float]:
         w = self.wave
-        lo = min([c.time for c in w.clicks] + [0.0])
-        return lo, max(w.duration, lo + 1.0)
+        if w.clicks is not self._span_clicks:
+            self._span_clicks = w.clicks
+            self._span_start = min(0.0, min((c.time for c in w.clicks), default=0.0))
+        return self._span_start, max(w.duration, self._span_start + 1.0)
 
     def x_of(self, t: float) -> float:
         lo, hi = self._span()
@@ -3074,7 +3150,7 @@ def _cpu_name() -> str:
         try:
             return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
                                   timeout=2).stdout.strip()
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     return platform.processor() or "?"
 
@@ -3099,7 +3175,10 @@ def _ram_gb() -> float:
 
 def log_tail(limit: int = 190 * 1024) -> str:
     try:
-        data = log_path().read_bytes()[-limit:]
+        with log_path().open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - limit))
+            data = stream.read(limit)
     except OSError:
         return ""
     return data.decode("utf-8", "replace").replace(str(Path.home()), "~")  # paths carry the account name
@@ -3551,6 +3630,9 @@ class Window(QMainWindow):
         self.sep_pool.setMaxThreadCount(1)
         self.mix_pool = QThreadPool()  # backing, waveform peaks and pause search (mix_job)
         self.mix_pool.setMaxThreadCount(1)
+        self.click_pool = QThreadPool()
+        self.click_pool.setMaxThreadCount(1)
+        self.click_job: Job | None = None
         self.mix_seq, self.mix_wanted = 0, (None, None, None)
         self.after_sep: list = []  # actions that need the whole-song stems, run when they arrive
         self.player = Player()
@@ -4344,6 +4426,9 @@ class Window(QMainWindow):
         self.saved_loops_menu.aboutToShow.connect(self._show_saved_loops)
         self.saved_loops_b.setMenu(self.saved_loops_menu)
         self.import_gp_b = QPushButton(_("Импорт Guitar Pro…"), objectName="tool", enabled=False, clicked=self._import_guitar_pro)
+        self.reset_tempo_map_b = QPushButton(_("Сбросить темпотрек"), objectName="tool", enabled=False,
+                                             clicked=self._reset_tempo_map)
+        self.reset_tempo_map_b.setToolTip(_("Вернуть автоматические темп, размеры, границы и первую долю."))
         self.add_marker_b = QPushButton(_("+ Метка"), objectName="tool", enabled=False, clicked=self._add_marker)
         self.add_marker_b.setToolTip(_("Добавить метку части в позиции плейхеда (M)"))
         self.selection_time = QLabel(objectName="field")
@@ -4352,6 +4437,7 @@ class Window(QMainWindow):
             edit_tools.addWidget(button)
         edit_tools.addWidget(self.selection_time)
         edit_tools.addStretch()
+        edit_tools.addWidget(self.reset_tempo_map_b)
         edit_tools.addWidget(self.import_gp_b)
         edit_tools.addWidget(self.add_marker_b)
         self.lane = self.wave.lane = TempoLane(self.wave)
@@ -4874,6 +4960,7 @@ class Window(QMainWindow):
         self._stop()
         if self.analysis_job:
             self.analysis_job.cancelled.set()
+        self.analysis_pool.clear()
         if not ensure_assets(self):
             self.status.setText(_("Без моделей трек не разобрать"))
             return
@@ -4889,13 +4976,8 @@ class Window(QMainWindow):
         self.setWindowTitle(path.name)
         self.setWindowFilePath(str(path))  # the file's icon in the macOS title bar
         self.subtitle.setText("")
-        self.detector.setText(_("Анализ…"))
-        self.show_busy(_("Анализирую трек"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
-        try:
-            self.info = io.probe(path)
-            self._show_file()
-        except RuntimeError as e:
-            self.file_l.setText(str(e)[:120])
+        self.detector.setText(_("Открываю трек…"))
+        self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
         self.analysis_job = Job(analyze_job, t, self.meter_seg.value())
         self.analysis_job.signals.done.connect(self._analyzed)
         self.analysis_pool.start(self.analysis_job)
@@ -4916,6 +4998,7 @@ class Window(QMainWindow):
         t, pcm, sr, env = result
         if t is not self.current:
             return
+        self.analysis_job = None
         self.hide_busy()
         if t.error:
             self.detector.setText("")
@@ -4923,6 +5006,9 @@ class Window(QMainWindow):
 
             self._enable()
             return
+        self.info = t.info
+        if self.info is not None:
+            self._show_file()
         t.bpm = 60.0 / an.beat_period(t.analysis, rd.METERS[self.meter_seg.value()][0])[0]
         t.t0 = t.analysis.first_downbeat
         self.pcm, self.sr = pcm, sr
@@ -5169,7 +5255,11 @@ class Window(QMainWindow):
             self.meter_seg.set_value(section.meter)
         else:
             self.imported_meter_l.setText(section.meter)
-        self.lane.set_sections(t.sections, self.section_i)
+        overrides = tempo.changed_sections(t.sections, t.proposed, t.duration) if t.proposed else set()
+        if t.proposed and t.t0 != t.analysis.first_downbeat:
+            overrides.add(tempo.index(t.sections, t.t0))
+        self.lane.set_sections(t.sections, self.section_i, overrides)
+        self._enable_tempo_reset()
 
     def _regrid(self):
         t = self.current
@@ -5194,10 +5284,11 @@ class Window(QMainWindow):
         self.wave.current_zone = None
         self._section_values()
 
-    def _set_map(self, sections, t0=None, markers=None):
+    def _set_map(self, sections, t0=None, markers=None, bpm_manual=None):
         t = self.current
         if not sections or (sections == t.sections and (t0 is None or t0 == t.t0)
-                            and (markers is None or markers == t.markers)):
+                            and (markers is None or markers == t.markers)
+                            and (bpm_manual is None or bpm_manual == t.bpm_manual)):
             return
         old_lead = min((c.time for c in self.wave.clicks), default=self.current.t0)
         self._snap_undo()
@@ -5205,6 +5296,8 @@ class Window(QMainWindow):
             t.t0 = t0
         if markers is not None:
             t.markers = self.wave.markers = markers
+        if bpm_manual is not None:
+            t.bpm_manual = bpm_manual
         t.sections = sections
         self._regrid()
         self._show_track_values()
@@ -5396,12 +5489,23 @@ class Window(QMainWindow):
             QTimer.singleShot(0, lambda: self._tap_span(t, (a, b)) if t.sections is sections else None)
 
         grid.addWidget(QPushButton(_("Настучать темп участка"), objectName="tool", clicked=tap), 3, 0, 1, 2)
+        if span is None and t.proposed:
+            original = tempo.restore_section(sections, t.proposed, i, t.duration)
+
+            def reset():
+                popup.reject()
+                if t is self.current and t.sections is sections:
+                    self.section_i = i
+                    self._reset_tempo()
+
+            grid.addWidget(QPushButton(_("Сбросить участок"), objectName="tool", clicked=reset,
+                                       enabled=original != sections), 4, 0, 1, 2)
         buttons = QHBoxLayout()
         buttons.addStretch()
         add_buttons(buttons,
                     QPushButton(_("Отмена"), objectName="tool", clicked=popup.reject),
                     QPushButton(_("Готово"), objectName="primary", default=True, clicked=popup.accept))
-        grid.addLayout(buttons, 4, 0, 1, 2)
+        grid.addLayout(buttons, 5, 0, 1, 2)
 
         def apply():
             if t is not self.current or sections is not t.sections:
@@ -5540,13 +5644,30 @@ class Window(QMainWindow):
             self._marker_moved(self.current.t0 + k * 60.0 / self.current.bpm)
 
     def _reset_tempo(self):
-        """The tempo the detector found, for the meter now chosen."""
+        """Restore the detected grid in the selected tempo section."""
         t = self.current
-        if t and t.proposed:
+        if t and t.sections and t.proposed:
             i = self.section_i
-            own = t.sections[i]
-            detected = t.proposed[tempo.index(t.proposed, own.start)]
-            self._set_map([*t.sections[:i], replace(detected, start=own.start), *t.sections[i + 1:]])
+            restored = tempo.restore_section(t.sections, t.proposed, i, t.duration)
+            if restored != t.sections:
+                self.section_i = tempo.index(restored, t.sections[i].start)
+                self.tempo_span = None
+                self._set_map(restored)
+                self._song_changed()
+
+    def _enable_tempo_reset(self):
+        t = self.current
+        self.reset_tempo_map_b.setEnabled(bool(t and t.analysis and t.proposed and not self.job
+                                               and (t.sections != t.proposed or t.bpm_manual
+                                                    or t.t0 != t.analysis.first_downbeat)))
+
+    def _reset_tempo_map(self):
+        t = self.current
+        if not (t and t.analysis and t.proposed) or self.job:
+            return
+        self.section_i, self.tempo_span = 0, None
+        self._set_map(list(t.proposed), t0=t.analysis.first_downbeat, bpm_manual=False)
+        self._song_changed()
 
     def _reset_t0(self):
         """The first downbeat the detector found."""
@@ -5712,6 +5833,7 @@ class Window(QMainWindow):
         self.select_end_a.setEnabled(ready)
         self.import_gp_a.setEnabled(ready and not busy)
         self.import_gp_b.setEnabled(self.import_gp_a.isEnabled())
+        self._enable_tempo_reset()
         self.add_marker_b.setEnabled(ready and not busy)
         self.open_b.setEnabled(not busy)
         self.downloads_b.setEnabled(not busy)
@@ -5939,6 +6061,10 @@ class Window(QMainWindow):
     def _stop(self):
         self.want_play = False
         self.audition_end = None
+        if self.click_job is not None:
+            self.click_job.cancelled.set()
+            self.click_job = None
+            self.click_pool.clear()
         if self.play_start is None:
             return
         self.player.stop()
@@ -6104,39 +6230,44 @@ class Window(QMainWindow):
         self._swap_clicks()
 
     def _swap_clicks(self):
-        """Rebuilds only the click part of the playing buffer, so a click change is heard at once."""
+        """Render click changes off the Qt thread and discard outdated results."""
         if self.play_start is None:
             return
-        base, stems = self.player.src
-        if "click" not in stems:
+        source = self.player.src
+        if "click" not in source[1]:
             self._restart_preview()
             return
-        sr, s = self.player.sr, self._playback_settings()
-        click = np.zeros(len(base), dtype=np.float32)
-        clicks = clicks_for(self.current, s)
         state = self.ready_preview
-        if state.sound[3] != audible_edits(self.current, s):
+        settings = self._playback_settings()
+        track = self.current
+        if state.sound[3] != audible_edits(track, settings):
             self._restart_preview()
             return
-        points = ((c, c.time - state.origin) for c in edited_clicks(self.current, s, state.clock)) if state.clock else (
-            (c, state.seconds_at(c.time)) for c in clicks)
-        for c, seconds in points:
-            at = round(seconds * sr)
-            if not 0 <= at < len(click):
-                continue
-            pair = self.stick_hits(sr) if c.voice == "stick" else rd.voice_samples(c.voice, sr)
-            x = (pair[0] if c.accent else pair[1]) * c.gain
-            n = min(len(x), len(click) - at)
-            click[at : at + n] += x[:n]
-        old = stems["click"][0]
-        base = base - old + click[:, None]
-        self.player.src = (base, {**stems, "click": (click[:, None], 0)})
-        state.sound = (*state.sound[:2], clicks, *state.sound[3:])
+        if self.click_job:
+            self.click_job.cancelled.set()
+        self.click_pool.clear()
+        snapshot = replace(track, zones=[replace(z) for z in track.zones or []])
+        click_job = self.click_job = Job(render_live_clicks, snapshot, settings, replace(state),
+                                        source, self.player.sr)
 
-    @staticmethod
-    @lru_cache(maxsize=4)
-    def stick_hits(sr: int):
-        return rd.load_samples(sr)
+        def ready(result):
+            if self.click_job is not click_job:
+                return
+            self.click_job = None
+            if (self.play_start is not None and self.ready_preview is state and self.current is track
+                    and self.player.src is source):
+                new_source, clicks = result
+                self.player.src = new_source
+                state.sound = (*state.sound[:2], clicks, *state.sound[3:])
+
+        def failed(error):
+            if self.click_job is click_job:
+                self.click_job = None
+                self.status.setText(error)
+
+        click_job.signals.done.connect(ready)
+        click_job.signals.failed.connect(failed)
+        self.click_pool.start(click_job)
 
     def _fill_toggled(self, on: bool):
         QSettings().setValue(FILL_KEY, on)
@@ -6775,7 +6906,7 @@ class Window(QMainWindow):
                 g = 10 ** (self.volume.value() / 20)
                 ticks = [(at, (hi if k == 0 else lo) * g) for k, at in enumerate(lead)]
                 i = ticks[0][0]
-        self.player.ticks, self.player.pos, self.player.done = ticks, i, False
+        self.player.seek(i, ticks)
         return True
 
     def _apply_loop(self):
@@ -6820,10 +6951,16 @@ class Window(QMainWindow):
             self.staged = None
         self._stop()
         self._cancel()
+        self._cancel_separation()
         if self.analysis_job:
             self.analysis_job.cancelled.set()
         self.analysis_pool.clear()
         self.job_pool.clear()
+        self.sep_pool.clear()
+        self.mix_pool.clear()
+        if self.click_job:
+            self.click_job.cancelled.set()
+        self.click_pool.clear()
         super().closeEvent(e)
 
 

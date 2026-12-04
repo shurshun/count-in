@@ -135,3 +135,102 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
         app.setOrganizationName(org)
         app.setApplicationName(name)
         QSettings.setDefaultFormat(fmt)
+
+
+def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEvent, QSettings
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QPushButton
+    import soundfile as sf
+
+    from countin import gui
+    from countin.core import analyze, songs, timeline
+    from countin.i18n import _
+
+    app = QApplication.instance() or QApplication([])
+    fmt, org, name = QSettings.defaultFormat(), app.organizationName(), app.applicationName()
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path))
+    app.setOrganizationName("Count-In tests")
+    app.setApplicationName("Analysis cache")
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "song-settings")
+    monkeypatch.setattr(gui, "ensure_assets", lambda _w: True)
+    monkeypatch.setattr(gui.Window, "_start_separation", lambda _w: None)
+    monkeypatch.setattr(gui.Window, "_auto_zones", lambda _w: None)
+    detections = []
+    beats = np.arange(1., 16., .5)
+
+    def detect(pcm, sr):
+        detections.append((len(pcm), sr))
+        return beats, beats[::4], np.ones(900)
+
+    monkeypatch.setattr(analyze, "detect", detect)
+    song = tmp_path / "song.wav"
+    sf.write(song, .2 * np.sin(2 * np.pi * 110 * np.arange(16 * 8000) / 8000), 8000)
+    windows = []
+
+    def open_song(path):
+        window = gui.Window()
+        windows.append(window)
+        window.models_warm = True
+        window.resize(1250, 850)
+        window.show()
+        window.open_files([path])
+        for _ in range(300):
+            if window.pcm is not None or window.current.error:
+                break
+            QTest.qWait(10)
+        assert window.pcm is not None, window.current.error
+        return window
+
+    try:
+        first = open_song(song)
+        track = first.current
+        original = track.proposed.copy()
+        edited = tempo.edit_span(track.sections, 0, 6, track.duration, bpm=103, meter="3/4")
+        edited = tempo.edit_span(edited, 8, 10, track.duration, bpm=142)
+        edits = (timeline.Edit(12., 13., .75),)
+        track.edits = edits
+        track.zones = [zones.Zone(0, 0, manual=True, start=4.2, end=5.8, count_in=True)]
+        first._set_map(edited, t0=1.35, markers=[(3., "Verse")])
+        first._song_changed()
+        first.close()
+
+        renamed = song.with_name("renamed.wav")
+        song.rename(renamed)
+        reopened = open_song(renamed)
+        track = reopened.current
+        assert detections == [(128000, 8000)]
+        assert track.sections == edited and track.proposed == original and track.t0 == 1.35
+        assert reopened.lane.overrides and reopened.reset_tempo_map_b.isEnabled()
+
+        reopened._edit_tempo_section(0, reopened.wave.mapToGlobal(reopened.wave.rect().center()))
+        reset_section = next(b for b in reopened.findChildren(QPushButton) if b.text() == _("Сбросить участок"))
+        assert reset_section.isEnabled()
+        reset_section.click()
+        assert track.sections[0].bpm == original[0].bpm and track.sections[0].meter == original[0].meter
+        assert track.sections[tempo.index(track.sections, 8)].bpm == 142
+        partially_reset = track.sections.copy()
+        reopened.reset_tempo_map_b.click()
+        assert track.sections == original and track.t0 == track.analysis.first_downbeat
+        assert track.markers == [(3., "Verse")] and track.edits == edits
+        assert [(z.start, z.end, z.count_in) for z in track.zones] == [(4.2, 5.8, True)]
+        assert not reopened.lane.overrides and not reopened.reset_tempo_map_b.isEnabled()
+        reopened._flush_song()
+        assert tempo.from_json(songs.load(track.key)["sections"], track.duration) == original
+        reopened._undo()
+        assert track.sections == partially_reset and track.t0 == 1.35
+
+        reopened.close()
+        sf.write(renamed, np.zeros(16 * 8000), 8000)
+        changed = open_song(renamed)
+        assert len(detections) == 2 and not changed.lane.overrides
+    finally:
+        for window in windows:
+            window.close()
+            window.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.setOrganizationName(org)
+        app.setApplicationName(name)
+        QSettings.setDefaultFormat(fmt)

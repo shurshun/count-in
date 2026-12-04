@@ -10,20 +10,32 @@ from .i18n import _
 ROOT = "/v1/music"
 
 
+def get(job, path, token, **kwargs):
+    for attempt in range(4):
+        job.check_cancel()
+        try:
+            return cloud._call("GET", path, token, **kwargs)
+        except cloud._TemporaryCloudError:
+            if attempt == 3:
+                raise
+            if job.cancelled.wait(2 ** attempt):
+                job.check_cancel()
+
+
 def imports_dir() -> Path:
     return assets.data_dir() / "imports"
 
 
 def artists(job, token, query):
-    return cloud._call("GET", ROOT + "/artists?" + urlencode({"q": query}), token)["results"]
+    return get(job, ROOT + "/artists?" + urlencode({"q": query}), token)["results"]
 
 
 def tracks(job, token, artist, query):
-    return cloud._call("GET", f"{ROOT}/artists/{artist}/tracks?" + urlencode({"q": query}), token)["results"]
+    return get(job, f"{ROOT}/artists/{artist}/tracks?" + urlencode({"q": query}), token)["results"]
 
 
 def quality(job, token, track_id):
-    return cloud._call("GET", f"{ROOT}/tracks/{track_id}/quality", token, timeout=100)
+    return get(job, f"{ROOT}/tracks/{track_id}/quality", token, timeout=25)
 
 
 def import_track(job, token, track):
@@ -32,7 +44,7 @@ def import_track(job, token, track):
     try:
         deadline = time.monotonic() + 15 * 60
         while time.monotonic() < deadline:
-            info = cloud._call("GET", path, token)
+            info = get(job, path, token)
             status = info["status"]
             if status == "ready":
                 break
@@ -50,8 +62,8 @@ def import_track(job, token, track):
         else:
             raise cloud.CloudError("Music import timed out")
         job.report(_("Получаю аудио…"))
-        raw = cloud._call("GET", path + "/audio", token, timeout=120,
-                          progress=lambda n, total: job.report(_("Получаю аудио…"), n, total))
+        raw = get(job, path + "/audio", token, timeout=30,
+                  progress=lambda n, total: job.report(_("Получаю аудио…"), n, total))
         suffix = Path(info["filename"]).suffix.lower()
         if not raw or suffix not in {".flac", ".mp3", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}:
             raise cloud.CloudError("Unsupported audio")
@@ -67,6 +79,10 @@ def import_track(job, token, track):
             part.unlink(missing_ok=True)
         finished = True
         return target
+    except cloud._TemporaryCloudError:
+        # The remote import can still complete after a connection failure.
+        finished = True
+        raise
     finally:
         if not finished:
             try:

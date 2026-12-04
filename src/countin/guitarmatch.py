@@ -145,6 +145,7 @@ class GuitarMatchDialog(QDialog):
         self.setAcceptDrops(True)
         self.resize(820, 760)
         self.window_, self.sr, self.guitar = window, sr, stems["guitar"]
+        self.track = window.current
         self.backing = pcm - self.guitar
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
@@ -325,7 +326,9 @@ class GuitarMatchDialog(QDialog):
         (then or self._play_rendered)()
 
     def _add(self):
-        t = self.window_.current
+        if not self._track_is_open():
+            return
+        t = self.track
         if t.extra is not None:
             t.extra = None
             self._added()
@@ -337,11 +340,19 @@ class GuitarMatchDialog(QDialog):
                     done=lambda res: self._rendered(res, self._put))
 
     def _put(self):
-        self.window_.current.extra = self.rendered[1]
-        self._added()
+        if self._track_is_open():
+            self.track.extra = self.rendered[1]
+            self._added()
+
+    def _track_is_open(self):
+        if self.track is self.window_.current and self.track is not None:
+            return True
+        self.note.setText(_("Откройте Guitar Match заново для текущей песни."))
+        self.add_b.setEnabled(False)
+        return False
 
     def _added(self):
-        on = self.window_.current.extra is not None
+        on = self.track.extra is not None
         self.add_b.setText(_("Убрать из трека") if on else _("Добавить в трек"))
         self.window_.status.setText(_("Ваша гитара в треке: она войдёт в прослушивание и в сохранение") if on
                                     else _("Ваша гитара убрана из трека"))
@@ -351,10 +362,16 @@ class GuitarMatchDialog(QDialog):
     def _play_rendered(self):
         y = self.rendered[1]
         raw = self.aligned * np.float32(10 ** (self.result.level_db / 20))
-        self.window_.player.stop()
+        self.window_._stop()
         pos = self.player.pos if self.player.stream else 0
-        self.player.play(self.backing + raw, {"eq": raw - y}, self.sr, pos)
         self._gains()
+        try:
+            self.player.play(self.backing + raw, {"eq": (raw - y, 0)}, self.sr, pos)
+        except Exception as e:
+            self.note.setText(_("Не удалось воспроизвести: {e}", e=e))
+            self.play_b.setText(_("Слушать с минусовкой"))
+            self._enable()
+            return
         self.play_b.setText(_("Стоп"))
         self._enable()
 
@@ -386,6 +403,7 @@ class GuitarMatchDialog(QDialog):
         ready = self.result is not None and not busy
         for w in (self.play_b, self.copy_b, self.save_b, self.add_b, self.count, self.cap):
             w.setEnabled(ready or (w is self.play_b and self.player.stream is not None))
+        self.add_b.setEnabled(ready and self.track is self.window_.current)
 
     def closeEvent(self, e):
         self.player.stop()

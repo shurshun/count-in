@@ -300,19 +300,22 @@ async function step(env: Env, m: Step) {
   const error = next === "failed" ? String(r.error ?? r.status) : null;
   const ended = next === "done" || next === "failed";
   const progress = r.output?.progress ? JSON.stringify(r.output.progress) : null;
-  await env.DB.prepare("UPDATE jobs SET status = ?, progress = ?, finished_at = ?, gpu_seconds = ?, error = ? WHERE id = ?")
-    .bind(next, progress, ended ? now() : null, r.executionTime ? r.executionTime / 1000 : null, error, j.id).run();
+  const update = env.DB.prepare(`UPDATE jobs SET status = ?, progress = ?, finished_at = ?, gpu_seconds = ?, error = ?
+    WHERE id = ? AND status IN ('queued', 'running') AND NOT (status = 'running' AND ? = 'queued')`)
+    .bind(next, progress, ended ? now() : null, r.executionTime ? r.executionTime / 1000 : null, error, j.id, next);
+  const result = next === "done" ? (await env.DB.batch([
+    update,
+    env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at)
+      SELECT token_hash, song_hash, ?, ? FROM jobs WHERE id = ? AND status = 'done'
+      ON CONFLICT DO UPDATE SET accessed_at = excluded.accessed_at`).bind(now(), now(), j.id),
+  ]))[0] : await update.run();
+  if (!result.meta.changes) return;
   if (!ended) {
     await env.RUNPOD_QUEUE.send({ id: j.id, op: "poll" }, { delaySeconds: POLL_S });
     return;
   }
   note(`${j.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: j.name, job: j.id, status: next,
     gpu_s: r.executionTime / 1000 || null, wait_s: now() - j.started_at, worker: r.workerId ?? null, error });
-  if (next === "done") {
-    await env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at) VALUES (?, ?, ?, ?)
-                          ON CONFLICT DO UPDATE SET accessed_at = excluded.accessed_at`)
-      .bind(j.token_hash, j.song_hash, now(), now()).run();
-  }
 }
 
 async function status(env: Env, t: Token, id: string) {

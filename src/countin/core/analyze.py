@@ -262,6 +262,8 @@ def detect_key(pcm: np.ndarray, sr: int) -> tuple[int, bool, float]:
         chroma[:, k] = power[:, band][:, pc == k].sum(axis=1)
     chroma /= chroma.sum(axis=1, keepdims=True) + 1e-12  # each frame counts the same, loud or quiet
     profile = chroma.mean(axis=0)
+    if np.ptp(profile) == 0:
+        return 0, False, 0.0
     scores = [(np.corrcoef(profile, np.roll(p, t))[0, 1], t, minor)
               for minor, p in ((False, MAJOR), (True, MINOR)) for t in range(12)]
     scores.sort(reverse=True)
