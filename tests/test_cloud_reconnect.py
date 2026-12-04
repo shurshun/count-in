@@ -1,6 +1,8 @@
 import http.client
 import io
 import json
+import threading
+import time
 import urllib.error
 from collections import Counter
 from email.message import Message
@@ -11,6 +13,7 @@ import pytest
 import soundfile as sf
 
 from countin.core import cloud
+from countin.i18n import _
 
 
 def response(body, content_type, size=None):
@@ -39,11 +42,14 @@ def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
     create_bodies = []
     uploads = []
     progress = []
+    downloads_started = threading.Barrier(2, timeout=3)
 
     def open_request(request, _timeout):
         path = request.selector
         opens[path] += 1
         attempt = opens[path]
+        if path in stems.values() and attempt == 1:
+            downloads_started.wait()
         if path == "/v1/jobs":
             create_bodies.append(json.loads(request.data))
             if attempt < 3:
@@ -84,6 +90,34 @@ def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
     for part in parts.values():
         np.testing.assert_array_equal(part, pcm)
     assert sum("восстановления соединения" in text or "reconnect" in text for text, _, _ in progress) == 6
+    travel = [done for text, done, _total in progress if text == _("Скачивание дорожек")]
+    assert travel == sorted(travel)
+    assert travel[-1] == cloud.STEPS
+
+
+def test_cloud_stops_retrying_other_downloads_after_one_permanently_fails(monkeypatch):
+    monkeypatch.setattr(cloud, "key", lambda: "test-token")
+    recovering = threading.Event()
+    cutoff = time.monotonic() + 5
+    stems = {"guitar": "/guitar.flac", "vocals": "/vocals.flac"}
+
+    def open_request(request, _timeout):
+        if request.selector == "/v1/jobs":
+            return response(json.dumps({"status": "done", "id": "test-job", "stems": stems}).encode(),
+                            "application/json")
+        if request.selector == stems["vocals"]:
+            raise http_error(request, 503)
+        assert recovering.wait(3)
+        raise http_error(request, 404)
+
+    def report(text, _done, _total):
+        if text == _("Жду восстановления соединения с сервером"):
+            recovering.set()
+
+    monkeypatch.setattr(cloud, "_open", open_request)
+    with pytest.raises(cloud.CloudError, match="404"):
+        cloud.separate(np.zeros((64, 2)), 8000, "1" * 32, report, lambda: time.monotonic() > cutoff)
+    assert time.monotonic() < cutoff
 
 
 @pytest.mark.parametrize("code,expected", [(503, cloud.Cancelled), (429, cloud.CloudError)])

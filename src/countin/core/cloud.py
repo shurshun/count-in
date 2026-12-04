@@ -13,10 +13,12 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from uuid import uuid4
 
 import numpy as np
@@ -310,14 +312,16 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
             raise Cancelled
         report(text, done, total)
 
-    def request(method, path, body=None, *, transfer=None, recover=None):
+    def request(method, path, body=None, *, transfer=None, recover=None, stopped=cancelled):
         delay = 1
-        while not cancelled():
+        while not stopped():
             try:
                 return _call(method, path, token, body, progress=transfer)
             except _TemporaryCloudError:
+                if stopped():
+                    raise Cancelled
                 progress(_("Жду восстановления соединения с сервером"), 0, 0)
-                _wait(delay, cancelled)
+                _wait(delay, stopped)
                 delay = min(delay * 2, 15)
                 if recover is not None:
                     current = recover()
@@ -365,15 +369,36 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
             raise CloudError(job.get("error") or job["status"])
         _wait(POLL_S, cancelled)
         job = request("GET", path)
-    out = {}
-    names = list(job["stems"])
-    for i, name in enumerate(names):
-        got = request("GET", job["stems"][name],
-                      transfer=lambda d, n, i=i: progress(_("Скачивание дорожек"),
-                                                          int((i + (d / n if n else 0)) * STEPS / len(names)), STEPS))
+    links = job["stems"]
+    stop_downloads = threading.Event()
+    progress_lock = threading.Lock()
+    fractions = dict.fromkeys(links, 0.0)
+
+    def downloads_stopped():
+        return stop_downloads.is_set() or cancelled()
+
+    def download_progress(name, fraction):
+        with progress_lock:
+            if downloads_stopped():
+                raise Cancelled
+            # Keep progress monotonic when a partial transfer is retried.
+            fractions[name] = max(fractions[name], fraction)
+            progress(_("Скачивание дорожек"), int(sum(fractions.values()) * STEPS / len(links)), STEPS)
+
+    def download(name, link):
+        got = request("GET", link, stopped=downloads_stopped,
+                      transfer=lambda d, n: download_progress(name, min(d / n, 1.0) if n else 0.0))
         x, _sr = sf.read(io.BytesIO(got), dtype="float32", always_2d=True)
         x = x[: len(pcm)]
         if len(x) < len(pcm):
             x = np.pad(x, ((0, len(pcm) - len(x)), (0, 0)))
-        out[name] = x / gain if gain != 1.0 else x
-    return out
+        download_progress(name, 1.0)
+        return x / gain if gain != 1.0 else x
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {pool.submit(download, name, link): name for name, link in links.items()}
+        try:
+            parts = {futures[f]: f.result() for f in as_completed(futures)}
+        finally:
+            stop_downloads.set()
+    return {name: parts[name] for name in links}
