@@ -32,6 +32,32 @@ def index(sections, t):
     return max(0, bisect_right([s.start for s in sections], t) - 1)
 
 
+def changed_sections(sections, detected, duration):
+    """Include a changed right boundary even when the tempo values match."""
+    def intervals(items):
+        return zip(items, [s.start for s in items[1:]] + [duration])
+
+    automatic = set(intervals(detected))
+    return {i for i, span in enumerate(intervals(sections)) if span not in automatic}
+
+
+def restore_section(sections, detected, i, duration):
+    """Restore the automatic rhythm inside one section, keeping other edits."""
+    start = sections[i].start
+    end = sections[i + 1].start if i + 1 < len(sections) else duration
+    first = index(detected, start)
+    restored = [replace(detected[first], start=start),
+                *(s for s in detected[first + 1:] if s.start < end)]
+    automatic_edges = {s.start for s in detected}
+    out = []
+    for sec in [*sections[:i], *restored, *sections[i + 1:]]:
+        if (out and sec.start in (start, end) and sec.start not in automatic_edges
+                and replace(sec, start=out[-1].start) == out[-1]):
+            continue
+        out.append(sec)
+    return out
+
+
 def split(sections, t, duration):
     if t <= 1e-6 or t >= duration - 1e-6 or any(abs(s.start - t) < 1e-6 for s in sections):
         return list(sections)
