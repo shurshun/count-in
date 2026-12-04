@@ -20,6 +20,7 @@ class TempoLane(QWidget):
         super().__init__()
         self.wave = wave
         self.sections, self.active, self.drag = [], 0, None
+        self.overrides = frozenset()
         self.selection: set[int] | None = None
         self.selection_anchor: int | None = None
         self.hot_value = self.pressed_value = None
@@ -29,12 +30,13 @@ class TempoLane(QWidget):
         self.setAccessibleName(_("Дорожка темпа"))
         self.setToolTip(_("Щёлкните по плашке BPM и размера, чтобы изменить участок. Двойной щелчок по фону делит его. "
                           "Потяните границу или сдвиньте сетку с Option / Alt. "
-                          "Ctrl/⌘ добавляет участок к выделению, Shift выделяет диапазон."))
+                          "Ctrl/⌘ добавляет участок к выделению, Shift выделяет диапазон.")
+                        + " " + _("Оранжевая линия и точка отмечают отличия от автоанализа."))
 
-    def set_sections(self, sections, active: int):
+    def set_sections(self, sections, active: int, overrides=frozenset()):
         if sections is not self.sections or active != self.active:
             self.selection = self.selection_anchor = None
-        self.sections, self.active = sections, active
+        self.sections, self.active, self.overrides = sections, active, overrides
         self.update()
 
     def _badge(self, i):
@@ -51,7 +53,8 @@ class TempoLane(QWidget):
         tempo = f"{note} {'' if section.certain else '≈'}{bpm} BPM"
         meter = section.meter + ("" if section.meter_known else "?")
         fm = self.fontMetrics()
-        label = fm.elidedText(f"{tempo} · {meter}", Qt.ElideRight, int(width - 14))
+        marker = "• " if i in self.overrides else ""
+        label = fm.elidedText(f"{marker}{tempo} · {meter}", Qt.ElideRight, int(width - 14))
         return QRectF(left, 22, min(width, fm.horizontalAdvance(label) + 14), 24), label
 
     def paintEvent(self, _event):
@@ -73,6 +76,9 @@ class TempoLane(QWidget):
             p.drawLine(QLineF(x, 18, x, 50))
             if selected:
                 p.drawLine(QLineF(x, 49, right, 49))
+            if i in self.overrides:
+                p.setPen(QPen(QColor("#d78424"), 2))
+                p.drawLine(QLineF(x, 19, right, 19))
             rect, label = self._badge(i)
             if not rect.isEmpty():
                 hot = self.hot_value == i

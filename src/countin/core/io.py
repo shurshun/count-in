@@ -36,13 +36,31 @@ def tool(name: str) -> str:
     return found
 
 
-def _run(args: list[str], stdin: bytes | None = None) -> bytes:
+def _run(args: list[str], stdin: bytes | None = None, *, check_cancel=None) -> bytes:
     # Without piped input ffmpeg gets /dev/null, so it cannot eat a shell loop's stdin.
     feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
-    p = subprocess.run(args, capture_output=True, creationflags=_NO_WINDOW, **feed)
-    if p.returncode != 0:
-        raise RuntimeError(f"{Path(args[0]).name} failed: {p.stderr.decode(errors='replace')[-800:]}")
-    return p.stdout
+    if check_cancel is None:
+        p = subprocess.run(args, capture_output=True, creationflags=_NO_WINDOW, **feed)
+        out, err, code = p.stdout, p.stderr, p.returncode
+    else:
+        check_cancel()
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=_NO_WINDOW) as p:
+            try:
+                while True:
+                    try:
+                        out, err = p.communicate(timeout=.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        check_cancel()
+            except BaseException:
+                p.kill()
+                p.communicate()
+                raise
+            code = p.returncode
+    if code != 0:
+        raise RuntimeError(f"{Path(args[0]).name} failed: {err.decode(errors='replace')[-800:]}")
+    return out
 
 
 @dataclass
@@ -65,13 +83,16 @@ class AudioInfo:
         return {"mp3": "mp3", "alac": "alac"}.get(self.codec, "flac")
 
 
-def probe(path: str | Path) -> AudioInfo:
+def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
     out = _run([tool("ffprobe"), "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=codec_name,sample_rate,channels,bits_per_raw_sample,sample_fmt,bit_rate"
                 ":format=bit_rate,duration:format_tags:stream_tags",
-                "-of", "json", str(Path(path).absolute())])
+                "-of", "json", str(Path(path).absolute())], check_cancel=check_cancel)
     data = json.loads(out)
-    s, f = data["streams"][0], data.get("format", {})
+    streams = data.get("streams") or []
+    if not streams:
+        raise RuntimeError(_("В файле нет аудиодорожки."))
+    s, f = streams[0], data.get("format", {})
 
     # FLAC and Ogg keep tags on the stream, mp3 and m4a on the container; keys vary in case.
     tags = {k.lower(): v for k, v in {**s.get("tags", {}), **f.get("tags", {})}.items()}
@@ -90,14 +111,14 @@ def probe(path: str | Path) -> AudioInfo:
     )
 
 
-def decode(path: str | Path) -> tuple[np.ndarray, AudioInfo]:
+def decode(path: str | Path, *, check_cancel=None) -> tuple[np.ndarray, AudioInfo]:
     """Float32 PCM [n, channels] at the native rate.
 
     Clicks get placed on beats found in this same decoded stream, so the source's encoder delay never moves them.
     """
-    info = probe(path)
+    info = probe(path, check_cancel=check_cancel)
     raw = _run([tool("ffmpeg"), "-v", "error", "-i", str(Path(path).absolute()), "-map", "0:a:0",
-                "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(info.channels), "-"])
+                "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(info.channels), "-"], check_cancel=check_cancel)
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, info.channels).copy()
     return pcm, info
 
