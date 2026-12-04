@@ -263,10 +263,15 @@ type Step = { id: string; op: "run" | "poll"; fails?: number };
 const POLL_S = 2;
 const MAX_FAILS = 5;
 const DISPATCH_STALE_S = 600;
+const RUNPOD_TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"]);
+
+function separationJob(env: Env, id: string) {
+  return env.DB.prepare("SELECT jobs.*, tokens.name FROM jobs JOIN tokens ON tokens.hash = jobs.token_hash WHERE id = ?")
+    .bind(id).first<any>();
+}
 
 async function step(env: Env, m: Step) {
-  const j = await env.DB.prepare("SELECT jobs.*, tokens.name FROM jobs JOIN tokens ON tokens.hash = jobs.token_hash WHERE id = ?")
-    .bind(m.id).first<any>();
+  const j = await separationJob(env, m.id);
   if (!j || (j.status !== "queued" && j.status !== "running")) return;
   if (m.op === "run") {
     if (j.runpod_id || j.dispatch_started_at != null) return;
@@ -281,6 +286,7 @@ async function step(env: Env, m: Step) {
     try {
       r = await runpod(env, "run", {
         input: { input_url, outputs, stems: STEMS, overlap: Number(j.song_hash.split("-o").pop()) },
+        webhook: await signed(env, "POST", `/w/${j.id}/complete`),
       });
       if (typeof r.id !== "string" || !r.id) throw new Error("RunPod returned no job ID");
     } catch (e) {
@@ -296,17 +302,22 @@ async function step(env: Env, m: Step) {
     return;
   }
   const r = await runpod(env, `status/${j.runpod_id}`);
+  await recordRunpodStatus(env, j, r, "poll");
+}
+
+async function recordRunpodStatus(env: Env, j: any, r: any, source: "poll" | "webhook") {
   const next = ({ IN_QUEUE: "queued", IN_PROGRESS: "running", COMPLETED: "done" } as Record<string, string>)[r.status] ?? "failed";
   const error = next === "failed" ? String(r.error ?? r.status) : null;
   const ended = next === "done" || next === "failed";
+  const gpuSeconds = Number.isFinite(r.executionTime) && r.executionTime > 0 ? r.executionTime / 1000 : null;
   const progress = r.output?.progress ? JSON.stringify(r.output.progress) : null;
   const update = env.DB.prepare(`UPDATE jobs SET status = ?, progress = ?, finished_at = ?, gpu_seconds = ?, error = ?
     WHERE id = ? AND status IN ('queued', 'running') AND NOT (status = 'running' AND ? = 'queued')`)
-    .bind(next, progress, ended ? now() : null, r.executionTime ? r.executionTime / 1000 : null, error, j.id, next);
+    .bind(next, progress, ended ? now() : null, gpuSeconds, error, j.id, next);
   const result = next === "done" ? (await env.DB.batch([
     update,
     env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at)
-      SELECT token_hash, song_hash, ?, ? FROM jobs WHERE id = ? AND status = 'done'
+      SELECT token_hash, song_hash, ?, ? FROM jobs WHERE id = ? AND status = 'done' AND changes() > 0
       ON CONFLICT DO UPDATE SET accessed_at = excluded.accessed_at`).bind(now(), now(), j.id),
   ]))[0] : await update.run();
   if (!result.meta.changes) return;
@@ -315,7 +326,27 @@ async function step(env: Env, m: Step) {
     return;
   }
   note(`${j.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: j.name, job: j.id, status: next,
-    gpu_s: r.executionTime / 1000 || null, wait_s: now() - j.started_at, worker: r.workerId ?? null, error });
+    gpu_s: gpuSeconds, wait_s: now() - j.started_at, worker: r.workerId ?? null, source, error });
+}
+
+async function runpodCompletion(env: Env, req: Request, url: URL, id: string) {
+  if (!(await verified(env, req, url))) return fail(403, "bad or expired signature");
+  let r;
+  try {
+    r = await req.json() as { id?: string; status?: string } | null;
+  } catch {
+    return fail(400, "invalid webhook JSON");
+  }
+  if (typeof r?.id !== "string" || !r.id || !RUNPOD_TERMINAL.has(r.status ?? ""))
+    return fail(400, "expected a terminal RunPod status");
+  const j = await separationJob(env, id);
+  if (!j) return fail(404, "no such job");
+  // A fast callback can beat the submission response. Let RunPod retry once the ID is saved.
+  if (!j.runpod_id && j.status === "queued" && j.dispatch_started_at != null)
+    return fail(503, "waiting for RunPod job ID");
+  if (j.runpod_id !== r.id) return fail(409, "wrong RunPod job ID");
+  if (j.status === "queued" || j.status === "running") await recordRunpodStatus(env, j, r, "webhook");
+  return json({ ok: true });
 }
 
 async function status(env: Env, t: Token, id: string) {
@@ -446,6 +477,9 @@ export default {
     const url = new URL(req.url);
     const p = url.pathname.split("/").filter(Boolean);
     try {
+      if (p[0] === "w" && p.length === 3 && p[2] === "complete" && req.method === "POST") {
+        return await runpodCompletion(env, req, url, p[1]);
+      }
       if (p[0] === "w" && p.length === 3 && (req.method === "GET" || req.method === "PUT")) {
         return await workerFile(env, req, url, p[1], p[2]);
       }
