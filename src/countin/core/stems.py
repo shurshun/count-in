@@ -66,7 +66,8 @@ def _chunk_starts(n: int, chunk: int, step: int) -> list[int]:
     return starts + [max(n - chunk, 0)]
 
 
-def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | None = None) -> dict[str, np.ndarray]:
+def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | None = None, *,
+             overlap: int | None = None) -> dict[str, np.ndarray]:
     """Stems (all, or the ones named in only), sample-aligned with pcm and of its shape.
 
     progress(done, total) gets called per chunk.
@@ -88,7 +89,7 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
     keep = [i for i, name in enumerate(names) if only is None or name in only]
     out = torch.zeros(len(keep), 2, n)
     weight = torch.zeros(n)
-    starts = _chunk_starts(n, chunk, int(chunk / OVERLAP))
+    starts = _chunk_starts(n, chunk, chunk // (OVERLAP if overlap is None else overlap))
 
     from . import accel
 

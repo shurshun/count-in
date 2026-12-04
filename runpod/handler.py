@@ -10,9 +10,11 @@ import http.client
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import soundfile as sf
+import torch
 
 from countin.core import stems
 
@@ -45,30 +47,52 @@ def put(url: str, data: bytes) -> None:
     transfer(req)
 
 
+def _upload_stem(url: str, pcm: np.ndarray, sr: int) -> None:
+    buf = io.BytesIO()
+    sf.write(buf, np.clip(pcm, -1.0, 1.0), sr, format="FLAC", subtype="PCM_16")
+    put(url, buf.getvalue())
+
+
 def run(job_input: dict, progress=lambda done, total: None) -> dict:
+    started = time.monotonic()
     pcm, sr = sf.read(io.BytesIO(fetch(job_input["input_url"])), dtype="float32", always_2d=True)
-    began = time.monotonic()
-    stems.OVERLAP = int(job_input.get("overlap", stems.OVERLAP))  # the GPU affords more overlap than a laptop
-    parts = stems.separate(pcm, sr, progress, only=tuple(job_input["stems"]))
-    seconds = round(time.monotonic() - began, 1)
-    print(f"separated {len(pcm) / sr:.0f} s of audio in {seconds} s on {stems._device()}, overlap {stems.OVERLAP}", flush=True)
-    for name, x in parts.items():
-        if name not in job_input.get("outputs", {}):  # a speed test sends no outputs
-            continue
-        buf = io.BytesIO()
-        sf.write(buf, np.clip(x, -1.0, 1.0), sr, format="FLAC", subtype="PCM_16")
-        put(job_input["outputs"][name], buf.getvalue())
-    return {"seconds": seconds, "device": stems._device(), "overlap": stems.OVERLAP}
+    input_ready = time.monotonic()
+    overlap = int(job_input.get("overlap", stems.OVERLAP))
+    parts = stems.separate(pcm, sr, progress, only=tuple(job_input["stems"]), overlap=overlap)
+    separated = time.monotonic()
+    outputs = job_input.get("outputs", {})
+    if outputs:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            uploads = [pool.submit(_upload_stem, outputs[name], x, sr) for name, x in parts.items() if name in outputs]
+            for upload in uploads:
+                upload.result()
+    timing = {"input_s": round(input_ready - started, 2), "separation_s": round(separated - input_ready, 2),
+              "output_s": round(time.monotonic() - separated, 2)}
+    device = stems._device()
+    gpu = torch.cuda.get_device_name() if device == "cuda" else None
+    print(f"separated {len(pcm) / sr:.0f} s of audio on {gpu or device}, overlap {overlap}: {timing}", flush=True)
+    return {"seconds": round(separated - input_ready, 1), "device": device, "gpu": gpu,
+            "overlap": overlap, "timing": timing}
 
 
 def handler(job: dict) -> dict:
     import runpod
 
-    return run(job["input"], lambda d, n: runpod.serverless.progress_update(job, {"progress": {"done": d, "total": n}}))
+    last = -float("inf")
+
+    def progress(done, total):
+        nonlocal last
+        now = time.monotonic()
+        if done == total or now - last >= 1:
+            runpod.serverless.progress_update(job, {"progress": {"done": done, "total": total}})
+            last = now
+
+    return run(job["input"], progress)
 
 
 if __name__ == "__main__":
     import runpod
 
+    torch.set_float32_matmul_precision("highest")
     stems._model()  # load the weights before the first job, while the worker starts
     runpod.serverless.start({"handler": handler})
