@@ -1,6 +1,9 @@
 """Count-in grid and sample-accurate mixing."""
 
 import math
+import mmap
+import sys
+import threading
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -212,6 +215,27 @@ class Rendered:
     click: np.ndarray | None = None  # the clicks alone, mono, as they went into pcm
 
 
+def preview_mix(song, sr, clicks, sticks):
+    """Build the independently adjustable live click and the padded playback mix in one pass."""
+    pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
+    base = np.zeros((pad + len(song), song.shape[1]), np.float32)
+    base[pad:] = song
+    click = np.zeros(len(base), np.float32)
+    clipped = 0
+    for c in clicks:
+        at = round(c.time * sr) + pad
+        if not 0 <= at < len(base):
+            continue
+        hi, lo = sticks if c.voice == "stick" else voice_samples(c.voice, sr)
+        hit = (hi if c.accent else lo)[:len(base) - at] * c.gain
+        target = base[at:at + len(hit)]
+        before = np.abs(target) > 1.
+        target += hit[:, None]
+        clipped += int(np.count_nonzero((np.abs(target) > 1.) & ~before))
+        click[at:at + len(hit)] += hit
+    return base, click, pad / sr, clipped
+
+
 def stretch(x: np.ndarray, sr: int, speed: float, semis: float = 0.0) -> np.ndarray:
     """(n, channels) audio played at speed (0.8 = 20% slower) with its pitch kept, shifted by semis semitones
     without changing its length, through Signalsmith Stretch (MIT). Transients stay on time within about a
@@ -230,31 +254,166 @@ def stretch(x: np.ndarray, sr: int, speed: float, semis: float = 0.0) -> np.ndar
     return np.ascontiguousarray(y[:n] if len(y) >= n else np.pad(y, ((0, n - len(y)), (0, 0))), dtype=np.float32)
 
 
-_pool = None
+_stretch_pools = {}
+_stretch_pool_lock = threading.Lock()
+_stretch_memory_ready = threading.Condition()
+_stretch_memory_in_use = 0
+_STRETCH_MEMORY_LIMIT = 1536 * 1024**2
+_URGENT_MEMORY_RESERVE = 192 * 1024**2
 
 
-def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0) -> list[np.ndarray]:
+def _shared_stretch(name, source_shape, target_shape, source_at, target_at, sr, speed, semis):
+    from multiprocessing.shared_memory import SharedMemory
+
+    storage = SharedMemory(name=name)
+    source = np.ndarray(source_shape, np.float32, buffer=storage.buf, offset=source_at)
+    target = np.ndarray(target_shape, np.float32, buffer=storage.buf, offset=target_at)
+    try:
+        target[:] = stretch(source, sr, speed, semis)
+    finally:
+        del source, target
+        storage.close()
+
+
+def _return_stretch_memory(size):
+    global _stretch_memory_in_use
+    with _stretch_memory_ready:
+        _stretch_memory_in_use -= size
+        _stretch_memory_ready.notify_all()
+
+
+def _release_stretch_storage(storage, futures):
+    def release():
+        size = storage.size
+        try:
+            storage.unlink()
+        except FileNotFoundError:
+            pass
+        finally:
+            try:
+                storage.close()
+            finally:
+                _return_stretch_memory(size)
+
+    if not futures:
+        release()
+        return
+    lock = threading.Lock()
+    remaining = len(futures)
+
+    def finished(_future):
+        nonlocal remaining
+        with lock:
+            remaining -= 1
+            if not remaining:
+                release()
+
+    # Queued work can be cancelled immediately. Running workers keep their mapping
+    # until they finish, without making the thread that cancelled the render wait.
+    for future in futures:
+        future.add_done_callback(finished)
+
+
+def _stretch_storage(parts, speed, check_cancel, urgent):
+    from multiprocessing.shared_memory import SharedMemory
+
+    global _stretch_memory_in_use
+    spans = []
+    offset = 0
+    for part in parts:
+        target_shape = (round(len(part) / speed), part.shape[1])
+        target_at = offset + part.size * np.dtype(np.float32).itemsize
+        spans.append((part.shape, target_shape, offset, target_at))
+        offset = target_at + math.prod(target_shape) * np.dtype(np.float32).itemsize
+    size = math.ceil(offset / mmap.PAGESIZE) * mmap.PAGESIZE
+    limit = _STRETCH_MEMORY_LIMIT - (0 if urgent else _URGENT_MEMORY_RESERVE)
+    if not 4 * 1024**2 <= size <= limit:
+        return None, ()
+    with _stretch_memory_ready:
+        while _stretch_memory_in_use + size > limit:
+            check_cancel()
+            _stretch_memory_ready.wait(.05)
+        check_cancel()
+        try:
+            storage = SharedMemory(create=True, size=size)
+        except OSError:
+            return None, ()
+        _stretch_memory_in_use += storage.size
+    return storage, spans
+
+
+def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0, *,
+                 check_cancel=None, urgent=False) -> list[np.ndarray]:
     """stretch() in a pool of processes, several signals in parallel. Signalsmith holds the GIL for about 2 s per
     part of a whole song, which froze the window when it ran in the app's process. The pool starts on first use
     and stays."""
-    global _pool
     if (speed == 1.0 and not semis) or not parts:
         return list(parts)
     import multiprocessing as mp
     import os
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, wait
+    from concurrent.futures.process import BrokenProcessPool
 
+    pending = []
+    pool = None
+    storage = None
     try:
-        if _pool is None:
-            import atexit
+        with _stretch_pool_lock:
+            pool = _stretch_pools.get(urgent)
+            if pool is None:
+                import atexit
 
-            _pool = ProcessPoolExecutor(min(6, os.cpu_count() or 2), mp_context=mp.get_context("spawn"))
-            atexit.register(_pool.shutdown, wait=False, cancel_futures=True)  # no traceback at quit
-        n = len(parts)
-        return list(_pool.map(stretch, parts, [sr] * n, [speed] * n, [semis] * n))
-    except Exception:
-        _pool = None
-        return [stretch(x, sr, speed, semis) for x in parts]
+                # Cursor renders can run while an obsolete full-song DSP call is finishing.
+                workers = min(3 if urgent else 6, os.cpu_count() or 2)
+                pool = _stretch_pools[urgent] = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"))
+                atexit.register(pool.shutdown, wait=False, cancel_futures=True)
+        if check_cancel and sys.platform in ("darwin", "win32"):
+            storage, spans = _stretch_storage(parts, speed, check_cancel, urgent)
+        for i, part in enumerate(parts):
+            if check_cancel:
+                check_cancel()
+            if storage is None:
+                pending.append(pool.submit(stretch, part, sr, speed, semis))
+                continue
+            source_shape, target_shape, source_at, target_at = spans[i]
+            source = np.ndarray(source_shape, np.float32, buffer=storage.buf, offset=source_at)
+            try:
+                for start in range(0, len(part), 262144):
+                    check_cancel()
+                    end = start + 262144
+                    source[start:end] = part[start:end]
+            finally:
+                del source
+            pending.append(pool.submit(_shared_stretch, storage.name, source_shape, target_shape,
+                                       source_at, target_at, sr, speed, semis))
+        if check_cancel:
+            remaining = set(pending)
+            while remaining:
+                check_cancel()
+                _, remaining = wait(remaining, timeout=.05)
+            check_cancel()
+        result = [future.result() for future in pending]
+        if storage is not None:
+            result = []
+            for _, shape, _, offset in spans:
+                check_cancel()
+                result.append(np.ndarray(shape, np.float32, buffer=storage.buf, offset=offset).copy())
+        return result
+    except (BrokenProcessPool, OSError):
+        with _stretch_pool_lock:
+            if _stretch_pools.get(urgent) is pool:
+                _stretch_pools.pop(urgent, None)
+        result = []
+        for part in parts:
+            if check_cancel:
+                check_cancel()
+            result.append(stretch(part, sr, speed, semis))
+        return result
+    finally:
+        for future in pending:
+            future.cancel()
+        if storage is not None:
+            _release_stretch_storage(storage, pending)
 
 
 def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,

@@ -90,6 +90,26 @@ def test_legacy_reader_imports_marker_and_tempo_change_from_score_tracks(tmp_pat
     assert score.duration == pytest.approx(2.2)
 
 
+def test_recording_alignment_tracks_local_drift_and_preserves_repeated_marker_visits(tmp_path):
+    path = tmp_path / "repeat.gp"
+    score_xml = """<GPIF><MasterBars>
+    <MasterBar><Time>4/4</Time><Repeat start="true"/><Section><Text>Verse</Text></Section></MasterBar>
+    <MasterBar><Time>4/4</Time><Repeat end="true" count="2"/></MasterBar>
+    <MasterBar><Time>4/4</Time><Section><Text>Outro</Text></Section></MasterBar>
+    </MasterBars></GPIF>"""
+    with ZipFile(path, "w") as archive:
+        archive.writestr("Content/score.gpif", score_xml)
+    score = guitar_pro.read(path)
+    detected = [1, 3.24, 5.28, 7.19, 9, 11.08]
+    sections, first, marks, end, *_ = score.fit_bars(0, 1., 12., detected, (4, 9.))
+    assert [name for _, name in marks] == ["Verse", "Verse", "Outro"]
+    assert [at for at, _ in marks] == pytest.approx([1., 5.28, 9.])
+    assert end == pytest.approx(11.08)
+    bars = tempo.bars(sections, (), first, 12.)
+    assert [bar.start for bar in bars[:5]] == pytest.approx(detected[:5])
+    assert score.fit_bars(0, 1., 12., [1., 9.], (4, 9.)) is None
+
+
 def test_second_anchor_scales_grid_and_markers_from_the_same_origin(tmp_path):
     path = tmp_path / "score.gp"
     write_score(path)
