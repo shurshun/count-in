@@ -2158,7 +2158,7 @@ class Wave(QWidget):
             last_x = x
             inside = self.t0 is not None and c.time >= self.t0 - 0.05
             hgt = wh * (0.42 if c.accent else 0.28) * min(c.gain, 1.6)
-            paths[inside].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
+            paths[1 if inside else 0].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
         p.fillPath(paths[0], accent)
         p.fillPath(paths[1], GREEN)
         p.end()
@@ -6189,7 +6189,7 @@ class Window(QMainWindow):
         t = self.current
         ready = bool(t and t.analysis and t.proposed and not self.job)
         changed = ready and (t.sections != t.proposed or t.bpm_manual or t.t0 != t.analysis.first_downbeat)
-        self.reset_tempo_map_b.setEnabled(changed)
+        self.reset_tempo_map_b.setEnabled(bool(changed))
         removable = ready and bool(changed or t.markers or t.guitar_import)
         self.remove_gp_a.setEnabled(removable)
         self.remove_gp_b.setEnabled(removable)

@@ -104,7 +104,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
 
     w = gui.Window()
     w.models_warm = True
-    w._start_separation = lambda: None
+    w._start_separation = lambda *_args: None
     w._auto_zones = lambda: None
     w.resize(1230, 920)
     w.show()
@@ -112,7 +112,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
     step = {"n": 0}
 
     def tick():
-        if step["n"] == 0 and w.pcm is not None:
+        if step["n"] == 0 and w.pcm is not None and w.current.analysis is not None:
             w._cancel_separation()
             track = w.current
             change = next((bar.start for bar in track.bars if bar.start >= track.t0 + 3.7), None)

@@ -152,7 +152,7 @@ EN = {
         "A click on every beat after the count-in, to the end of the song. Pause fill is not needed then.",
     "Звук отсчёта": "Count-in sound",
     "Чтобы настроить прокси, сначала добавьте ключ Count-In.": "Add a Count-In key before configuring the proxy.",
-    'У отсчёта и метронома отдельные звук и громкость. По умолчанию у отсчёта палочки, у метронома закрытый хай-хэт, оба на 0 дБ.': 'Count-in and metronome have separate sounds and levels. By default they use sticks and closed hi-hat respectively, both at 0 dB.',
+    'У отсчёта и метронома отдельные звук и громкость. По умолчанию оба звучат закрытым хай-хэтом на 0 дБ.': 'Count-in and metronome have separate sounds and levels. Both default to closed hi-hat at 0 dB.',
     '«Применить» записывает настуканный BPM в выбранный участок. Правки темпотрека сохраняются с песней.': 'Apply writes the tapped BPM to the selected passage. Tempo-track edits are saved with the song.',
     'Tap Tempo зацикливает выбранный участок. Клик вступает после двух долей без нажатий.': 'Tap Tempo loops the selected passage. The click joins after two beats without a tap.',
     'Темпотрек над волной показывает участки. Нажмите плашку BPM и размера, чтобы изменить их или открыть Tap Tempo для этого участка.': 'The tempo track above the waveform shows the sections. Click a BPM and meter badge to edit the section or open its Tap Tempo.',
