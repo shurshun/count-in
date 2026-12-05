@@ -37,6 +37,22 @@ def key(song: Path, overlap: int | None = None) -> str:
     return h.hexdigest()[:32]
 
 
+def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
+    """Hash the source and the known separation settings in one read, preserving existing cache keys."""
+    from . import cloud, stems
+
+    digest = hashlib.sha256()
+    stem_digests = {n: hashlib.sha256(f"{stems.MODEL}/{n}".encode()) for n in {*cloud.OVERLAPS, stems.OVERLAP}}
+    with song.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            check_cancel()
+            digest.update(chunk)
+            for h in stem_digests.values():
+                h.update(chunk)
+    keys = {n: h.hexdigest()[:32] for n, h in stem_digests.items()}
+    return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
+
+
 def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
@@ -87,7 +103,7 @@ def size() -> tuple[int, int]:
     if not root.is_dir():
         return 0, 0
     songs = [e for e in root.iterdir() if e.is_dir()]
-    return sum(f.stat().st_size for e in songs for f in e.iterdir()), len(songs)
+    return sum(f.stat().st_size for e in songs for f in e.iterdir()), sum(not e.name.startswith("lead-") for e in songs)
 
 
 def clear() -> None:

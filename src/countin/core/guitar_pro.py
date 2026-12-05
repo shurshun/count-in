@@ -1,5 +1,6 @@
 """Read the tempo, meter, and rehearsal marks of a Guitar Pro score."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 import math
 from pathlib import Path
@@ -48,6 +49,76 @@ class Score:
 
     def aligned(self, bar: int, at: float, duration: float, second: tuple[int, float] | None = None):
         return self._aligned(*self.alignment(bar, at, second), duration)
+
+    def fit_bars(self, bar: int, at: float, duration: float, downbeats, second=None):
+        """Fit each played measure to nearby detected downbeats, with the manual anchors fixed."""
+        offset, scale = self.alignment(bar, at, second)
+        boundaries = (*self.starts, self.duration)
+        expected = [offset + t * scale for t in boundaries]
+        detected = sorted(set(float(t) for t in downbeats if 0 <= t < duration))
+        fixed = {bar: at}
+        if second is not None:
+            fixed[second[0]] = second[1]
+        matched = dict(fixed)
+        eligible = 0
+        for i, target in enumerate(expected):
+            if i in fixed or not 0 <= target < duration or (self.pickup and i == 0):
+                continue
+            eligible += 1
+            left = target - expected[i - 1] if i else expected[1] - target
+            right = expected[i + 1] - target if i + 1 < len(expected) else left
+            radius = .4 * min(left, right)
+            j = bisect_left(detected, target)
+            nearby = detected[max(0, j - 1):j + 1]
+            if nearby:
+                best = min(nearby, key=lambda t: abs(t - target))
+                if abs(best - target) <= radius:
+                    matched[i] = best
+        count = len(matched) - len(fixed)
+        if count < max(2, math.ceil(.55 * eligible)):
+            return None
+
+        knots = sorted(matched)
+        times = []
+        for i, target in enumerate(expected):
+            j = bisect_right(knots, i)
+            left, right = knots[max(0, j - 1)], knots[min(j, len(knots) - 1)]
+            weight = (target - expected[left]) / (expected[right] - expected[left]) if left != right else 0.
+            correction = (1 - weight) * (matched[left] - expected[left]) + weight * (matched[right] - expected[right])
+            times.append(target + correction)
+
+        def mapped(t):
+            i = min(len(boundaries) - 2, max(0, bisect_right(boundaries, t) - 1))
+            factor = (times[i + 1] - times[i]) / (boundaries[i + 1] - boundaries[i])
+            return times[i] + (t - boundaries[i]) * factor, factor
+
+        first = next((t for t in times[int(self.pickup):-1] if 0 <= t < duration), None)
+        if first is None:
+            return None
+        sections = []
+        starts = [s.start for s in self.sections]
+        bar_starts = set(self.starts)
+        for stamp in sorted(bar_starts.union(starts)):
+            source = self.sections[bisect_right(starts, stamp) - 1]
+            start, factor = mapped(stamp)
+            if start >= duration - EPSILON:
+                break
+            bpm = source.bpm / factor
+            if not .5 <= bpm <= 5120:
+                return None
+            # Each written bar begins on its own mapped downbeat, including every passage through a repeat.
+            old_anchor = stamp if stamp in bar_starts else source.anchor
+            anchor = start + (old_anchor - stamp) * factor
+            row = replace(source, start=max(0., start), bpm=bpm, anchor=anchor)
+            if sections and row.start == 0:
+                sections[-1] = row
+            else:
+                sections.append(row)
+        if not sections:
+            return None
+        sections[0] = replace(sections[0], start=0., pickup_start=max(0., times[0]) if self.pickup and times[1] > 0 else None)
+        marks = [(time, name) for stamp, name in self.markers if 0 <= (time := mapped(stamp)[0]) < duration]
+        return sections, first, marks, times[-1], count, eligible
 
     def previous_markers(self, sections: list[Section], duration: float) -> list[tuple[float, str]]:
         """Recognize a prior import of this score, including files saved by the one-anchor importer."""

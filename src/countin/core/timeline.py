@@ -107,7 +107,8 @@ class Timeline:
                 return a + max(0.0, t - at) * rate
         return self.duration + (t - self.length) * self.speed
 
-    def audio(self, tracks: list[np.ndarray], sr: int, start: float, end: float, semis: float) -> list[np.ndarray]:
+    def audio(self, tracks: list[np.ndarray], sr: int, start: float, end: float, semis: float, *,
+              check_cancel=None, urgent=False) -> list[np.ndarray]:
         """Stretch the surviving slices together and keep every part sample-aligned with the time map."""
         out = [[] for _ in tracks]
         offset = round(start * sr)
@@ -119,7 +120,10 @@ class Timeline:
             fade_in = k > 0 and a > pieces[k - 1][1] + 1e-8
             fade_out = k + 1 < len(pieces) and b < pieces[k + 1][0] - 1e-8
             ramp = np.linspace(0, 1, fade, endpoint=False, dtype=np.float32)[:, None] if fade and (fade_in or fade_out) else None
-            for parts, part in zip(out, rd.stretch_many([x[i:j] for x in tracks], sr, rate, semis)):
+            if check_cancel:
+                check_cancel()
+            for parts, part in zip(out, rd.stretch_many([x[i:j] for x in tracks], sr, rate, semis,
+                                                       check_cancel=check_cancel, urgent=urgent)):
                 part = part[:n] if len(part) >= n else np.pad(part, ((0, n - len(part)), (0, 0)))
                 if ramp is not None:
                     part = part.copy()

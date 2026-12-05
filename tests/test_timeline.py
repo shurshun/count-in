@@ -9,6 +9,32 @@ from countin import gui
 from countin.core import analyze, daw, songs, tempo, timeline, zones
 
 
+def test_short_preview_from_song_start_keeps_the_full_slow_count_in(tmp_path):
+    sr = 8000
+    pcm = np.zeros((20 * sr, 2), np.float32)
+    track = gui.Track(tmp_path / "song.wav", duration=20., bpm=60., t0=0.)
+    settings = gui.Settings("even", 2, "4/4", None, 0., speed=.85)
+    _, _, stems, _, _, _, _, state = gui.preview_job(
+        gui.Job(None), track, settings, pcm, sr, None, False, starter_at=0., starter_from_count=True)
+    clicks = stems["click"][0][:, 0] != 0
+    assert state.starter
+    assert state.source_at(0.) == pytest.approx(-8., abs=1 / sr)
+    assert np.count_nonzero(clicks & ~np.r_[False, clicks[:-1]]) == 8
+
+
+def test_short_preview_after_a_cut_exposes_only_its_real_audio(tmp_path):
+    sr = 8000
+    pcm = np.full((200 * sr, 2), .25, np.float32)
+    track = gui.Track(tmp_path / "song.wav", duration=200., bpm=120., t0=1.,
+                      edits=(timeline.Edit(5., 6.),))
+    settings = gui.Settings("even", 1, "4/4", None, 0.)
+    _, base, _, _, _, _, _, state = gui.preview_job(
+        gui.Job(None), track, settings, pcm, sr, None, False, starter_at=180.)
+    assert len(base) / sr == pytest.approx(17.5, abs=1 / sr)
+    assert state.sample_at(30., sr, len(base)) is None
+    np.testing.assert_array_equal(base[state.sample_at(180., sr, len(base))], [.25, .25])
+
+
 def test_play_after_waveform_seek_reuses_ready_audio(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, QSettings, Qt
@@ -41,9 +67,10 @@ def test_play_after_waveform_seek_reuses_ready_audio(tmp_path, monkeypatch):
 
         played = []
 
-        def open_audio(base, stems, sr, start=0):
+        def open_audio(base, stems, sr, start=0, *, source_clock=None):
             # Use the real render and transport, with no physical audio device in tests.
             w.player.src, w.player.sr, w.player.pos = (base, stems), sr, start
+            w.player._source_clock = source_clock
             w.player.done = False
             played.append(base)
 
@@ -56,7 +83,8 @@ def test_play_after_waveform_seek_reuses_ready_audio(tmp_path, monkeypatch):
 
         play_from(1.)
         for _ in range(300):
-            if w.job is None:
+            assert not w.prog_panel.isVisible()
+            if played:
                 break
             QTest.qWait(10)
         assert w.play_start is not None and len(played) == 1
@@ -100,7 +128,7 @@ def test_pause_count_in_uses_next_tempo_and_meter_in_preview_and_export(tmp_path
     zone = zones.Zone(1, 1, count_in=True)
     track = gui.Track(source, analysis, duration=6., bars=bars, zones=[zone], zones_key=(),
                       sections=[tempo.Section(0., 120., "4/4", 0.), tempo.Section(4., 80., "6/8", 4.)])
-    settings = gui.Settings("even", 1, "4/4", None, 0, click_all=True, click_voice="cowbell")
+    settings = gui.Settings("even", 1, "4/4", None, 0, click_all=True, click_voice="cowbell", count_voice="stick")
     expected = [(2., "hihat"), *((t, "stick") for t in np.arange(2.5, 4., .25))]
 
     clicks = gui.song_clicks_for(track, settings)
@@ -108,7 +136,7 @@ def test_pause_count_in_uses_next_tempo_and_meter_in_preview_and_export(tmp_path
     assert [(c.time, c.accent) for c in clicks if 2.5 <= c.time < 4.] == [(t, t == 2.5) for t in np.arange(2.5, 4., .25)]
     assert [(c.time, c.voice) for c in clicks if 4. <= c.time < 5.5] == [(4., "cowbell"), (4.75, "cowbell")]
 
-    job = SimpleNamespace(report=lambda *_: None)
+    job = gui.Job(None)
     _, base, stems, _, _, _, _, state = gui.preview_job(job, track, settings, pcm, sr, None, False)
     waveform, _ = stems["click"]
     offset = round(state.seconds_at(0) * sr)
@@ -157,7 +185,7 @@ def test_cuts_and_section_speed_align_playback_clicks_and_exports(tmp_path):
                       edits=(timeline.Edit(0., 1.), timeline.Edit(3., 3.6), timeline.Edit(4., 5.8, .9),
                              timeline.Edit(7.5, 8.)))
     settings = gui.Settings("even", 1, "4/4", None, 0, fill=False, click_all=True, fmt="wav")
-    job = SimpleNamespace(report=lambda *_: None)
+    job = gui.Job(None)
 
     _, base, stems, _, _, _, _, state = gui.preview_job(job, track, settings, pcm, sr, None, False)
     assert len(base) / sr == pytest.approx(8.1, abs=1 / sr)
@@ -245,7 +273,8 @@ def test_selection_export_uses_its_meter_and_effective_speed(tmp_path):
     sf.write(source, np.concatenate([before, selected, before]), sr, subtype="FLOAT")
     track = gui.Track(source, duration=6., sections=[tempo.Section(0., 120, "4/4", 0.),
                       tempo.Section(2., 80, "6/8", 2.)], edits=(timeline.Edit(2., 4., .70),))
-    settings = gui.Settings("even", 1, "4/4", None, 0, fill=False, fmt="wav", training=(2., 4., 1))
+    settings = gui.Settings("even", 1, "4/4", None, 0, fill=False, fmt="wav", training=(2., 4., 1),
+                            count_voice="stick")
     assert gui.edit_clock(track, settings).rate_at(2.) == pytest.approx(.75)
     assert track.edits[0].speed == .70
     job = SimpleNamespace(report=lambda *_: None)

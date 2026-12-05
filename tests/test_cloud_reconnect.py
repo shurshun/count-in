@@ -28,6 +28,45 @@ def http_error(request, code):
     return urllib.error.HTTPError(request.full_url, code, "", None, io.BytesIO(b""))
 
 
+def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch):
+    monkeypatch.setattr(cloud, "key", lambda: "reopen-test-token")
+    pcm = np.full((64, 2), .125, dtype=np.float32)
+    request_ids = []
+    uploads = []
+    starts = []
+    closed = False
+    path = "/v1/jobs/reopen-test"
+    stem = f"{path}/stems/guitar.flac"
+
+    def transport(method, url, token, body=None, **kwargs):
+        nonlocal closed
+        if method == "POST" and url == "/v1/jobs":
+            request_ids.append(body["request_id"])
+            if starts and request_ids[-1] == request_ids[0]:
+                return {"id": "reopen-test", "status": "done", "stems": {"guitar": stem}}
+            return {"id": "reopen-test", "status": "uploading", "upload": f"{path}/input"}
+        if method == "PUT":
+            uploads.append(url)
+            return {"ok": True}
+        if method == "POST" and url == f"{path}/start":
+            starts.append(url)
+            closed = True
+            return {"id": "reopen-test", "status": "queued"}
+        if method == "GET" and url == stem:
+            data = io.BytesIO()
+            sf.write(data, pcm, 8000, format="FLAC")
+            return data.getvalue()
+        pytest.fail(f"unexpected request: {method} {url}")
+
+    monkeypatch.setattr(cloud, "_call", transport)
+    with pytest.raises(cloud.Cancelled):
+        cloud.separate(pcm, 8000, "9" * 32, lambda *_: None, lambda: closed)
+    parts = cloud.separate(pcm, 8000, "9" * 32, lambda *_: None, lambda: False)
+    assert request_ids == [request_ids[0]] * 2
+    assert uploads == [f"{path}/input"] and starts == [f"{path}/start"]
+    np.testing.assert_array_equal(parts["guitar"], pcm)
+
+
 def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
     monkeypatch.setattr(cloud, "key", lambda: "test-token")
     ticks = iter(range(1_000))

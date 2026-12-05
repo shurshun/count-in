@@ -5,6 +5,7 @@ backend runs it on a RunPod GPU or returns the parts it kept from an earlier run
 nothing from the monthly limit. Parts come back as 16-bit FLAC, the same as the local stem cache.
 """
 
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -32,6 +33,8 @@ POLL_S = 2.0
 OVERLAPS = (2, 4, 8)  # windows per chunk the backend accepts; more is slower and a little cleaner
 BLOCK = 256 * 1024
 STEPS = 1000  # progress resolution while files move
+_request_ids: dict[tuple, str] = {}
+_request_lock = threading.Lock()
 
 
 class CloudError(Exception):
@@ -334,13 +337,25 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     gain = 1.0 / peak if peak > 1.0 else 1.0
 
     progress(_("Проверка песни на сервере"), 0, 0)
-    payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap, "request_id": uuid4().hex}
+    scope = (hashlib.sha256(token.encode()).digest(), song_hash, overlap, len(pcm), sr)
+    with _request_lock:
+        request_id = _request_ids.setdefault(scope, uuid4().hex)
+    payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap, "request_id": request_id}
     app_version = current_version()
     if app_version != "0":
         payload["app_version"] = app_version
     if track_title:
         payload["track_title"] = track_title
-    job = request("POST", "/v1/jobs", payload)
+    def forget_request():
+        with _request_lock:
+            if _request_ids.get(scope) == request_id:
+                _request_ids.pop(scope, None)
+
+    try:
+        job = request("POST", "/v1/jobs", payload)
+    except CloudError:
+        forget_request()
+        raise
     path = f"/v1/jobs/{job['id']}"
     if job["status"] == "uploading":
         if not job.get("input_uploaded"):
@@ -366,6 +381,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
             p = job.get("progress") or {}
             progress(_("Разделение в облаке"), p.get("done", 0), p.get("total", 0))
         else:
+            forget_request()
             raise CloudError(job.get("error") or job["status"])
         _wait(POLL_S, cancelled)
         job = request("GET", path)
@@ -396,9 +412,12 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
         return x / gain if gain != 1.0 else x
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = {pool.submit(download, name, link): name for name, link in links.items()}
+        # Put guitar in the first batch of requests alongside the other backing stems.
+        order = sorted(links, key=lambda name: name != "guitar")
+        futures = {pool.submit(download, name, links[name]): name for name in order}
         try:
             parts = {futures[f]: f.result() for f in as_completed(futures)}
         finally:
             stop_downloads.set()
+    forget_request()
     return {name: parts[name] for name in links}

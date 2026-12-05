@@ -67,17 +67,25 @@ def quiet_bars(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, t
     the hit and the time never drops.
     A quiet run that reaches the last bar is the song's ending, not a pause, so it is left out.
     """
-    def quiet(a: float, b: float) -> bool:
-        x = pcm[int(a * sr) : int(b * sr)]
-        return bool(len(x)) and level_db(x) - reference_db < threshold_db
+    return quiet_from_levels(*pause_levels(pcm, sr, bars, reference_db), threshold_db)
 
-    out = {i for i, bar in enumerate(bars) if quiet(bar.start, _head_end(bar))}
+
+def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float) -> tuple[list[float], list[float]]:
+    def measure(a, b):
+        x = pcm[int(a * sr):int(b * sr)]
+        return level_db(x) - reference_db if len(x) else float("inf")
+
+    return ([measure(bar.start, _head_end(bar)) for bar in bars],
+            [measure(bar.beats[1], bar.end) if len(bar.beats) > 1 else float("inf") for bar in bars])
+
+
+def quiet_from_levels(heads, tails, threshold_db):
+    out = {i for i, db in enumerate(heads) if db < threshold_db}
     for a, _b in ranges(out):
-        lead = bars[a - 1] if a > 0 else None
-        if lead is not None and len(lead.beats) > 1 and quiet(lead.beats[1], lead.end):
+        if a > 0 and tails[a - 1] < threshold_db:
             out.add(a - 1)
     for a, b in ranges(out):
-        if b == len(bars) - 1:
+        if b == len(heads) - 1:
             out -= set(range(a, b + 1))
     return out
 
@@ -92,9 +100,13 @@ def auto_threshold(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: floa
     out; the rest fall into bars with only bleed or tails left and bars with music, and Otsu's split of the two
     in dB puts the threshold in the gap, within -36..-12 dB (above -12 a bass-and-drums section would turn into
     a pause). None when there is no clear quiet group, so the slider keeps its value."""
-    lv = np.array([level_db(pcm[int(b.start * sr) : int(_head_end(b) * sr)]) - reference_db
-                   for b in bars if b.end > b.start])
-    lv = np.sort(lv[lv > -40.0])
+    heads, _tails = pause_levels(pcm, sr, bars, reference_db)
+    return threshold_from_levels(heads)
+
+
+def threshold_from_levels(heads):
+    lv = np.array(heads)
+    lv = np.sort(lv[np.isfinite(lv) & (lv > -40.)])
     n = len(lv)
     if n < 4:
         return None
