@@ -16,14 +16,18 @@ on:
         description: "Commit behind the stable tag"
         type: string
         required: false
-      dev_build_number:
-        description: "Public dev build number (optional, defaults to the workflow run number)"
-        type: string
-        required: false
       publish_dev:
         description: "Publish both dev builds on the public dev prerelease"
         type: boolean
         default: false
+
+env:
+  DEV_RELEASE_TAG: dev-0.10.0-1
+
+# Hold the queue from number allocation through publication. Other builds can run independently.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10' && 'count-in-dev-build' || format('count-in-build-{0}', github.run_id) }}
+  queue: max
 
 jobs:
   # A PR that only bumps the version needs no new bundles: the tag build makes the release ones.
@@ -90,11 +94,38 @@ jobs:
             fi
           done
 
+  dev-number:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      number: ${{ steps.number.outputs.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pick the next Dev build number
+        id: number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DEV_RELEASE_TAG")
+          jq -e '.prerelease and (.draft | not)' <<< "$release" >/dev/null
+          last=$(jq -erf .github/scripts/dev-build-number.jq <<< "$release")
+          number=$((last + 1))
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "Next Dev build: dev$number"
+
   build:
-    needs: [changes, reuse]
+    needs: [changes, reuse, dev-number]
 
     # Tags without a PR build to reuse and manual runs always build; a failed check builds too.
-    if: ${{ !cancelled() && needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
+    if: >-
+      ${{ !cancelled() &&
+          (needs.dev-number.result == 'success' || needs.dev-number.result == 'skipped') &&
+          needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -171,11 +202,10 @@ jobs:
         id: dev-version
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10'
         env:
-          DEV_BUILD_NUMBER: ${{ inputs.dev_build_number }}
+          DEV_BUILD_NUMBER: ${{ needs.dev-number.outputs.number }}
         run: |
-          number=${DEV_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}
-          [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid dev build number" >&2; exit 1; }
-          uv version --no-sync --bump patch --bump "dev=$number"
+          [[ "$DEV_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid dev build number" >&2; exit 1; }
+          uv version --no-sync --bump patch --bump "dev=$DEV_BUILD_NUMBER"
           echo "version=$(uv version --short)" >> "$GITHUB_OUTPUT"
 
       - run: uv sync --locked
@@ -276,6 +306,9 @@ jobs:
       DEV_VERSION: ${{ needs.build.outputs.dev_version }}
       STABLE_TAG: ${{ inputs.stable_tag }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: Count-In-*.zip
@@ -284,23 +317,38 @@ jobs:
       - name: Publish verified dev archives
         run: |
           set -euo pipefail
-          [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]
-          tag=dev-0.10.0-1
+          [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[1-9][0-9]*$ ]]
+          tag=$DEV_RELEASE_TAG
           release=$(gh api "repos/$GH_REPO/releases/tags/$tag")
           jq -e '.prerelease and (.draft | not)' <<< "$release" >/dev/null
+          last=$(jq -erf .github/scripts/dev-build-number.jq <<< "$release")
+          number=${DEV_VERSION##*.dev}
+          if (( number != last + 1 )); then
+            if (( number != last )) || ! jq -e --arg version "$DEV_VERSION" '
+              any(.assets[]; .state == "uploaded" and (.name == ("Count-In-dev-" + $version + "-windows-x64.zip")
+                  or .name == ("Count-In-dev-" + $version + "-macos-arm64.zip")))
+            ' <<< "$release" >/dev/null; then
+              echo "::error::Cannot publish dev$number after dev$last. Start a new Dev build to allocate the next number."
+              exit 1
+            fi
+          fi
           for platform in windows-x64 macos-arm64; do
             test -s "Count-In-$platform.zip"
             mv "Count-In-$platform.zip" "Count-In-dev-$DEV_VERSION-$platform.zip"
           done
+          pending=()
           for platform in windows-x64 macos-arm64; do
             asset="Count-In-dev-$DEV_VERSION-$platform.zip"
             existing=$(jq -r --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest // "missing"' <<< "$release")
             if [[ -z "$existing" ]]; then
-              gh release upload "$tag" "$asset"
+              pending+=("$asset")
             else
               digest=$(sha256sum "$asset" | cut -d ' ' -f 1)
               [[ "$existing" == "sha256:$digest" ]] || { echo "Different archive already published: $asset" >&2; exit 1; }
             fi
+          done
+          for asset in "${pending[@]}"; do
+            gh release upload "$tag" "$asset"
           done
           if [[ -n "$STABLE_TAG" && "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" != "$STABLE_TAG" ]]; then
             echo "::notice::A newer stable release is already current. The archives were uploaded without replacing the dev download links."
