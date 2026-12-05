@@ -8,6 +8,24 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.2", "2026-12-06", [
+        ("**Faster playback.** Audio is prepared in the background and reused for playback and seeking. "
+         "Speed changes keep the current playback position.",
+         "**Быстрее воспроизведение.** Аудио готовится в фоне и используется повторно при запуске и перемотке. "
+         "При смене скорости сохраняется текущая позиция."),
+        ("**Smoother zoom.** Waveform and grid redraws do less work during playback, and the zoom buttons keep "
+         "the playhead in view.",
+         "**Плавнее зум.** Волна и сетка требуют меньше работы при отрисовке во время игры, а кнопки зума "
+         "держат плейхед в кадре."),
+        ("**Guitar Pro.** Align bars to detected downbeats and remove an import from a saved song. "
+         "Choose which imported section names to remove.",
+         "**Guitar Pro.** Подгоняйте такты по сильным долям записи и удаляйте импорт у сохранённой песни. "
+         "Можно выбрать, какие импортированные метки убрать."),
+        ("**Guitar and clicks.** Experimental lead-guitar reduction uses the separated guitar stem and can be "
+         "toggled during playback. Closed hi-hat is the new default count-in sound.",
+         "**Гитара и отсчёт.** Экспериментальное приглушение соло использует гитарную дорожку и "
+         "переключается на ходу. По умолчанию отсчёт звучит закрытым хай-хэтом."),
+    ]),
     ("0.12.0", "2026-11-30", [
         ("**Guitar Pro import.** Bring in tempo, time signatures and section names. Align the score to the audio "
          "by its first bar and, optionally, a second bar near the end.",

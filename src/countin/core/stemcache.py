@@ -37,6 +37,20 @@ def key(song: Path, overlap: int | None = None) -> str:
     return h.hexdigest()[:32]
 
 
+def source_keys(song: Path, check_cancel) -> tuple[str, str]:
+    """Hash the song and local model cache key in a single read."""
+    from . import stems
+
+    song_digest = hashlib.sha256()
+    stem_digest = hashlib.sha256(f"{stems.MODEL}/{stems.OVERLAP}".encode())
+    with song.open("rb") as file:
+        while chunk := file.read(1 << 20):
+            check_cancel()
+            song_digest.update(chunk)
+            stem_digest.update(chunk)
+    return song_digest.hexdigest()[:32], stem_digest.hexdigest()[:32]
+
+
 def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
