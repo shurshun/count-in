@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from countin.core import cloud
+from countin.core import cloud, stemcache
 from countin.i18n import _
 
 
@@ -67,14 +67,17 @@ def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch):
     np.testing.assert_array_equal(parts["guitar"], pcm)
 
 
-def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
+def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch, tmp_path):
     monkeypatch.setattr(cloud, "key", lambda: "test-token")
     ticks = iter(range(1_000))
     monkeypatch.setattr(cloud, "time", SimpleNamespace(sleep=lambda _seconds: None, monotonic=ticks.__next__))
     pcm = np.full((64, 2), .125, dtype=np.float32)
     wav = io.BytesIO()
-    sf.write(wav, pcm, 8000, format="FLAC")
+    with sf.SoundFile(wav, "w", 8000, 2, format="FLAC", subtype="PCM_16") as audio:
+        audio.title = "Cloud stem fixture"
+        audio.write(pcm)
     flac = wav.getvalue()
+    assert b"Cloud stem fixture" in flac
     job_path = "/v1/jobs/test-job"
     stems = {part: f"{job_path}/stems/{part}.flac" for part in ("guitar", "vocals")}
     opens = Counter()
@@ -118,7 +121,9 @@ def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
         return response(json.dumps(result).encode(), "application/json")
 
     monkeypatch.setattr(cloud, "_open", open_request)
-    parts = cloud.separate(pcm, 8000, "1" * 32, lambda *args: progress.append(args), lambda: False)
+    downloaded = {}
+    parts = cloud.separate(pcm, 8000, "1" * 32, lambda *args: progress.append(args), lambda: False,
+                           cache_flac=downloaded)
 
     assert len(create_bodies[0]["request_id"]) == 32
     assert create_bodies == [create_bodies[0]] * 3
@@ -128,6 +133,10 @@ def test_cloud_reconnect_keeps_the_job_and_completed_parts(monkeypatch):
     assert set(parts) == {"guitar", "vocals"}
     for part in parts.values():
         np.testing.assert_array_equal(part, pcm)
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path)
+    stemcache.save("song", parts, 8000, flacs=downloaded)
+    assert downloaded.keys() == parts.keys()
+    assert all((tmp_path / "song" / f"{name}.flac").read_bytes() == flac for name in stems)
     assert sum("восстановления соединения" in text or "reconnect" in text for text, _, _ in progress) == 6
     travel = [done for text, done, _total in progress if text == _("Скачивание дорожек")]
     assert travel == sorted(travel)

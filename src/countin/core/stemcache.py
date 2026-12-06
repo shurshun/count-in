@@ -53,7 +53,7 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
     return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
 
 
-def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] | None:
+def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -61,24 +61,40 @@ def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] |
     files = [d / f"{name}.flac" for name in names]
     if not all(f.is_file() for f in files):
         return None
-    with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL: about 3x faster
-        ys = list(ex.map(lambda f: sf.read(f, dtype="float32", always_2d=True)[0], files))
+    def decode(path):
+        return sf.read(path, dtype="float32", always_2d=True)[0]
+
+    if parallel:
+        with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL
+            ys = list(ex.map(decode, files))
+    else:
+        ys = list(map(decode, files))
     if any(len(y) != length for y in ys):
         return None
     os.utime(d)  # recently used: pruned last
     return dict(zip(names, ys))
 
 
-def save(k: str, stems: dict[str, np.ndarray], sr: int) -> None:
+def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, bytes] | None = None,
+         check_cancel=None) -> None:
     """Writes the stems into a temporary folder and renames it, so a half-written entry never loads."""
     d = folder() / k
     part = d.with_name(d.name + ".part")
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir(parents=True)
-    for name, y in stems.items():
-        sf.write(part / f"{name}.flac", np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
-    shutil.rmtree(d, ignore_errors=True)
-    part.rename(d)
+    try:
+        for name, y in stems.items():
+            if check_cancel is not None:
+                check_cancel()
+            path = part / f"{name}.flac"
+            if flacs is not None and name in flacs:
+                path.write_bytes(flacs[name])
+            else:
+                sf.write(path, np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
+        shutil.rmtree(d, ignore_errors=True)
+        part.rename(d)
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
     prune()
 
 

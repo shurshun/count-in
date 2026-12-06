@@ -9,6 +9,7 @@ import threading
 import random
 import time
 from collections import deque
+from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from html import escape
@@ -23,7 +24,7 @@ from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QIma
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QPlainTextEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
-    QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QStackedWidget, QStatusBar, QTextBrowser, QToolTip, QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTextBrowser, QToolTip, QVBoxLayout, QWidget,
 )
 
 from . import changes, i18n, update
@@ -543,6 +544,30 @@ def setup_log() -> None:
 
 # --- background work ---
 
+class AudioWork:
+    """Serializes expensive local preparation and gives playback exclusive access while it runs."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stage = None
+
+    @contextmanager
+    def run(self, stage, check_cancel):
+        while not self.lock.acquire(timeout=.1):
+            check_cancel()
+        began = time.monotonic()
+        try:
+            check_cancel()
+            self.stage = stage
+            yield
+        finally:
+            self.stage = None
+            self.lock.release()
+            elapsed = time.monotonic() - began
+            if elapsed >= .3:
+                log.info("local audio preparation: %s (%.2f s)", stage, elapsed)
+
+
 class Job(QRunnable):
     """Runs fn(job, *args) in a pool thread. fn calls job.report() between steps, which also checks for cancel."""
 
@@ -554,12 +579,17 @@ class Job(QRunnable):
         decoded = Signal(object)
         cache_miss = Signal(object)
 
-    def __init__(self, fn, *args):
+    def __init__(self, fn, *args, work=None, stage=None):
         super().__init__()
         self.fn, self.args = fn, args
         self.track_source = None
         self.signals = Job.Signals()
         self.cancelled = threading.Event()
+        self.work = work
+        self.stage = stage
+
+    def local_work(self, stage):
+        return self.work.run(stage, self.check_cancel) if self.work is not None else nullcontext()
 
     def report(self, text: str, done: int = 0, total: int = 0) -> None:
         self.check_cancel()
@@ -571,7 +601,8 @@ class Job(QRunnable):
 
     def run(self):
         try:
-            result = self.fn(self, *self.args)
+            with self.local_work(self.stage) if self.stage is not None else nullcontext():
+                result = self.fn(self, *self.args)
             if self.track_source is not None:
                 result = (self.track_source, *result[1:])
             self.signals.done.emit(result)
@@ -672,7 +703,7 @@ def cloud_overlap() -> int:
 
 
 def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None, *,
-           stem_keys=None, info=None) -> tuple[dict[str, np.ndarray], int | None, bool]:
+           stem_keys=None, info=None, cache_flac=None) -> tuple[dict[str, np.ndarray], int | None, bool]:
     """Stems from the separation process (core/worker.py), so the interface and the audio keep running. An
     urgent request, a preview excerpt, goes ahead of the whole-song separation. A whole song (song given) goes
     to the cloud when that is on; when the cloud fails, this computer separates it."""
@@ -693,7 +724,8 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             overlap = cloud_overlap()
             key = (stem_keys or {}).get(overlap) or stemcache.key(song, overlap)
             st = cloud.separate(pcm, sr, key, job.report, job.cancelled.is_set, overlap,
-                                track_title=track_title)
+                                track_title=track_title, cache_flac=cache_flac,
+                                local_work=job.local_work if job.stage is None else None)
             worker.separator().last = (time.monotonic() - began, _("в облаке"))
             return st, overlap, False
         except cloud.Cancelled:
@@ -702,8 +734,9 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             log.warning("cloud separation failed, separating here: %s", e)
             label = _("Облако недоступно, разделяю на этом компьютере")
             try:
-                local_key = (stem_keys or {}).get(None) or stemcache.key(song)
-                local = stemcache.load(local_key, tuple(p[0] for p in PARTS), len(pcm))
+                with job.local_work(label) if job.stage is None else nullcontext():
+                    local_key = (stem_keys or {}).get(None) or stemcache.key(song)
+                    local = stemcache.load(local_key, tuple(p[0] for p in PARTS), len(pcm), parallel=job.work is None)
             except (OSError, RuntimeError):
                 log.warning("local stem cache unreadable", exc_info=True)
                 local = None
@@ -711,9 +744,10 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
                 return local, None, True
     job.report(label)
     try:
-        st = worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
-                                        only=tuple(p[0] for p in PARTS), urgent=urgent,
-                                        cancelled=job.cancelled.is_set)
+        with job.local_work(label) if job.stage is None else nullcontext():
+            st = worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
+                                            only=tuple(p[0] for p in PARTS), urgent=urgent,
+                                            cancelled=job.cancelled.is_set)
         return st, None, False
     except worker.Cancelled:
         raise Cancelled
@@ -1117,7 +1151,7 @@ def zones_job(job: Job, t: Track, s: Settings, pcm: np.ndarray, sr: int, cached)
     return t, find_zones(t, pcm, sr, st, s), zones_key(s), (0, st)
 
 
-def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int):
+def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False):
     """Separates the whole song in the background right after it opens, or takes the stems from the disk cache
     when the song was separated before. Returns (track, (0, stems), from the cache)."""
     from .core import stemcache
@@ -1127,16 +1161,22 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int):
     requested_overlap = cloud_overlap() if cloud_on() else None
     try:
         k = t.stem_keys.get(requested_overlap) or stemcache.key(t.path, requested_overlap)
-        st = stemcache.load(k, names, len(pcm))
+        with job.local_work(_("Чтение дорожек из кэша")):
+            st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
+    except Cancelled:
+        raise
     except Exception:
         log.exception("stem cache unreadable")
         k, st = None, None
     if st is not None:
         return t, (0, st), True
     job.check_cancel()
+    if cache_only:
+        return t, None, False
     job.signals.cache_miss.emit(t)
+    flacs = {}
     st, actual_overlap, cached = _stems(job, pcm, sr, _("Разделение на дорожки"),
-                                       song=t.path, stem_keys=t.stem_keys, info=t.info)
+                                       song=t.path, stem_keys=t.stem_keys, info=t.info, cache_flac=flacs)
     if cached:
         return t, (0, st), True
     if k is not None:
@@ -1144,11 +1184,18 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int):
             try:
                 key = k if actual_overlap == requested_overlap else (
                     t.stem_keys.get(actual_overlap) or stemcache.key(t.path, actual_overlap))
-                stemcache.save(key, st, sr)
+                with job.local_work(_("Сохранение дорожек в кэш")):
+                    stemcache.save(key, st, sr, flacs=flacs if actual_overlap is not None else None,
+                                   check_cancel=job.check_cancel)
+            except Cancelled:
+                return
             except Exception:
                 log.exception("stem cache not written")
 
-        threading.Thread(target=keep, name="stem-cache", daemon=True).start()  # writing takes a few seconds
+        if job.work is None:
+            threading.Thread(target=keep, name="stem-cache", daemon=True).start()
+        else:
+            keep()
     return t, (0, st), False
 
 
@@ -1957,7 +2004,7 @@ class Wave(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(220)
+        self.setMinimumHeight(135)
         self.setMouseTracking(True)
         self.setToolTip(_("Option / Alt: потяните сетку, край или середину паузы для свободного сдвига."))
         self.env = None  # peak per millisecond
@@ -3036,6 +3083,8 @@ CLOUD_OVERLAP = "cloud/overlap"
 FILL_BUILD_KEY = "fill/buildup"
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
+EDITOR_SPLIT_KEY = "window/editorSplit"
+RESOURCE_MODE_KEY = "playback/conserveResources"
 RECENT_KEY = "recent/files"
 BOOST = 6  # dB a part slider goes above the mix
 TRAINER_LAPS = 2  # loop passes before the speed trainer adds 5%
@@ -3898,10 +3947,18 @@ class PrefsDialog(QDialog):
         self._count_cache()
 
         close = QPushButton(_("Готово"), objectName="primary", clicked=self.accept)
-        v = QVBoxLayout(self)
+        contents = QWidget()
+        v = QVBoxLayout(contents)
+        v.setContentsMargins(0, 0, 0, 0)
         v.addWidget(out)
         v.addWidget(look)
         v.addWidget(updates)
+        performance, performance_grid = card(_("Производительность"))
+        conserve = QCheckBox(_("Щадящий режим воспроизведения"), checked=pref_bool(RESOURCE_MODE_KEY, True))
+        conserve.setToolTip(_("Тяжёлая подготовка звука выполняется, пока воспроизведение остановлено."))
+        conserve.toggled.connect(parent._change_resource_mode)
+        performance_grid.addWidget(conserve, 0, 0)
+        v.addWidget(performance)
         v.addWidget(cache)
         from .core import cloud
 
@@ -3943,8 +4000,13 @@ class PrefsDialog(QDialog):
             self.cloud_job.signals.done.connect(self._cloud_info)
             self.cloud_job.signals.failed.connect(self._cloud_refused)
             self.pool.start(self.cloud_job)
+        dialog = QVBoxLayout(self)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        scroll.setWidget(contents)
+        dialog.addWidget(scroll)
         if sys.platform != "darwin":  # Mac settings windows save at once and close by the title bar
-            v.addWidget(close, 0, Qt.AlignRight)
+            dialog.addWidget(close, 0, Qt.AlignRight)
+        self.resize(550, min(contents.sizeHint().height() + 65, self.screen().availableGeometry().height() - 64))
         self._update()
 
     def _save_proxy(self):
@@ -4078,6 +4140,13 @@ class Window(QMainWindow):
         self.current: Track | None = None
         self.info: io.AudioInfo | None = None
         self.pcm, self.sr = None, 0
+        self.audio_work = AudioWork()
+        self.conserve_resources = pref_bool(RESOURCE_MODE_KEY, True)
+        self.audio_reserved = False
+        self.pending_buffer = None
+        self.wait_began = None
+        self.wait_progress = None
+        self.resource_timer = QTimer(self, interval=150, timeout=self._resource_wait_tick)
         self.stem_cache = None  # (first sample, stems) of the current track
         self.job: Job | None = None
         self.analysis_job: Job | None = None
@@ -5091,13 +5160,34 @@ class Window(QMainWindow):
         v.setSpacing(8)
         v.addLayout(edit_tools)
         v.addWidget(self.lane)
-        v.addWidget(self.wave, 1)
+        waveform = QWidget()
+        top = QVBoxLayout(waveform)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        top.addWidget(self.wave, 1)
         overview = Overview(self.wave, 46)
         overview.markerClicked.connect(self._goto_marker)
-        v.addWidget(overview)
-        v.addWidget(self._transport())
-        v.addSpacing(6)
-        v.addLayout(cards)
+        top.addWidget(overview)
+        bottom = QWidget()
+        controls = QVBoxLayout(bottom)
+        controls.setContentsMargins(0, 0, 0, 2)
+        controls.addWidget(self._transport())
+        controls.addSpacing(6)
+        controls.addLayout(cards)
+        controls.addStretch()
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        scroll.setWidget(bottom)
+        scroll.setMinimumHeight(90)
+        self.editor_split = QSplitter(Qt.Vertical, childrenCollapsible=False, handleWidth=9)
+        self.editor_split.addWidget(waveform)
+        self.editor_split.addWidget(scroll)
+        self.editor_split.setStretchFactor(0, 1)
+        self.editor_split.setStretchFactor(1, 0)
+        self.editor_split.setSizes([400, bottom.minimumSizeHint().height()])
+        saved_split = QSettings().value(EDITOR_SPLIT_KEY)
+        if saved_split:
+            self.editor_split.restoreState(saved_split)
+        v.addWidget(self.editor_split, 1)
         return page
 
     def _build_status(self):
@@ -5143,6 +5233,14 @@ class Window(QMainWindow):
     def _prefs(self):
         PrefsDialog(self).exec()
         self.check_music_access()
+
+    def _change_resource_mode(self, enabled):
+        self._stop()
+        self.conserve_resources = enabled
+        QSettings().setValue(RESOURCE_MODE_KEY, enabled)
+        self._cancel_preview()
+        self.ready_preview = None
+        self._queue_preview()
 
     def open_proxy_link(self, link: str):
         from .core import cloud
@@ -5495,7 +5593,7 @@ class Window(QMainWindow):
 
     def _decoded(self, result):
         t, pcm, sr = result
-        if t is self.current:
+        if t is self.current and not self.conserve_resources:
             self._start_separation(pcm, sr)
 
     def _analyzed(self, result):
@@ -6603,6 +6701,59 @@ class Window(QMainWindow):
         self.want_play = True
         self._queue_preview()
 
+    def _local_work(self):
+        return self.audio_work if self.conserve_resources else None
+
+    def _wait_for_audio(self):
+        if not self.resource_timer.isActive():
+            self.wait_began = time.monotonic()
+            self.resource_timer.start()
+
+    def _clear_audio_wait(self):
+        was_visible = self.resource_timer.isActive() and self.wait_began is not None
+        self.resource_timer.stop()
+        self.pending_buffer = self.wait_began = self.wait_progress = None
+        if was_visible:
+            self.hide_busy()
+
+    def _release_audio(self):
+        if self.audio_reserved:
+            self.audio_reserved = False
+            self.audio_work.lock.release()
+
+    def _resource_progress(self, text, done, total):
+        if not (self.want_play and self.resource_timer.isActive() and total):
+            return
+        stage = self.audio_work.stage
+        if all(job is None or self.sender() is not job.signals for job in (self.sep_job, self.preview_task)):
+            return
+        now = time.monotonic()
+        previous = self.wait_progress
+        if previous and previous[:2] == (stage, text) and done >= previous[3]:
+            _, _, started, first, *_ = previous
+        else:
+            started, first = now, done
+        left = (total - done) * (now - started) / (done - first) if done > first else None
+        self.wait_progress = stage, text, started, first, done / total, left
+
+    def _resource_wait_tick(self):
+        if self.pending_buffer is not None and not self.audio_work.lock.locked():
+            self._start_buffer(*self.pending_buffer)
+            if not self.resource_timer.isActive():
+                return
+        if not self.want_play:
+            self._clear_audio_wait()
+            return
+        elapsed = int(time.monotonic() - self.wait_began)
+        stage = self.audio_work.stage
+        title, fraction, remaining = stage or _("Готовлю воспроизведение…"), None, None
+        if self.wait_progress and stage and self.wait_progress[0] == stage:
+            title = self.wait_progress[1]
+            fraction, remaining = self.wait_progress[-2:]
+        eta = (_("осталось ~{m}:{s:02d}", m=int(remaining // 60), s=int(remaining % 60))
+               if remaining is not None else _("Прошло {m}:{s:02d}", m=elapsed // 60, s=elapsed % 60))
+        self.show_busy(title, _("Воспроизведение начнётся после подготовки звука."), fraction, eta)
+
     def _cancel_preview(self):
         self.full_preview_timer.stop()
         self.playback_cache_timer.stop()
@@ -6622,10 +6773,13 @@ class Window(QMainWindow):
             self._queue_preview(full=True)
 
     def _write_playback_cache(self):
+        if self.conserve_resources and (self.play_start is not None or self.want_play):
+            return
         pending, self.playback_cache_pending = self.playback_cache_pending, None
         if pending is None:
             return
-        job = self.playback_cache_job = Job(cache_playback_job, *pending)
+        job = self.playback_cache_job = Job(cache_playback_job, *pending,
+                                            work=self._local_work(), stage=_("Сохранение звука в кэш"))
         job.signals.done.connect(self._playback_cache_finished)
         job.signals.failed.connect(self._playback_cache_finished)
         job.signals.cancelled.connect(self._playback_cache_finished)
@@ -6638,7 +6792,8 @@ class Window(QMainWindow):
     def _preview_published(self, state):
         if state.cache_write is not None:
             self.playback_cache_pending, state.cache_write = state.cache_write, None
-            self.playback_cache_timer.start()
+            if not self.conserve_resources or self.play_start is None:
+                self.playback_cache_timer.start()
         if state.starter and (state.input_span[1] < len(self.pcm) - 1 or self.suppress_lead.isChecked()):
             self.full_preview_timer.start()
         else:
@@ -6655,6 +6810,18 @@ class Window(QMainWindow):
         t = self.current
         if self.job or self.restoring or not (t and t.analysis and self.pcm is not None):
             return
+        if self.conserve_resources:
+            if self.play_start is not None:
+                if not self.want_play:
+                    return
+                resume, preroll, end = self.resume_at, self.preroll, self.audition_end
+                self._stop()
+                self.resume_at, self.preroll, self.audition_end = resume, preroll, end
+                self.want_play = True
+            full = True
+            if self.want_play:
+                self.pending_buffer = None
+                self._wait_for_audio()
         settings = self._playback_settings()
         if self.sep_job and not self.stem_cache_checked:
             if self.want_play and self.play_start is None:
@@ -6688,8 +6855,10 @@ class Window(QMainWindow):
         snapshot = replace(t, zones=[replace(z) for z in t.zones] if t.zones is not None else None)
         task = self.preview_task = Job(preview_job, snapshot, settings, self.pcm, self.sr,
                                        self.stem_cache, separate, at, self.preview_audio, starter_at,
-                                       starter_from_count, self.lead_estimate if self.suppress_lead.isChecked() else None)
+                                       starter_from_count, self.lead_estimate if self.suppress_lead.isChecked() else None,
+                                       work=self._local_work(), stage=_("Сборка отрывка"))
         task.track_source = t
+        task.signals.progress.connect(self._resource_progress)
         task.signals.done.connect(self._preview_ready)
         task.signals.failed.connect(self._preview_failed)
         self.preview_pool.start(task)
@@ -6704,6 +6873,7 @@ class Window(QMainWindow):
             return
         if self.want_play:
             self.want_play, self.resume_at, self.preroll = False, None, False
+            self._clear_audio_wait()
             if self.ready_preview is not None and task.args[1].training:
                 self.trainer_steps = self.ready_preview.training[2] if self.ready_preview.training else 0
                 self._refresh()
@@ -6751,7 +6921,6 @@ class Window(QMainWindow):
         self.lead_preview = state if lead is not None else None
         self.ready_preview = state
         if self.want_play:
-            self.want_play = False
             self.status.setText(clip_note(clipped) or (_("Уровни дорожек можно менять на ходу") if len(stems) > 1 else
                                 _("Пока дорожки разделяются, играет оригинал") if self.sep_job else ""))
             self._start_buffer(base, stems, sr, resume, preroll)
@@ -6769,12 +6938,22 @@ class Window(QMainWindow):
                 self.resume_at, self.preroll, self.want_play = resume, preroll, True
                 self._queue_preview(full=True)
             return
+        if self.conserve_resources:
+            if not self.audio_work.lock.acquire(blocking=False):
+                self.pending_buffer = (base, stems, sr, resume, preroll)
+                self.want_play = True
+                self._wait_for_audio()
+                return
+            self.audio_reserved = True
+        self.want_play = False
+        self._clear_audio_wait()
         try:
             self.player.play(base, stems, sr, start=sample, source_clock=state)
         except Exception as e:  # no output device, unsupported channel count
             log.exception("audio output failed")
             self.status.setText(_("Не удалось воспроизвести: {e}", e=e))
             self.ready_preview = None
+            self._release_audio()
             return
         self.play_start = state.source_at(0.0)
         if resume is not None and preroll:
@@ -6828,6 +7007,7 @@ class Window(QMainWindow):
         if self.want_play and self.status.text() == _("Готовлю воспроизведение…"):
             self.status.clear()
         self.want_play, self.resume_at, self.preroll = False, None, False
+        self._clear_audio_wait()
         self.audition_end = None
         if self.click_job is not None:
             self.click_job.cancelled.set()
@@ -6836,11 +7016,24 @@ class Window(QMainWindow):
         if self.play_start is None:
             return
         self.player.stop()
+        self._release_audio()
         self.play_start = None
         self.play_timer.stop()
         self.wave.cursor_t = None
         self.wave.update()
         self._enable()
+        if self.conserve_resources:
+            if self.playback_cache_pending is not None:
+                self.playback_cache_timer.start()
+            self._prepare_lead()
+            if self.zones_pending:
+                track = self.current
+                QTimer.singleShot(0, self, lambda: self._resume_zones(track))
+
+    def _resume_zones(self, track):
+        if track is self.current and self.zones_pending:
+            self.zones_pending = False
+            self._auto_zones()
 
     def _save(self):
         if not self.save_b.isEnabled():
@@ -7017,6 +7210,8 @@ class Window(QMainWindow):
     def _prepare_lead(self):
         enabled = self.suppress_lead.isChecked()
         self.player.suppress_lead = enabled
+        if self.conserve_resources and (self.play_start is not None or self.want_play):
+            return
         if not enabled or not self.current or self.lead_job is not None or self.preview_task is not None:
             return
         state = self.ready_preview if "guitar" in self.player.src[1] else None
@@ -7028,7 +7223,8 @@ class Window(QMainWindow):
         prepared = self.lead_estimate[1] if self.lead_estimate and self.lead_estimate[0] is guitar else None
         if (state is not None and self.lead_preview is state) or (state is None and prepared is not None):
             return
-        self.lead_job = Job(prepare_lead_job, guitar, self.sr, prepared, state)
+        self.lead_job = Job(prepare_lead_job, guitar, self.sr, prepared, state,
+                            work=self._local_work(), stage=_("Готовлю приглушение соло…"))
         self.lead_job.signals.done.connect(self._lead_ready)
         self.lead_job.signals.failed.connect(self._lead_failed)
         self.status.setText(_("Готовлю приглушение соло…"))
@@ -7118,12 +7314,13 @@ class Window(QMainWindow):
 
     # --- background separation ---
 
-    def _start_separation(self, pcm=None, sr=None):
+    def _start_separation(self, pcm=None, sr=None, *, requested=False):
         if self.sep_job or self._full_stems() is not None:
             return
         pcm = self.pcm if pcm is None else pcm
         sr = self.sr if sr is None else sr
-        self.sep_job = Job(separate_job, self.current, pcm, sr)
+        cache_only = self.conserve_resources and not requested and not cloud_on()
+        self.sep_job = Job(separate_job, self.current, pcm, sr, cache_only, work=self._local_work())
         self.sep_job.signals.cache_miss.connect(self._stem_cache_missed)
         self.sep_job.signals.progress.connect(self._sep_progress)
         self.sep_job.signals.done.connect(self._separated)
@@ -7150,6 +7347,10 @@ class Window(QMainWindow):
     def _sep_progress(self, text: str, done: int, total: int):
         if self.analysis_job is not None or self.sep_job is None or self.sender() is not self.sep_job.signals:
             return
+        if self.want_play and self.conserve_resources:
+            if self.audio_work.stage:
+                self._resource_progress(text, done, total)
+            return
         # The cloud goes through stages (upload, queue, separation, download), each named and counted from zero.
         local = text == _("Разделение на дорожки")
         title = _("Разделяю на дорожки") if local else text
@@ -7174,6 +7375,9 @@ class Window(QMainWindow):
             return
         self.sep_job = None
         self.stem_cache_checked = True
+        if full is None:
+            self._queue_preview()
+            return
         self.stem_cache = full
         if self.analysis_job is not None:
             return
@@ -7191,7 +7395,8 @@ class Window(QMainWindow):
         for fn in todo:
             fn()
         self._auto_zones()
-        self._restart_preview()  # a preview that played without stems picks them up now
+        if not (self.conserve_resources and self.play_start is not None):
+            self._restart_preview()
         self._prepare_lead()
 
     def _sep_failed(self, msg: str):
@@ -7221,7 +7426,14 @@ class Window(QMainWindow):
         """Opens the take-vs-original window once the whole-song stems exist."""
         from .guitarmatch import GuitarMatchDialog
 
-        if self.pcm is None or self._wait_for_stems(self._guitar_match):
+        if self.pcm is None:
+            return
+        if self.conserve_resources and self.sep_job is not None and self.sep_job.args[-1] is True:
+            self._cancel_separation()
+        if self._full_stems() is None and self.conserve_resources and self.sep_job is None:
+            self._stop()
+            self._start_separation(requested=True)
+        if self._wait_for_stems(self._guitar_match):
             return
         st = self._full_stems()
         if st is None:
@@ -7258,7 +7470,8 @@ class Window(QMainWindow):
         self.mix_seq += 1
         self.mix_wanted = (t, wave_key, tuple(sorted(sl.items())))
         self.mix_pool.clear()
-        j = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio)
+        j = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio,
+                work=self._local_work(), stage=_("Подготовка волны и пауз"))
         j.signals.done.connect(self._mixed)
         self.mix_pool.start(j)
 
@@ -7289,6 +7502,9 @@ class Window(QMainWindow):
         if t:
             t.search_levels = search_levels(t, s)
         if not (t and t.analysis and self.pcm is not None and s.fill) or t.zones_key == search_key(t, s):
+            return
+        if self.conserve_resources and self.play_start is not None:
+            self.zones_pending = True
             return
         if self.job:
             self.zones_pending = True
@@ -7878,6 +8094,7 @@ class Window(QMainWindow):
     def closeEvent(self, e):
         self._flush_song()
         QSettings().setValue(GEOMETRY_KEY, self.saveGeometry())
+        QSettings().setValue(EDITOR_SPLIT_KEY, self.editor_split.saveState())
         # A ready update installs on quit too, like Sparkle does; it just does not relaunch.
         if self.staged:
             update.install_on_exit(update.installed_bundle(), self.staged, relaunch=False)

@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from uuid import uuid4
 
 import numpy as np
@@ -298,7 +299,8 @@ def _wait(seconds, cancelled):
 
 
 def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overlap: int = 4,
-             *, track_title: str | None = None) -> dict[str, np.ndarray]:
+             *, track_title: str | None = None,
+             cache_flac: dict[str, bytes] | None = None, local_work=None) -> dict[str, np.ndarray]:
     """Stems for the whole song, sample-aligned with pcm. report(text, done, total) shows progress;
     cancelled() stops waiting (the GPU job still finishes and stays in the cache)."""
     import soundfile as sf
@@ -332,9 +334,11 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
                         return current
         raise Cancelled
 
-    # Loud masters decode above full scale; the song goes up scaled down, the parts come back scaled up.
-    peak = float(np.abs(pcm).max()) if len(pcm) else 0.0
-    gain = 1.0 / peak if peak > 1.0 else 1.0
+    local_work = local_work or (lambda _stage: nullcontext())
+    # Recalculate on resumed jobs too, without allocating a whole-track absolute-value array.
+    with local_work(_("Подготовка песни к загрузке")):
+        peak = max(float(pcm.max()), -float(pcm.min())) if pcm.size else 0.0
+        gain = 1.0 / peak if peak > 1.0 else 1.0
 
     progress(_("Проверка песни на сервере"), 0, 0)
     scope = (hashlib.sha256(token.encode()).digest(), song_hash, overlap, len(pcm), sr)
@@ -364,8 +368,9 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
                 if current["status"] != "uploading" or current.get("input_uploaded"):
                     return current
 
-            progress(_("Подготовка песни к загрузке"), 0, 0)
-            flac = _flac(pcm * gain, sr)
+            with local_work(_("Подготовка песни к загрузке")):
+                progress(_("Подготовка песни к загрузке"), 0, 0)
+                flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
             mb = len(flac) / 1e6
             request("PUT", job["upload"], flac, recover=check_upload,
                     transfer=lambda d, n: progress(_("Загрузка песни на сервер, {mb:.0f} МБ", mb=mb),
@@ -404,12 +409,23 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     def download(name, link):
         got = request("GET", link, stopped=downloads_stopped,
                       transfer=lambda d, n: download_progress(name, min(d / n, 1.0) if n else 0.0))
-        x, _sr = sf.read(io.BytesIO(got), dtype="float32", always_2d=True)
-        x = x[: len(pcm)]
-        if len(x) < len(pcm):
-            x = np.pad(x, ((0, len(pcm) - len(x)), (0, 0)))
+        with local_work(_("Подготовка скачанных дорожек")):
+            if downloads_stopped():
+                raise Cancelled
+            with sf.SoundFile(io.BytesIO(got)) as audio:
+                if audio.samplerate != sr or audio.channels != pcm.shape[1]:
+                    raise CloudError("unexpected sample rate or channel count in cloud stem")
+                can_copy = (gain == 1.0 and audio.format == "FLAC" and audio.subtype == "PCM_16"
+                            and audio.frames == len(pcm))
+                x = audio.read(len(pcm), dtype="float32", always_2d=True)
+            if cache_flac is not None and can_copy and len(x) == len(pcm):
+                cache_flac[name] = got
+            if len(x) < len(pcm):
+                x = np.pad(x, ((0, len(pcm) - len(x)), (0, 0)))
+            if gain != 1.0:
+                x /= gain
         download_progress(name, 1.0)
-        return x / gain if gain != 1.0 else x
+        return x
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         # Put guitar in the first batch of requests alongside the other backing stems.
