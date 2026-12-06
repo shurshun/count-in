@@ -51,7 +51,7 @@ def source_keys(song: Path, check_cancel) -> tuple[str, str]:
     return song_digest.hexdigest()[:32], stem_digest.hexdigest()[:32]
 
 
-def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] | None:
+def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -59,8 +59,14 @@ def load(k: str, names: tuple[str, ...], length: int) -> dict[str, np.ndarray] |
     files = [d / f"{name}.flac" for name in names]
     if not all(f.is_file() for f in files):
         return None
-    with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL: about 3x faster
-        ys = list(ex.map(lambda f: sf.read(f, dtype="float32", always_2d=True)[0], files))
+    def decode(path):
+        return sf.read(path, dtype="float32", always_2d=True)[0]
+
+    if parallel:
+        with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL
+            ys = list(ex.map(decode, files))
+    else:
+        ys = list(map(decode, files))
     if any(len(y) != length for y in ys):
         return None
     os.utime(d)  # recently used: pruned last
