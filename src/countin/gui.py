@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
@@ -1281,13 +1281,16 @@ class Player:
             self._audible_blocks.clear()
             self._transport_revision += 1
 
-    def set_loop(self, loop, intro=None, start_intro=False):
+    def set_loop(self, loop, intro=None, start_intro=False, *, clamp_position=False):
         with self._fill_lock, self._transport_lock:
             if loop != self.loop or intro is None:
                 self.loop_intro_pos = None
             elif self.loop_intro_pos is not None and self.loop_intro_pos >= len(intro):
                 self.loop_intro_pos = None
             self.loop, self.loop_intro = loop, intro
+            if clamp_position and loop is not None and not loop[0] <= self.pos < loop[1]:
+                self.pos, self.ticks, self.done = loop[0], [], False
+                self._fade = None
             if start_intro and intro is not None:
                 self.pos, self.ticks, self.loop_intro_pos = loop[0], [], 0
             self._transport_revision += 1
@@ -1933,21 +1936,24 @@ class Wave(QWidget):
     """Waveform with beat lines, count-in clicks, pauses, a time ruler, a draggable first-downbeat marker and
     the play position.
 
-    Each pause carries a header with its number, meter and tempo; clicking it edits the pause, and its cross
-    removes it. Right-click on a pause removes it, right-click elsewhere adds a one-bar
-    pause; a pause edge has a handle and snaps to a beat. A plain click sets the play position.
+    Each pause carries a header with its number, meter and tempo; clicking it edits the pause and its cross
+    removes it. Right-click opens actions for the selection, pause or bar under the pointer.
     """
 
     t0Changed = Signal(float)
     zonesEdited = Signal(object)
     zoneClicked = Signal(int)
     spanSelected = Signal(bool)  # whether to open the actions menu after selection
+    loopResized = Signal(object)
+    waveMenu = Signal(float, QPoint)
     phaseDragged = Signal(float, float)
     markerMenu = Signal(int)  # a right-click on section marker i
     playFrom = Signal(float)
     playheadClicked = Signal()  # the user put the playhead somewhere by a click  # double-click: play from here
     navChanged = Signal()  # the play position or the current pause changed
     RULER = 20
+    RANGE_EDGE = 11
+    LOOP_LANE = 18
 
     def __init__(self):
         super().__init__()
@@ -1964,6 +1970,7 @@ class Wave(QWidget):
         self.selection_mode = False
         self.edits: tuple[timeline.Edit, ...] = ()
         self.loop: tuple[float, float, bool] | None = None  # loop start, end and whether it plays round
+        self.loop_preview: tuple[float, float] | None = None
         self.markers: list[tuple[float, str]] = []  # (song time, name) of the sections
         self.marker_boxes: list[tuple[QRectF, int]] = []  # hit boxes of the marker labels on the ruler
         self.peak, self.ref_db, self.threshold_db = 1.0, None, None  # for the pause threshold band
@@ -2236,6 +2243,8 @@ class Wave(QWidget):
             p.drawText(QRectF(x - 9, 3, 18, 18), Qt.AlignCenter, "1")
         if self.loop:
             la, lb, on = self.loop
+            if self.loop_preview is not None:
+                la, lb = self.loop_preview
             xa, xb = self.x_of(la), self.x_of(lb)
             band = QColor(accent)
             band.setAlpha(40 if on else 16)
@@ -2281,6 +2290,10 @@ class Wave(QWidget):
             p.drawRoundedRect(QRectF(x0, mid + gap, bw, max(mid - gap - 4, 0)), 3, 3)
 
         self._paint_pauses(p, w, wh)
+        if self.sel:
+            self._paint_range_grips(p, self.sel, wh / 2, 28, accent)
+        if self.loop:
+            self._paint_range_grips(p, (la, lb), wh - self.LOOP_LANE / 2, 14, band)
         if self.overlay is not None and self.overlay.isVisible():
             veil = QColor(self.palette().window().color())
             veil.setAlpha(225)
@@ -2397,6 +2410,34 @@ class Wave(QWidget):
             p.setPen(white)
             p.drawText(box, Qt.AlignCenter, text)
 
+    def _paint_range_grips(self, p: QPainter, span, center: float, height: int, color: QColor):
+        ink = QColor(on_accent(QApplication.instance()))
+        fill = QColor(color)
+        fill.setAlpha(255)
+        for at in span:
+            x = self.x_of(at)
+            if not -6 < x < self.width() + 6:
+                continue
+            p.setBrush(fill)
+            p.setPen(QPen(ink, 1))
+            p.drawRoundedRect(QRectF(x - 6, center - height / 2, 12, height), 4, 4)
+            for dx in (-1.6, 1.6):
+                p.drawLine(QPointF(x + dx, center - height / 5), QPointF(x + dx, center + height / 5))
+
+    def _range_handle(self, pos: QPointF):
+        bottom = self.height() - self.RULER
+        if not 24 <= pos.y() < bottom:
+            return None
+        # The bottom lane belongs to the loop even when its ends coincide with the selection.
+        kind = "loop-bounds" if self.loop and pos.y() >= bottom - self.LOOP_LANE else "select"
+        span = self.loop[:2] if kind == "loop-bounds" else self.sel
+        if not span:
+            return None
+        side = min((0, 1), key=lambda i: abs(self.x_of(span[i]) - pos.x()))
+        if abs(self.x_of(span[side]) - pos.x()) <= self.RANGE_EDGE:
+            return kind, side, span
+        return None
+
     def _near_marker(self, x: float) -> bool:
         return self.t0 is not None and abs(x - self.x_of(self.t0)) < 10
 
@@ -2416,25 +2457,38 @@ class Wave(QWidget):
                    key=lambda b: abs(b - at), default=fallback)
 
     def _selection_range(self, x: float, free: bool) -> tuple[float, float]:
-        _, _, fixed, _, origin, _ = self.drag
-        a = origin
+        _, _, side, previous, origin, _ = self.drag
         b = float(np.clip(self.t_of(max(0., min(x, self.width()))), 0., self.duration))
+        if side is not None:
+            a = previous[1 - side]
+            lo, hi = (0., a - .001) if side == 0 else (a + .001, self.duration)
+            if lo > hi:
+                return previous
+            b = min(max(b, lo), hi)
+            if self.beats and not free:
+                b = self._snap_beat(b, lo, hi, previous[side])
+            return (b, a) if side == 0 else (a, b)
+        a = origin
         if self.beats and not free:
             a, b = (self._snap_beat(t, 0.0, self.duration, t) for t in (a, b))
-        return tuple(sorted((a if fixed is None else fixed, b)))
+        return tuple(sorted((a, b)))
 
-    def _start_selection(self, x: float, popup: bool):
-        fixed = None
-        if self.sel:
-            edge = min(self.sel, key=lambda at: abs(self.x_of(at) - x))
-            if abs(self.x_of(edge) - x) <= 7:
-                fixed = self.sel[1] if edge == self.sel[0] else self.sel[0]
+    def _start_selection(self, x: float, popup: bool, handle=None):
         origin = float(np.clip(self.t_of(x), 0., self.duration))
-        self.drag = ("select", x, fixed, self.sel, origin, popup)
+        kind, side, span = handle if handle else ("select", None, self.sel)
+        self.drag = (kind, x, side, span, origin, popup)
         self.selection_pointer = None
 
+    def _preview_range(self, x: float, free: bool):
+        span = self._selection_range(x, free)
+        if self.drag[0] == "loop-bounds":
+            self.loop_preview = span
+        else:
+            self.sel = span
+        self.update()
+
     def _scroll_selection(self):
-        if not self.drag or self.drag[0] != "select" or self.selection_pointer is None:
+        if not self.drag or self.drag[0] not in ("select", "loop-bounds") or self.selection_pointer is None:
             self.selection_scroll.stop()
             return
         x, free = self.selection_pointer
@@ -2448,8 +2502,7 @@ class Wave(QWidget):
         self.show_range(self.v0 + step, self.v1 + step)
         if self.v0 == previous:
             self.selection_scroll.stop()
-        self.sel = self._selection_range(x, free)
-        self.update()
+        self._preview_range(x, free)
 
     def _resize_pause(self, x: float, free: bool) -> bool:
         _, z, side, x0, original = self.drag
@@ -2517,6 +2570,9 @@ class Wave(QWidget):
         if isinstance(QApplication.focusWidget(), QAbstractSpinBox):
             QApplication.focusWidget().clearFocus()  # a click on the waveform ends typing in a number field
         x, pos = e.position().x(), e.position()
+        if e.button() == Qt.LeftButton and (handle := self._range_handle(pos)):
+            self._start_selection(x, popup=False, handle=handle)
+            return
         if e.button() == Qt.LeftButton and self.duration and (
                 self.selection_mode or e.modifiers() & Qt.ShiftModifier or pos.y() > self.height() - self.RULER):
             self._start_selection(x, popup=not self.selection_mode)
@@ -2541,19 +2597,11 @@ class Wave(QWidget):
                 self.drag = ("phase", at, x)
             return
         if e.button() == Qt.RightButton:
-            if self.selection_mode and self.sel and self.sel[0] <= self.t_of(x) <= self.sel[1]:
-                self.spanSelected.emit(True)
-                return
             m = next((i for box, i in self.marker_boxes if box.contains(pos)), None)
             if m is not None:
                 self.markerMenu.emit(m)
-                return
-            at = self.t_of(x)
-            z = self._zone_at_time(at)
-            if z is not None:
-                self._set_zones(self.zones[:z] + self.zones[z + 1 :])
-            elif (bar := self._bar_at(at)) is not None:
-                self.add_zone(bar)
+            else:
+                self.waveMenu.emit(self.t_of(x), e.globalPosition().toPoint())
             return
         if e.button() == Qt.LeftButton and self._remove_pause_at(pos):
             return
@@ -2604,14 +2652,13 @@ class Wave(QWidget):
             self.update()
         elif self.drag and self.drag[0] == "phase":
             self.setCursor(Qt.SizeHorCursor)
-        elif self.drag and self.drag[0] == "select":
+        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
             if self.selection_pointer is not None or abs(x - self.drag[1]) > 4:
                 free = bool(e.modifiers() & Qt.AltModifier)
                 self.selection_pointer = (x, free)
-                self.sel = self._selection_range(x, free)
+                self._preview_range(x, free)
                 if not self.selection_scroll.isActive():
                     self.selection_scroll.start()
-                self.update()
         elif self.drag and self.drag[0] == "zone-move":
             _, z, x0, original = self.drag
             if not any(z is other for other in self.zones):
@@ -2640,7 +2687,8 @@ class Wave(QWidget):
             dt = (x - x0) / max(self.width(), 1) * (b - a)
             self.show_range(a - dt, b - dt)
         else:
-            edge = self.bars and self._near_edge(x)
+            handle = self._range_handle(e.position())
+            edge = not handle and self.bars and self._near_edge(x)
             close = next((i for box, i in self.closes if box.contains(e.position())), None)
             if (edge or None) != self.hover_edge or close != self.hover_close:
                 self.hover_edge = edge or None
@@ -2649,6 +2697,7 @@ class Wave(QWidget):
             on_label = any(box.contains(e.position()) for box, _i in self.labels)
             on_downbeat = e.position().y() < 22 and self._near_marker(x)
             self.setCursor(Qt.PointingHandCursor if close is not None else
+                           Qt.SizeHorCursor if handle else
                            Qt.CrossCursor if self.selection_mode else
                            Qt.PointingHandCursor if on_label else
                            Qt.SizeHorCursor if on_downbeat or edge else Qt.CrossCursor)
@@ -2664,6 +2713,11 @@ class Wave(QWidget):
             self.playFrom.emit(self.t_of(e.position().x()))
 
     def clear_selection(self) -> bool:
+        if self.drag and self.drag[0] == "loop-bounds":
+            self.drag = self.selection_pointer = self.loop_preview = None
+            self.selection_scroll.stop()
+            self.update()
+            return True
         if self.drag and self.drag[0] == "select":
             self.drag = None
             self.selection_scroll.stop()
@@ -2691,20 +2745,26 @@ class Wave(QWidget):
             else:
                 self.set_playhead(at, snap=False)
                 self.playheadClicked.emit()
-        elif self.drag and self.drag[0] == "select":
-            _, x0, _, previous, _, popup = self.drag
+        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
+            kind, x0, side, previous, _, popup = self.drag
             x = e.position().x()
             a, b = self._selection_range(x, bool(e.modifiers() & Qt.AltModifier))
             moved = self.selection_pointer is not None or abs(x - x0) > 4
             self.selection_scroll.stop()
             self.selection_pointer = None
-            changed = moved and b - a >= .001
+            changed = moved and b - a >= .000999 and (a, b) != previous
+            if kind == "loop-bounds":
+                self.drag = self.loop_preview = None
+                self.update()
+                if changed:
+                    self.loopResized.emit((a, b))
+                return
             self.sel = (a, b) if changed else previous
             self.drag = None
             self.update()
             if changed:
                 self.spanSelected.emit(popup)
-            elif not moved and not e.modifiers() & Qt.ShiftModifier:
+            elif side is None and not moved and not e.modifiers() & Qt.ShiftModifier:
                 if not self._remove_pause_at(e.position()):
                     self._clear_selection_on_click(e)
                     if not self.selection_mode:
@@ -4967,7 +5027,7 @@ class Window(QMainWindow):
         g.addWidget(QLabel(_("Паузы"), objectName="cardTitle"), g.rowCount(), 0, 1, 2)
         self.fill = QCheckBox(_("Заполнять паузы хай-хэтом"), checked=pref_bool(FILL_KEY, True))
         self.fill.setToolTip(_("Такты, где без убранных дорожек тихо, получают хай-хэт на каждую долю. "
-                               "Правый щелчок по паузе убирает её, рядом с паузой добавляет такт, края паузы тянутся мышью."))
+                               "Правый щелчок открывает меню, края паузы можно двигать мышью."))
         self.fill.setObjectName("rowCheck")
         g.addWidget(self.fill, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
         self.fill_build = QCheckBox(_("Нарастание к концу паузы"), checked=pref_bool(FILL_BUILD_KEY, False), objectName="rowCheck")
@@ -5002,6 +5062,8 @@ class Window(QMainWindow):
         self.wave.zonesEdited.connect(self._zones_edited)
         self.wave.zoneClicked.connect(self._edit_zone)
         self.wave.spanSelected.connect(self._span_selected)
+        self.wave.loopResized.connect(self._resize_loop)
+        self.wave.waveMenu.connect(self._wave_menu)
         self.wave.markerMenu.connect(self._marker_menu)
         self.wave.playFrom.connect(self._play_from)
         self.wave.playheadClicked.connect(self._seek)
@@ -6471,7 +6533,7 @@ class Window(QMainWindow):
         self.resume_at, self.zones_pending = None, False
         self.wave.play_t, self.wave.current_zone, self.wave.hover_edge = None, None, None
         self.wave.selection_scroll.stop()
-        self.wave.drag, self.wave.selection_pointer = None, None
+        self.wave.drag = self.wave.selection_pointer = self.wave.loop_preview = None
         self.wave.sel, self.wave.edits = None, ()
         self._span_selected(False)
         self.loop, self.loop_on = None, False
@@ -7479,6 +7541,34 @@ class Window(QMainWindow):
         elif chosen is clear:
             self.wave.clear_selection()
 
+    def _wave_menu(self, at: float, pos: QPoint):
+        w = self.wave
+        if self.current is None or self.current.analysis is None:
+            return
+        if w.sel is not None and w.sel[0] <= at <= w.sel[1]:
+            self._selection_menu()
+            return
+        menu = QMenu(self)
+        index = w._zone_at_time(at)
+        bar = w._bar_at(at)
+        if index is not None:
+            edit = menu.addAction(_("Настроить паузу…"))
+            remove = menu.addAction(_("Убрать паузу"))
+            chosen = menu.exec(pos)
+            index = w._zone_at_time(at)
+            if index is not None and chosen is edit:
+                self._edit_zone(index)
+            elif index is not None and chosen is remove:
+                w._set_zones(w.zones[:index] + w.zones[index + 1:])
+        elif bar is not None:
+            add = menu.addAction(_("Сделать такт паузой"))
+            if menu.exec(pos) is add and (bar := w._bar_at(at)) is not None:
+                w.add_zone(bar)
+        else:
+            go = menu.addAction(_("Перейти к такту…"))
+            if menu.exec(pos) is go:
+                self._goto_bar()
+
     def _activate_loop(self, span: tuple[float, float], rate: float | None = None):
         t = self.current
         clock = edit_clock(t, self.settings())
@@ -7490,6 +7580,23 @@ class Window(QMainWindow):
         self._apply_loop()
         self._refresh()
         self._play_at(span[0], preroll=True)
+
+    def _resize_loop(self, span: tuple[float, float]):
+        t = self.current
+        if t is None or self.loop is None or self.job:
+            return
+        clock = edit_clock(t, self.settings())
+        if clock.output_at(span[1]) - clock.output_at(span[0]) < .02:
+            self.status.setText(_("В выделении нет аудио для петли."))
+            return
+        self.loop = span
+        self.trainer_steps = self.player.laps = 0
+        self._apply_loop(clamp_position=True)
+        self._refresh()
+        if (self.loop_on and self.play_start is not None and self.audition_end is None
+                and (self.player.loop is None
+                     or self.ready_preview.sound[3] != audible_edits(t, self._playback_settings()))):
+            self._restart_preview()
 
     def _name_loop(self, span: tuple[float, float]):
         t = self.current
@@ -7714,7 +7821,7 @@ class Window(QMainWindow):
         self.player.seek(i, ticks)
         return True
 
-    def _apply_loop(self, _checked=False, *, start_intro=False):
+    def _apply_loop(self, _checked=False, *, start_intro=False, clamp_position=False):
         playing = self.play_start is not None
         loop = (self._out(self.loop[0]), self._out(self.loop[1])) if playing and self.loop_on and self.loop and self.audition_end is None else None
         if not loop or not 0 <= loop[0] < loop[1] <= len(self.player.src[0]):
@@ -7736,7 +7843,7 @@ class Window(QMainWindow):
                 hit = (hi if i == 0 else lo)[:len(lead) - at]
                 lead[at:at + len(hit)] += gain * hit
             intro = lead
-        self.player.set_loop(loop, intro, start_intro)
+        self.player.set_loop(loop, intro, start_intro, clamp_position=clamp_position)
         self.wave.loop = (*self.loop, self.loop_on) if self.loop else None
         self.loop_b.setChecked(self.loop_on)
         self._song_changed()
