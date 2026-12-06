@@ -8,6 +8,16 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.4", "2026-12-06", [
+        ("**Lighter playback.** CPU-intensive audio preparation waits until playback stops. "
+         "When Play needs more time, Count-In shows the current stage and an estimate when available.",
+         "**Щадящее воспроизведение.** Тяжёлая подготовка аудио выполняется, пока музыка на паузе. "
+         "Если нужно подождать перед Play, Count-In покажет текущий этап и оценку оставшегося времени."),
+        ("**More room on small screens.** Drag the divider below the overview to resize the waveform. "
+         "Scroll the lower panel to reach all controls. Count-In remembers the pane sizes.",
+         "**Больше места на небольших экранах.** Потяните разделитель под мини-волной, чтобы изменить её высоту. "
+         "Нижнюю панель можно прокручивать. Count-In запоминает размеры панелей."),
+    ]),
     ("0.12.3", "2026-12-06", [
         ("**Selection and loop handles.** Drag either end of an existing range to fine-tune it. "
          "The loop has its own handles below the waveform and can be resized during playback. "
