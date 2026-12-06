@@ -177,6 +177,11 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             # The user guide: the window with a selected pause, then the cards one by one
             GUIDE.mkdir(parents=True, exist_ok=True)
             stage_pauses(w)
+            first = w.wave.zones[w.wave.current_zone].first
+            w.wave.sel = (w.wave.bars[first - 2].start, w.wave.bars[first - 1].end)
+            w._span_selected(False)
+            w.loop = w.wave.sel
+            w._apply_loop()
             app.processEvents()
             w.grab().save(str(GUIDE / f"window{sfx}.png"))
             w.wave.grab().save(str(GUIDE / f"wave{sfx}.png"))

@@ -8,6 +8,18 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.3", "2026-12-06", [
+        ("**Selection and loop handles.** Drag either end of an existing range to fine-tune it. "
+         "The loop has its own handles below the waveform and can be resized during playback. "
+         "Hold Option/Alt to move freely between beats.",
+         "**Ручки выделения и петли.** Подправляйте начало и конец уже выделенного участка. "
+         "Петля редактируется за ручки на нижней полосе даже во время воспроизведения. "
+         "С Option/Alt края двигаются свободно между долями."),
+        ("**Waveform context menu.** Right-click inside an existing selection to open its actions. "
+         "Add, edit or remove hi-hat pauses from the menu.",
+         "**Контекстное меню волны.** Правый щелчок внутри выделения открывает его действия. "
+         "Паузы с хай-хэтом можно добавить, настроить или убрать через меню."),
+    ]),
     ("0.12.2", "2026-12-06", [
         ("**Faster playback.** Audio is prepared in the background and reused for playback and seeking. "
          "Speed changes keep the current playback position.",
