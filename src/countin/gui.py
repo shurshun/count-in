@@ -7676,7 +7676,7 @@ class Window(QMainWindow):
         if not self._wait_for_stems(save_selection, bool(s.levels) or s.suppress_lead):
             save_selection()
 
-    def _selection_menu(self):
+    def _selection_menu(self, *, include_loop=False):
         t, span = self.current, self.wave.sel
         if not (t and t.analysis and span):
             return
@@ -7685,6 +7685,9 @@ class Window(QMainWindow):
         audible = clock.output_at(b) - clock.output_at(a) >= .02
         menu = QMenu(self)
         menu.setStyleSheet("QMenu::item { font-size: 16px; min-width: 240px; padding: 8px 16px; }")
+        if include_loop:
+            self._add_current_loop_actions(menu)
+            menu.addSeparator()
         loop = menu.addAction(_("Играть по кругу"))
         named_loop = menu.addAction(_("Сохранить именованную петлю…"))
         tap = menu.addAction(_("Настучать темп выделения"))
@@ -7758,13 +7761,25 @@ class Window(QMainWindow):
             self.wave.clear_selection()
 
     def _wave_menu(self, at: float, pos: QPoint):
-        w = self.wave
-        if self.current is None or self.current.analysis is None:
+        w, t = self.wave, self.current
+        if t is None or t.analysis is None:
             return
+        inside_loop = self.loop is not None and self.loop[0] <= at <= self.loop[1]
         if w.sel is not None and w.sel[0] <= at <= w.sel[1]:
-            self._selection_menu()
+            self._selection_menu(include_loop=inside_loop)
             return
         menu = QMenu(self)
+        if inside_loop:
+            self._add_current_loop_actions(menu)
+            menu.addSeparator()
+        speed_edit = next((edit for edit in t.edits if edit.speed is not None and edit.start <= at < edit.end), None)
+        if speed_edit is not None:
+            def reset_speed():
+                if self.current is t:
+                    self._set_audio_edits(timeline.without_edit(t.edits, speed_edit.start, speed_edit.end, cutting=False))
+
+            menu.addAction(_("Сбросить скорость участка"), reset_speed).setEnabled(self.job is None)
+            menu.addSeparator()
         index = w._zone_at_time(at)
         bar = w._bar_at(at)
         if index is not None:
@@ -7833,14 +7848,56 @@ class Window(QMainWindow):
         menu, t = self.saved_loops_menu, self.current
         menu.clear()
         loops = t.saved_loops if t else ()
+        if t and self.loop is not None:
+            self._add_current_loop_actions(menu)
+            if loops:
+                menu.addSeparator()
         for loop in loops:
             label = f"{loop.name.replace('&', '&&')}  ·  {fmt_short(loop.start)}–{fmt_short(loop.end)}  ·  {round(loop.speed * 100)}%"
             menu.addAction(label, lambda loop=loop: self._activate_loop((loop.start, loop.end), loop.speed))
         if loops:
             menu.addSeparator()
             menu.addAction(_("Удалить сохранённую петлю…"), self._remove_saved_loop)
-        else:
+        elif menu.isEmpty():
             menu.addAction(_("Сохранённых петель пока нет")).setEnabled(False)
+
+    def _loop_speed_pct(self, track: Track, span: tuple[float, float]) -> int:
+        rate = self.loop_rate if self.loop_rate is not None else edit_clock(track, self.settings()).rate_at(span[0])
+        return round(rate * 100)
+
+    def _add_current_loop_actions(self, menu: QMenu):
+        speed = self._loop_speed_pct(self.current, self.loop)
+        repeat = (_("Текущая петля · {speed}% · повтор включён", speed=speed) if self.loop_on else
+                  _("Текущая петля · {speed}% · повтор выключен", speed=speed))
+        menu.addAction(repeat).setEnabled(False)
+        toggle = _("Выключить повтор") if self.loop_on else _("Включить повтор")
+        menu.addAction(toggle, self._toggle_loop).setEnabled(self.job is None)
+        menu.addAction(_("Скорость текущей петли…"), self._change_loop_speed).setEnabled(self.job is None)
+        menu.addAction(_("Удалить текущую петлю"), self._remove_current_loop).setEnabled(self.job is None)
+
+    def _change_loop_speed(self):
+        track, span = self.current, self.loop
+        if track is None or span is None or self.job:
+            return
+        speed, ok = QInputDialog.getInt(self, _("Скорость петли"), _("Процент от исходной скорости"),
+                                        self._loop_speed_pct(track, span), 50, 150)
+        if ok and track is self.current and span == self.loop and self.loop_rate != speed / 100:
+            self.loop_rate = speed / 100
+            self.trainer_steps = self.player.laps = 0
+            self._refresh()
+            if self.loop_on:
+                self._restart_preview()
+
+    def _remove_current_loop(self):
+        if self.loop is None or self.job:
+            return
+        rebuild = self.loop_on and (self.loop_rate is not None or self.trainer_steps)
+        self.loop, self.loop_on, self.loop_rate = None, False, None
+        self.trainer_steps = self.player.laps = 0
+        self._apply_loop()
+        self._refresh()
+        if rebuild:
+            self._restart_preview()
 
     def _remove_saved_loop(self):
         t = self.current

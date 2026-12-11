@@ -7,7 +7,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
 from countin import gui
-from countin.core import analyze, tempo
+from countin.core import analyze, songs, tempo, timeline
 
 
 @pytest.fixture
@@ -78,6 +78,61 @@ def wave_window(qt_app, tmp_path):
         w.deleteLater()
 
 
+def test_restored_loop_can_change_speed_and_be_removed(wave_window, qt_app, tmp_path, monkeypatch):
+    w = wave_window
+    track = w.current
+    track.key = "loop-test"
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    named = {"name": "Verse", "start": 12.0, "end": 16.0, "speed": .75}
+    songs.save(track.key, {"bpm": 120, "t0": 0, "speed": 90, "loop": [4.0, 8.0], "saved_loops": [named]})
+    w._restore_song(track)
+    assert not w.wave.loop[2]
+
+    def change_speed(_parent, _title, _label, initial, *_limits):
+        assert initial == 90
+        return 80, True
+
+    monkeypatch.setattr(gui.QInputDialog, "getInt", change_speed)
+
+    w.wave.show_range(0., 12.)
+
+    def use_wave_menu(label, percent):
+        found = []
+
+        def choose():
+            menu = qt_app.activePopupWidget()
+            if isinstance(menu, QMenu):
+                actions = menu.actions()
+                found.extend(action.text() for action in actions)
+                action = next((action for action in actions if action.text() == gui._(label)), None)
+                menu.close()
+                if action is not None:
+                    action.trigger()
+
+        QTimer.singleShot(40, choose)
+        QTest.mouseClick(w.wave, Qt.RightButton, pos=QPoint(round(w.wave.x_of(6.)), 80))
+        assert gui._("Текущая петля · {speed}% · повтор выключен", speed=percent) in found
+        assert gui._(label) in found
+
+    use_wave_menu("Скорость текущей петли…", 90)
+    w._flush_song()
+    w._restore_song(track)
+    assert w.wave.loop == (4.0, 8.0, False)
+    use_wave_menu("Включить повтор", 80)
+    clock = gui.edit_clock(track, w._playback_settings())
+    assert clock.output_at(8.) - clock.output_at(4.) == pytest.approx(5.)
+    assert w.speed == 90
+    w.loop_b.click()
+
+    use_wave_menu("Удалить текущую петлю", 80)
+    w._flush_song()
+    saved = songs.load(track.key)
+    assert saved["loop"] is saved["loop_rate"] is None
+    assert saved["saved_loops"] == [named]
+    w._restore_song(track)
+    assert w.wave.loop is None and not w.loop_b.isEnabled()
+
+
 def test_plain_wave_drag_scrolls_without_moving_the_start(wave_window):
     w = wave_window
     wave = w.wave
@@ -134,14 +189,19 @@ def test_wave_right_click_keeps_existing_selection_and_pauses_until_an_action(wa
     wave.show_range(0., 12.)
     menus = []
 
-    def dismiss_menu():
-        menu = qt_app.activePopupWidget()
-        if isinstance(menu, QMenu):
-            menus.append([action.text() for action in menu.actions()])
-            menu.close()
+    def context(at, command=None):
+        def choose():
+            menu = qt_app.activePopupWidget()
+            if isinstance(menu, QMenu):
+                actions = menu.actions()
+                menus.append([action.text() for action in actions])
+                menu.close()
+                for action in actions:
+                    if action.text() == command:
+                        action.trigger()
+                        break
 
-    def context(at):
-        QTimer.singleShot(40, dismiss_menu)
+        QTimer.singleShot(40, choose)
         QTest.mouseClick(wave, Qt.RightButton, pos=QPoint(round(wave.x_of(at)), 110))
         assert menus
         return menus.pop()
@@ -155,3 +215,12 @@ def test_wave_right_click_keeps_existing_selection_and_pauses_until_an_action(wa
     wave.add_zone(3)
     assert gui._("Убрать паузу") in context(7.)
     assert len(wave.zones) == 1 and wave.sel == (2., 4.)
+
+    wave.clear_selection()
+    keep_cut = timeline.Edit(5.25, 5.5)
+    keep_speed = timeline.Edit(6., 7., .8)
+    w._set_audio_edits((timeline.Edit(5., 6., .9), keep_cut, keep_speed))
+    reset = gui._("Сбросить скорость участка")
+    assert reset in context(5.75, reset)
+    assert w.current.edits == wave.edits == (keep_cut, keep_speed)
+    assert len(wave.zones) == 1
