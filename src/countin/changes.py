@@ -8,6 +8,17 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.5", "2026-12-11", [
+        ("**Current loop controls.** Right-click the loop on the waveform to see its speed, turn repeat "
+         "on or off, set a separate speed or remove the loop. The same controls appear in Loops.",
+         "**Управление текущей петлёй.** Правый щелчок внутри петли показывает её скорость. "
+         "Там же можно включить или выключить повтор, задать отдельную скорость или удалить петлю. "
+         "Эти команды также доступны в меню «Петли»."),
+        ("**Reset section speed.** Right-click a speed block on the waveform to reset it without first "
+         "selecting a range.",
+         "**Сброс скорости участка.** Скорость можно сбросить правым щелчком по блоку на волне. "
+         "Предварительное выделение не требуется."),
+    ]),
     ("0.12.4", "2026-12-06", [
         ("**Lighter playback.** CPU-intensive audio preparation waits until playback stops. "
          "When Play needs more time, Count-In shows the current stage and an estimate when available.",
