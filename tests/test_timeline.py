@@ -47,7 +47,6 @@ def test_short_preview_after_a_cut_exposes_only_its_real_audio(tmp_path):
 
 
 def test_play_after_waveform_seek_reuses_ready_audio(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, QSettings, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication

@@ -1,6 +1,5 @@
 """Grid, splice and codec-delay checks on synthetic signals with a known tempo and downbeat."""
 
-import os
 from pathlib import Path
 import numpy as np
 import soundfile as sf
@@ -473,7 +472,6 @@ def test_language_switch_changes_text():
 
 
 def test_mute_button_toggles_and_restores_level():
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QSlider
     from countin.gui import MUTE, MuteButton
 
@@ -793,7 +791,6 @@ def test_tempo_map_follows_the_marker_meter_and_tempo_the_user_set(tmp_path, met
 def test_accent_controls_stay_readable_with_any_system_accent(monkeypatch, dark, accent):
     """Play and the primary buttons sit on the system accent. Any accent stays visible against the window and
     its icon and text stay readable on it; a white Play icon on a white accent once hid the button."""
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtGui import QColor, QPalette
     from PySide6.QtWidgets import QApplication
 

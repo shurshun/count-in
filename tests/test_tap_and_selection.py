@@ -12,7 +12,6 @@ from countin.core import analyze, songs, tempo, timeline
 
 @pytest.fixture
 def qt_app(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     fmt, org, name = QSettings.defaultFormat(), app.organizationName(), app.applicationName()
     QSettings.setDefaultFormat(QSettings.IniFormat)
@@ -59,6 +58,7 @@ def test_tap_tempo_is_silent_until_the_automatic_click(qt_app, monkeypatch):
 @pytest.fixture
 def wave_window(qt_app, tmp_path):
     w = gui.Window()
+    assert w.fontInfo().family() and w.fontInfo().pixelSize() > 0
     try:
         w.resize(1200, 800)
         w.show()
