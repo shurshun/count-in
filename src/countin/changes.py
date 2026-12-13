@@ -8,6 +8,27 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.6", "2026-12-13", [
+        ("**Short loops.** When you slow down a loop, Count-In processes the section with a little audio "
+         "on either side. Returning to a recent speed can reuse the prepared audio.",
+         "**Короткие петли.** При замедлении петли Count-In обрабатывает участок с небольшим запасом по краям. "
+         "Если вернуться к недавней скорости, программа может использовать уже подготовленный звук."),
+        ("**Editing.** Loops and edits have separate lanes. Click a block to change a loop, "
+         "reset a section speed or restore a cut.",
+         "**Монтаж.** У петли и правок теперь отдельные полосы. Нажми на блок, чтобы изменить петлю, "
+         "сбросить скорость участка или вернуть вырезанный фрагмент."),
+        ("**Mixer and layout.** Click a level to type a value or double-click a slider to reset it to 0 dB. "
+         "Collapse unused panels and choose an interface scale from 80% to 125% in Preferences.",
+         "**Микшер и интерфейс.** Нажми на значение громкости, чтобы ввести его вручную. "
+         "Двойной щелчок по ползунку вернёт 0 дБ. Панели можно свернуть, а в настройках выбрать масштаб от 80% до 125%."),
+        ("**Lower memory use.** Key detection and loudness measurement work in smaller batches. "
+         "On Windows, background audio processes start without loading the editor.",
+         "**Меньше расход памяти.** Определение тональности и измерение громкости идут небольшими порциями. "
+         "На Windows фоновые процессы обработки звука запускаются без загрузки редактора."),
+        ("**Cache controls.** Clear analysis, playback audio or stems separately without losing song edits.",
+         "**Управление кэшем.** Анализ, звук для воспроизведения и дорожки можно очищать отдельно. "
+         "Правки песен сохраняются."),
+    ]),
     ("0.12.5", "2026-12-11", [
         ("**Current loop controls.** Right-click the loop on the waveform to see its speed, turn repeat "
          "on or off, set a separate speed or remove the loop. The same controls appear in Loops.",
