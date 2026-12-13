@@ -398,6 +398,12 @@ def test_gain_edit_is_inline_and_preserves_selection(wave_window, qt_app):
     assert w.guitar.value() == -7
 
 
+def _panel_sizes(w):
+    return [(p.width(), p.minimumSizeHint().toTuple(), p.fontInfo().family(), p.fontInfo().pixelSize(),
+             [p.layout().itemAt(i).minimumSize().width() for i in range(p.layout().count())])
+            for p in (w.tempo_card, *w.click_panels, w.mixer)]
+
+
 def test_lead_status_stays_beside_switch_and_recovers_after_resize(wave_window):
     w = wave_window
     w.setStyleSheet(gui.style_sheet(QApplication.instance()))
@@ -412,7 +418,7 @@ def test_lead_status_stays_beside_switch_and_recovers_after_resize(wave_window):
         assert all(abs(r.center().y() - row[0].center().y()) <= 1 for r in row)
         assert status.width() >= status.fontMetrics().horizontalAdvance(status.text())
         if width == 1674:
-            assert status.text() == status.full
+            assert status.text() == status.full, (row, status.sizeHint(), _panel_sizes(w))
 
 
 def test_pan_reset_survives_release_and_drag_is_relative(wave_window):
@@ -697,7 +703,7 @@ def test_fader_drag_and_panels(wave_window):
     assert len({(slider.mapTo(w, QPoint()).x(), slider.width())
                 for slider in (w.volume, w.fill_db, w.threshold)}) == 1
     assert w.metro_card.isAncestorOf(w.click_db)
-    assert w.console.horizontalScrollBar().maximum() == w.console.verticalScrollBar().maximum() == 0
+    assert w.console.horizontalScrollBar().maximum() == w.console.verticalScrollBar().maximum() == 0, _panel_sizes(w)
     assert all(widget.isVisible() for widget in (w.mixer, w.bpm_spin, w.count_voice, w.click_all, w.fill))
     fader = w.guitar
     assert fader.orientation() == Qt.Horizontal
@@ -819,7 +825,7 @@ def test_compact_wave_and_first_beat_drag(wave_window):
         icon = w.play_b.icon().pixmap(w.play_b.iconSize()).toImage()
         assert icon.pixelColor(icon.rect().center()).alpha() > 0
         assert w.preroll_cb.geometry().right() < w.count_enabled.x()
-        assert w.console.verticalScrollBar().maximum() == 0
+        assert w.console.verticalScrollBar().maximum() == 0, _panel_sizes(w)
         assert w.transport_strip.horizontalScrollBar().maximum() == 0
         if width > 1500:
             # Platform layout margins differ. The wave should occupy about a quarter of the window.

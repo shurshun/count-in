@@ -3547,7 +3547,7 @@ class Window(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "header"):
-            compact = event.size().width() < 1260
+            compact = event.size().width() < 1340
             if compact != getattr(self, "_compact_footer", False):
                 self._compact_footer = compact
                 self.mix_footer.setSpacing(3 if compact else 5)
@@ -3987,6 +3987,11 @@ class Window(QMainWindow):
         self.transport_strip = self._tool_strip(self.transport)
         top.addWidget(self.transport_strip)
         bottom = QWidget()
+        if sys.platform == "win32":
+            # A fixed-pitch fallback for Cyrillic widens all three columns on Windows.
+            font = bottom.font()
+            font.setFamily("Segoe UI")
+            bottom.setFont(font)
         controls = QGridLayout(bottom)
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setHorizontalSpacing(8)
