@@ -298,7 +298,36 @@ def _wait(seconds, cancelled):
         time.sleep(min(left, .2))
 
 
-def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overlap: int = 4,
+def _resume_path(scope):
+    from . import stemcache
+
+    token = hashlib.sha256(repr((API, scope)).encode()).hexdigest()
+    return stemcache.folder().with_name("requests") / token
+
+
+def _request_id(scope):
+    if scope in _request_ids:
+        return _request_ids[scope]
+    path = _resume_path(scope)
+    try:
+        saved = path.read_text("ascii")
+        if re.fullmatch("[0-9a-f]{32}", saved) and time.time() - path.stat().st_mtime < 86400:
+            _request_ids[scope] = saved
+            return saved
+    except (OSError, UnicodeError):
+        pass
+    value = _request_ids[scope] = uuid4().hex
+    try:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        temp = path.with_suffix("." + value)
+        temp.write_text(value, encoding="ascii")
+        temp.replace(path)
+    except OSError:
+        pass  # A read-only cache still permits recovery within this session.
+    return value
+
+
+def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overlap: int = 8,
              *, track_title: str | None = None,
              cache_flac: dict[str, bytes] | None = None, local_work=None) -> dict[str, np.ndarray]:
     """Stems for the whole song, sample-aligned with pcm. report(text, done, total) shows progress;
@@ -343,7 +372,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     progress(_("Проверка песни на сервере"), 0, 0)
     scope = (hashlib.sha256(token.encode()).digest(), song_hash, overlap, len(pcm), sr)
     with _request_lock:
-        request_id = _request_ids.setdefault(scope, uuid4().hex)
+        request_id = _request_id(scope)
     payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap, "request_id": request_id}
     app_version = current_version()
     if app_version != "0":
@@ -354,6 +383,10 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
         with _request_lock:
             if _request_ids.get(scope) == request_id:
                 _request_ids.pop(scope, None)
+                try:
+                    _resume_path(scope).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     try:
         job = request("POST", "/v1/jobs", payload)

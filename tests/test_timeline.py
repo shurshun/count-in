@@ -14,9 +14,9 @@ def test_short_preview_from_song_start_keeps_the_full_slow_count_in(tmp_path):
     pcm = np.zeros((20 * sr, 2), np.float32)
     track = gui.Track(tmp_path / "song.wav", duration=20., bpm=60., t0=0.)
     settings = gui.Settings("even", 2, "4/4", None, 0., speed=.85)
-    _, _, stems, _, _, _, _, state = gui.preview_job(
+    _, base, stems, _, _, _, _, state = gui.preview_job(
         gui.Job(None), track, settings, pcm, sr, None, False, starter_at=0., starter_from_count=True)
-    clicks = stems["click"][0][:, 0] != 0
+    clicks = stems["click"][0].render(len(base))[:, 0] != 0
     assert state.starter
     assert state.source_at(0.) == pytest.approx(-8., abs=1 / sr)
     assert np.count_nonzero(clicks & ~np.r_[False, clicks[:-1]]) == 8
@@ -138,10 +138,11 @@ def test_pause_count_in_uses_next_tempo_and_meter_in_preview_and_export(tmp_path
 
     job = gui.Job(None)
     _, base, stems, _, _, _, _, state = gui.preview_job(job, track, settings, pcm, sr, None, False)
-    waveform, _ = stems["click"]
+    waveform = stems["click"][0].render(len(base))
     offset = round(state.seconds_at(0) * sr)
     assert len(base) - offset == len(pcm)
-    assert np.allclose((base - waveform)[offset:], pcm, atol=1e-6)
+    assert np.allclose(base[offset:], pcm, atol=1e-6)
+    assert np.allclose(gui.Player()._segment(base, stems, 0, len(base), []), base + waveform)
     assert all(np.any(waveform[i:i + sr // 20]) for i in (round(state.seconds_at(c) * sr) for c, _ in expected))
 
     _, saved, _, _ = gui.save_job(job, track, settings, None)
@@ -193,11 +194,12 @@ def test_cuts_and_section_speed_align_playback_clicks_and_exports(tmp_path):
     assert state.source_at(4. + 1 / sr) == pytest.approx(3.6 + 1 / sr)
     assert state.seconds_at(5.) - state.seconds_at(4.) == pytest.approx(1 / .9)
     assert state.seconds_at(7.) - state.seconds_at(6.) == pytest.approx(1.)
-    click, offset = stems["click"]
+    bus, offset = stems["click"]
+    click = bus.render(len(base))
     assert offset == 0 and np.any(click[:sr // 20])
     sample = round(state.seconds_at(5.) * sr)
     assert np.any(click[sample:sample + sr // 20])
-    audio = base[:, 0] - click[:, 0]
+    audio = base[:, 0]
     eased = audio[sample:sample + sr // 2]
     freqs = np.fft.rfftfreq(len(eased), 1 / sr)
     assert freqs[np.argmax(np.abs(np.fft.rfft(eased)))] == pytest.approx(220, abs=2)

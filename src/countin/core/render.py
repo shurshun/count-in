@@ -1,5 +1,7 @@
 """Count-in grid and sample-accurate mixing."""
 
+from bisect import bisect_left
+from contextvars import ContextVar
 import math
 import mmap
 import sys
@@ -54,6 +56,8 @@ class Click:
     accent: bool  # first click of a bar
     gain: float = 1.0
     voice: str = "stick"  # a VOICES key: stick for count-ins, hihat for the beats that fill pauses
+
+    lane: str = "count"
 
 
 def click_grid(first_downbeat: float, period: float, bars: int, meter: str) -> list[Click]:
@@ -215,25 +219,43 @@ class Rendered:
     click: np.ndarray | None = None  # the clicks alone, mono, as they went into pcm
 
 
-def preview_mix(song, sr, clicks, sticks):
-    """Build the independently adjustable live click and the padded playback mix in one pass."""
+class ClickBus:
+    """Sparse immutable click lanes. The audio thread only touches hits in the current block."""
+
+    def __init__(self, points, sr):
+        samples = {}
+        lanes = {}
+        for click, at in points:
+            key = click.voice, click.accent, click.gain
+            if key not in samples:
+                samples[key] = voice_samples(click.voice, sr)[0 if click.accent else 1] * click.gain
+            lanes.setdefault(click.lane, []).append((at, samples[key]))
+        self.lanes = []
+        for events in lanes.values():
+            events.sort(key=lambda pair: pair[0])
+            self.lanes.append((events, [at for at, hit in events], max(len(hit) for at, hit in events)))
+
+    def mix(self, out, start):
+        end = start + len(out)
+        for events, offsets, tail in self.lanes:
+            for i in range(bisect_left(offsets, start - tail + 1), bisect_left(offsets, end)):
+                at, hit = events[i]
+                lo, hi = max(at, start), min(at + len(hit), end)
+                if lo < hi:
+                    out[lo-start:hi-start] += hit[lo-at:hi-at, None]
+
+    def render(self, frames):
+        out = np.zeros((frames, 1), np.float32)
+        self.mix(out, 0)
+        return out
+
+
+def preview_mix(song, sr, clicks):
+    """The base stays dry. Only a negative count-in needs a padded copy."""
     pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
-    base = np.zeros((pad + len(song), song.shape[1]), np.float32)
-    base[pad:] = song
-    click = np.zeros(len(base), np.float32)
-    clipped = 0
-    for c in clicks:
-        at = round(c.time * sr) + pad
-        if not 0 <= at < len(base):
-            continue
-        hi, lo = sticks if c.voice == "stick" else voice_samples(c.voice, sr)
-        hit = (hi if c.accent else lo)[:len(base) - at] * c.gain
-        target = base[at:at + len(hit)]
-        before = np.abs(target) > 1.
-        target += hit[:, None]
-        clipped += int(np.count_nonzero((np.abs(target) > 1.) & ~before))
-        click[at:at + len(hit)] += hit
-    return base, click, pad / sr, clipped
+    base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
+    bus = ClickBus(((c, round(c.time * sr) + pad) for c in clicks), sr)
+    return base, bus, pad / sr, 0
 
 
 def stretch(x: np.ndarray, sr: int, speed: float, semis: float = 0.0) -> np.ndarray:
@@ -254,6 +276,7 @@ def stretch(x: np.ndarray, sr: int, speed: float, semis: float = 0.0) -> np.ndar
     return np.ascontiguousarray(y[:n] if len(y) >= n else np.pad(y, ((0, n - len(y)), (0, 0))), dtype=np.float32)
 
 
+_limited_dsp = ContextVar("limited_dsp", default=False)
 _stretch_pools = {}
 _stretch_pool_lock = threading.Lock()
 _stretch_memory_ready = threading.Condition()
@@ -354,6 +377,14 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
     from concurrent.futures import ProcessPoolExecutor, wait
     from concurrent.futures.process import BrokenProcessPool
 
+    # Bound simultaneous source, shared and result copies without slicing a continuous DSP stream.
+    limited = _limited_dsp.get()
+    per_part = max(1, int(parts[0].nbytes * (1 + 1 / speed)))
+    group = min(2 if limited else 6, max(1, (384 * 1024**2) // per_part))
+    if len(parts) > group:
+        return [y for i in range(0, len(parts), group)
+                for y in stretch_many(parts[i:i + group], sr, speed, semis,
+                                      check_cancel=check_cancel, urgent=urgent)]
     pending = []
     pool = None
     storage = None
@@ -504,14 +535,20 @@ def loudness(pcm: np.ndarray, sr: int) -> float:
     n = len(pcm)
     if n < int(0.4 * sr):
         return -70.0
-    gain = _k_weight(sr, n)
     block, hop = int(0.4 * sr), int(0.1 * sr)
-    starts = np.arange(0, n - block + 1, hop)
-    z = np.zeros(len(starts))
-    for ch in range(pcm.shape[1]):
-        y = np.fft.irfft(np.fft.rfft(pcm[:, ch].astype(np.float64)) * np.sqrt(gain), n) ** 2
-        c = np.concatenate([[0.0], np.cumsum(y)])
-        z += (c[starts + block] - c[starts]) / block
+    # Keep the filter tails in a guard region. Only accumulate complete, hop-aligned blocks.
+    batch = 20
+    fft_size = 1 << (block + (batch + 1) * hop - 1).bit_length()
+    weight = np.sqrt(_k_weight(sr, fft_size))
+    z = np.zeros(1 + (n - block) // hop)
+    for i in range(0, len(z), batch):
+        first = max(0, (i - 1) * hop)
+        starts = np.arange(i, min(i + batch, len(z))) * hop - first
+        for ch in range(pcm.shape[1]):
+            x = pcm[first:first + fft_size, ch].astype(np.float64)
+            y = np.fft.irfft(np.fft.rfft(x, fft_size) * weight)
+            c = np.concatenate([[0.0], np.cumsum(y * y)])
+            z[i:i + batch] += (c[starts + block] - c[starts]) / block
     lk = -0.691 + 10 * np.log10(z + 1e-12)
     z = z[lk > -70]
     if not len(z):

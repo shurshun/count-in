@@ -9,7 +9,7 @@ import numpy as np
 
 from . import stemcache
 
-LIMIT = 768 * 1024**2
+LIMIT = 3 * 1024**3
 log = logging.getLogger(__name__)
 
 
@@ -89,3 +89,24 @@ def write(path, song, parts, check_cancel):
                 os.unlink(temporary)
             except OSError:
                 pass
+
+
+def inspect_cache(kind, clear=False):
+    from . import songs
+
+    folder, pattern = {"analysis": (songs._analysis_path("unused").parent, "*.json"),
+                       "playback": (stemcache.folder().with_name("playback-v1"), "*.npy")}[kind]
+    total = 0
+    for path in folder.glob(pattern):
+        try:
+            if clear:
+                path.unlink()
+            else:
+                total += path.stat().st_size
+        except OSError:
+            if path.is_file():
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+    return total

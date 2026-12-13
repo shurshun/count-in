@@ -28,7 +28,9 @@ def http_error(request, code):
     return urllib.error.HTTPError(request.full_url, code, "", None, io.BytesIO(b""))
 
 
-def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch):
+def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch, tmp_path):
+    from countin.core import stemcache
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "stems")
     monkeypatch.setattr(cloud, "key", lambda: "reopen-test-token")
     pcm = np.full((64, 2), .125, dtype=np.float32)
     request_ids = []
@@ -61,6 +63,7 @@ def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch):
     monkeypatch.setattr(cloud, "_call", transport)
     with pytest.raises(cloud.Cancelled):
         cloud.separate(pcm, 8000, "9" * 32, lambda *_: None, lambda: closed)
+    cloud._request_ids.clear()  # a new app process only has the on-disk request identity
     parts = cloud.separate(pcm, 8000, "9" * 32, lambda *_: None, lambda: False)
     assert request_ids == [request_ids[0]] * 2
     assert uploads == [f"{path}/input"] and starts == [f"{path}/start"]

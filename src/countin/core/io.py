@@ -36,7 +36,7 @@ def tool(name: str) -> str:
     return found
 
 
-def _run(args: list[str], stdin: bytes | None = None, *, check_cancel=None) -> bytes:
+def _run(args: list[str], stdin: bytes | memoryview | None = None, *, check_cancel=None) -> bytes:
     # Without piped input ffmpeg gets /dev/null, so it cannot eat a shell loop's stdin.
     feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     if check_cancel is None:
@@ -161,7 +161,7 @@ def encode(pcm: np.ndarray, info: AudioInfo, out: str | Path, tags_from: str | P
 
     # An absolute path cannot start with "-" and pass for an option.
     args += [*_codec_args(fmt, info), str(Path(out).resolve())]
-    _run(args, stdin=pcm.tobytes())
+    _run(args, stdin=memoryview(pcm).cast("B"))
 
 
 def output_path(song: Path, fmt: str, levels: dict[str, float], folder: Path | None = None, speed: float = 1.0,

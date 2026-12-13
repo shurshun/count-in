@@ -384,6 +384,7 @@ def test_dev_update_uses_the_newest_platform_archive_and_verifies_it(tmp_path):
         {"name": f"Count-In-dev-0.11.1.dev133-{suffix}", "state": "starter"},
     ]}
     found = update.newer_dev_release(release, "0.11.1.dev131")
+    assert update.newer_dev_release(release, "0.11.1.dev131+local.164").version == found.version
     assert (found.version, found.url, found.sha256) == ("0.11.1.dev132", page + name, digest)
     assert update.newer_dev_release(release, found.version) is None
 
@@ -440,7 +441,7 @@ def test_every_ui_string_has_an_english_version():
 
     root = Path(__file__).resolve().parents[1] / "src" / "countin"
     missing = []
-    for f in (root / "gui.py", root / "guitarmatch.py", root / "core" / "io.py"):
+    for f in (*root.glob("*.py"), root / "core" / "io.py"):
         for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
             if (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_" and node.args
                     and isinstance(node.args[0], ast.Constant) and node.args[0].value not in i18n.EN):
@@ -803,7 +804,8 @@ def test_accent_controls_stay_readable_with_any_system_accent(monkeypatch, dark,
     for role in (QPalette.Highlight, QPalette.Accent):
         pal.setColor(QPalette.Active, role, QColor(accent))
     monkeypatch.setattr(app, "palette", lambda: pal)
-    monkeypatch.setattr(gui, "is_dark", lambda _app: dark)
+    from countin import theme
+    monkeypatch.setattr(theme, "is_dark", lambda _app: dark)
     acc = gui.accent_color(app)
     assert gui.contrast(acc, gui.window_color(dark)) >= 1.6
     assert gui.contrast(gui.on_accent(app), acc) >= 3.0

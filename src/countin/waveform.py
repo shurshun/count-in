@@ -1,0 +1,1118 @@
+import math
+import numpy as np
+from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRect, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLabel, QToolTip, QWidget
+from bisect import bisect_left, bisect_right
+from dataclasses import replace
+from html import escape
+from itertools import groupby
+from .core import timeline, zones as zn
+from .i18n import _
+from .theme import GREEN, ORANGE, accent_color, on_accent
+
+
+def peaks_per_ms(pcm: np.ndarray, sr: int) -> np.ndarray:
+    """Peak of every millisecond. Bins start at exact millisecond boundaries: whole-sample bins of sr // 1000
+    run short at 44.1 kHz and draw a hit 0.4 s late by the third minute."""
+    if pcm.shape[1] <= 2:
+        m = np.abs(pcm[:, 0])
+        if pcm.shape[1] == 2:
+            np.maximum(m, np.abs(pcm[:, 1]), out=m)
+    else:
+        m = np.maximum(pcm.max(axis=1), -pcm.min(axis=1))
+    starts = (np.arange(int(len(m) * 1000 // sr)) * sr // 1000).astype(np.int64)
+    return np.maximum.reduceat(m, starts) if len(starts) else m[:0]
+
+
+class Overview(QWidget):
+    """The whole song with section labels above the draggable waveform overview."""
+
+    markerClicked = Signal(int)
+    MARKER_HEIGHT = 20
+
+    def __init__(self, wave: "Wave", height: int):
+        super().__init__()
+        self.wave = wave
+        wave.overview = self
+        self.setFixedHeight(height)
+        self.setCursor(Qt.PointingHandCursor)
+        self.grab_dt = None
+        self._cache = (None, None)
+        self.marker_boxes: list[tuple[QRectF, int, str]] = []
+        self.pressed_marker = None
+
+    def _span(self) -> tuple[float, float]:
+        w = self.wave
+        start = min(0.0, w.first_click())
+        return start, max(w.duration, start + 1.0)
+
+    def x_of(self, t: float) -> float:
+        lo, hi = self._span()
+        return (t - lo) / (hi - lo) * self.width()
+
+    def t_of(self, x):
+        lo, hi = self._span()
+        return lo + x / max(self.width(), 1) * (hi - lo)
+
+    def _pixmap(self, h: int) -> QPixmap:
+        w, env = self.width(), self.wave.env
+        color = QColor(self.palette().text().color())
+        dpr = self.devicePixelRatioF()
+        key = (w, h, dpr, id(env), self._span(), color.rgb())
+        if self._cache[0] == key:
+            return self._cache[1]
+        pix = QPixmap(int(w * dpr), int(h * dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        if env is not None and w > 1:
+            p = QPainter(pix)
+            color.setAlpha(120)
+            p.setPen(QPen(color, 1))
+            ts = self.t_of(np.arange(w + 1))
+            idx = np.maximum.accumulate(np.clip((ts * 1000).astype(int), 0, len(env) - 1))
+            peaks = np.maximum.reduceat(env, idx)[:-1]
+            peaks[ts[:-1] < 0] = 0
+            mid = h / 2
+            halves = np.maximum(peaks * (mid - 3), 0.5).tolist()
+            p.drawLines([QLineF(x + 0.5, mid - half, x + 0.5, mid + half)
+                         for x, half in enumerate(halves)])
+            p.end()
+        self._cache = (key, pix)
+        return pix
+
+    def paintEvent(self, _e):
+        wv = self.wave
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        self.marker_boxes.clear()
+        top = self.MARKER_HEIGHT if wv.markers else 0
+        w, h = self.width(), self.height() - top
+        if top:
+            self._paint_markers(p)
+        p.translate(0, top)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), min(8, h / 2), min(8, h / 2))
+        p.setClipPath(clip)
+        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
+        for i, z in enumerate(wv.zones):
+            a, b = zn.bounds(wv.bars, z)
+            xa, xb = self.x_of(a), self.x_of(b)
+            c = QColor(GREEN)
+            c.setAlpha(230 if i == wv.current_zone else 130)
+            p.fillRect(QRectF(xa, 0, max(xb - xa, 2), h), c)
+        p.drawPixmap(0, 0, self._pixmap(h))
+        if wv.t0 is not None:
+            p.fillRect(QRectF(self.x_of(wv.t0) - 1, 0, 2, h), ORANGE)
+        t = wv.cursor_t if wv.cursor_t is not None else wv.play_t
+        if t is not None:
+            p.fillRect(QRectF(self.x_of(t) - 0.75, 0, 1.5, h), wv.playhead_color())
+        xa, xb = max(self.x_of(wv.v0), 0), min(self.x_of(wv.v1), w)
+        veil = QColor(self.palette().window().color())
+        veil.setAlpha(150)
+        p.fillRect(QRectF(0, 0, xa, h), veil)
+        p.fillRect(QRectF(xb, 0, w - xb, h), veil)
+        p.setClipping(False)
+        accent = accent_color(QApplication.instance())
+        p.setPen(QPen(accent, 2))
+        p.setBrush(Qt.NoBrush)
+        box = QRectF(xa + 1, 1, max(xb - xa - 2, 6), h - 2)
+        p.drawRoundedRect(box, min(6, h / 2), min(6, h / 2))
+        if h >= 24:  # grips on the window edges
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+            for x in (box.left(), box.right()):
+                p.drawRoundedRect(QRectF(x - 2.5, h / 2 - 8, 5, 16), 2.5, 2.5)
+
+    def _paint_markers(self, p: QPainter):
+        lo, hi = self._span()
+        w = self.width()
+        groups = []
+        for at, items in groupby(enumerate(self.wave.markers), key=lambda entry: entry[1][0]):
+            if lo <= at < hi:
+                rows = list(items)
+                groups.append(((at - lo) * w / (hi - lo), rows[0][0], " · ".join(name for _, (_, name) in rows)))
+        palette = self.palette()
+        p.fillRect(0, 0, w, self.MARKER_HEIGHT - 2, palette.alternateBase())
+        metrics = p.fontMetrics()
+        for j, (left, i, name) in enumerate(groups):
+            right = groups[j + 1][0] if j + 1 < len(groups) else w
+            box = QRectF(left, 0, right - left, self.MARKER_HEIGHT - 1)
+            self.marker_boxes.append((box, i, name))
+            p.fillRect(QRectF(left, 2, min(2, box.width()), box.height() - 5), palette.highlight())
+            available = int(box.width()) - 9
+            if available >= metrics.horizontalAdvance("…"):
+                p.setPen(palette.text().color())
+                p.drawText(box.adjusted(5, 0, -4, 0), Qt.AlignVCenter, metrics.elidedText(name, Qt.ElideRight, available))
+
+    def _marker_at(self, point):
+        return next(((box, i, name) for box, i, name in self.marker_boxes if box.contains(point)), None)
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            hit = self._marker_at(QPointF(e.pos()))
+            if hit is not None:
+                box, _, name = hit
+                QToolTip.showText(e.globalPos(), f"<p>{escape(name)}</p>", self, box.toAlignedRect())
+                return True
+        return super().event(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and (hit := self._marker_at(e.position())) is not None:
+            self.pressed_marker = hit[1]
+            return
+        t, wv = self.t_of(e.position().x()), self.wave
+        if not wv.v0 <= t <= wv.v1:
+            half = (wv.v1 - wv.v0) / 2
+            wv.show_range(t - half, t + half)
+        self.grab_dt = t - wv.v0
+        self.press_x = e.position().x()
+
+    def mouseMoveEvent(self, e):
+        if self.grab_dt is not None:
+            wv = self.wave
+            a = self.t_of(e.position().x()) - self.grab_dt
+            wv.show_range(a, a + wv.v1 - wv.v0)
+
+    def mouseReleaseEvent(self, e):
+        if self.pressed_marker is not None:
+            marker, self.pressed_marker = self.pressed_marker, None
+            hit = self._marker_at(e.position())
+            if hit is not None and hit[1] == marker:
+                self.markerClicked.emit(marker)
+            return
+        self.grab_dt = None
+        if abs(e.position().x() - getattr(self, "press_x", -1e9)) < 4:  # a click, not a drag: the playhead goes there
+            self.wave.set_playhead(self.t_of(e.position().x()), snap=False)
+            self.wave.playheadClicked.emit()
+
+
+class PlayheadLayer(QWidget):
+    """Draw just the moving line and its handle, with the waveform composited underneath."""
+
+    def __init__(self, wave):
+        super().__init__(wave)
+        self.wave = wave
+        self.x = None
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def sync(self):
+        wave = self.wave
+        t = wave.cursor_t if wave.cursor_t is not None else wave.play_t
+        x = wave.x_of(t) if t is not None else None
+        if x == self.x:
+            return
+        bounds = [QRect(math.floor(at) - 9, 0, 20, self.height()) for at in (self.x, x) if at is not None]
+        self.x = x
+        for rect in bounds:
+            self.update(rect)
+
+    def paintEvent(self, _event):
+        x = self.x
+        if x is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), 12, 12)
+        p.setClipPath(clip)
+        wh = self.height() - self.wave.RULER
+        color = self.wave.playhead_color()
+        p.setPen(QPen(color, 1.8))
+        p.drawLine(QPointF(x, 0), QPointF(x, wh))
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawPolygon(QPolygonF([QPointF(x, wh - 1), QPointF(x + 7, wh + 6), QPointF(x + 7, wh + 17),
+                                 QPointF(x - 7, wh + 17), QPointF(x - 7, wh + 6)]))
+
+
+class Wave(QWidget):
+    """Waveform with beat lines, count-in clicks, pauses, a time ruler, a draggable first-downbeat marker and
+    the play position.
+
+    Each pause carries a header with its number, meter and tempo; clicking it edits the pause and its cross
+    removes it. Right-click opens actions for the selection, pause or bar under the pointer.
+    """
+
+    t0Changed = Signal(float)
+    zonesEdited = Signal(object)
+    zoneClicked = Signal(int)
+    spanSelected = Signal(bool)  # whether to open the actions menu after selection
+    loopResized = Signal(object)
+    waveMenu = Signal(float, QPoint)
+    phaseDragged = Signal(float, float)
+    markerMenu = Signal(int)  # a right-click on section marker i
+    playFrom = Signal(float)
+    playheadClicked = Signal()  # the user put the playhead somewhere by a click  # double-click: play from here
+    navChanged = Signal()  # the play position or the current pause changed
+    RULER = 20
+    RANGE_EDGE = 11
+    LOOP_LANE = 18
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(135)
+        self.setMouseTracking(True)
+        self.setToolTip(_("Option / Alt: потяните сетку, край или середину паузы для свободного сдвига."))
+        self.env = None  # peak per millisecond
+        self.duration = 0.0
+        self.v0, self.v1 = 0.0, 10.0
+        self.beats, self.downs, self.clicks = [], [], []
+        self.t0 = None
+        self.bars, self.zones, self.fill = [], [], True
+        self.sel: tuple[float, float] | None = None
+        self.selection_mode = False
+        self.edits: tuple[timeline.Edit, ...] = ()
+        self.loop: tuple[float, float, bool] | None = None  # loop start, end and whether it plays round
+        self.loop_preview: tuple[float, float] | None = None
+        self.markers: list[tuple[float, str]] = []  # (song time, name) of the sections
+        self.marker_boxes: list[tuple[QRectF, int]] = []  # hit boxes of the marker labels on the ruler
+        self.peak, self.ref_db, self.threshold_db = 1.0, None, None  # for the pause threshold band
+        self.threshold_full = False  # band over the whole track while the slider moves
+        self.labels: list[tuple[QRectF, int]] = []
+        self.overlay: QWidget | None = None  # progress card shown over the dimmed waveform during a job
+        self.cursor_t = None
+        self.drag = None
+        self.selection_pointer = None
+        self.selection_scroll = QTimer(self, interval=16, timeout=self._scroll_selection)
+        self._cache = (None, None)
+        self._grid: tuple = (None, None)  # beat lines and clicks layer, see _grid_pixmap
+        self._ordered_clicks_source = None
+        self._ordered_clicks = []
+        self._click_times = []
+
+        self.overview: QWidget | None = None  # mini-map of the whole song, repainted with the waveform
+        self.busy: QWidget | None = None  # centred progress card
+        self.pill: QWidget | None = None  # the same progress folded into a capsule at the bottom
+        self.tips: QWidget | None = None  # tips card at the bottom left while the app is busy
+        self.tips_on = False
+        self.tip_lines: list[QLabel] = []  # the centred cards' own tip lines, used when the card has no room
+        self.play_t: float | None = None  # where playback starts; None means from the count-in
+        self.current_zone: int | None = None
+        self.hover_edge = None  # (pause index, side) under the pointer
+        self.hover_close: int | None = None
+        self.closes: list[tuple[QRectF, int]] = []  # remove buttons in pause headers
+        self.press_x = 0.0
+        self.lane = None
+        self._scene = None
+        self.playhead_layer = PlayheadLayer(self)
+
+    def update(self, *args):
+        # QWidget can also repaint when the transparent child moves. Only explicit scene
+        # changes invalidate newly composed geometry, labels and their hit boxes.
+        self._scene = None
+        for lane in getattr(self, "edit_lanes", ()):
+            lane.sync()
+        self.playhead_layer.sync()
+        if self.overview is not None:
+            self.overview.update()
+        super().update(*args)
+
+    def changeEvent(self, event):
+        if event.type() in (QEvent.PaletteChange, QEvent.FontChange, QEvent.StyleChange):
+            self._scene = None
+        super().changeEvent(event)
+
+    def playhead_color(self) -> QColor:
+        return self.palette().text().color()
+
+    def set_audio(self, pcm: np.ndarray, sr: int):
+        self.set_env(peaks_per_ms(pcm, sr), len(pcm) / sr)
+
+    def set_env(self, env: np.ndarray, duration: float):
+        """The waveform from peaks made off the UI thread (peaks_per_ms)."""
+        self.peak = max(float(env.max()), 1e-9) if len(env) else 1e-9
+        self.env = np.empty(len(env) + 1, dtype=np.float32)
+        np.divide(env, self.peak, out=self.env[:-1])
+        self.env[-1] = 0  # a sentinel provides a right edge for reduceat
+        self.duration = duration
+        self._cache = (None, None)
+        self.update()
+
+    def show_range(self, a: float, b: float):
+        """Shows song time a..b, kept within the song: 5 s before it, or as far as the count-in reaches, and 5 s
+        after the end."""
+        lo = min(-5.0, self.first_click() - 1.0)
+        hi = max(self.duration, 0.0) + 5.0
+        span = min(b - a, hi - lo)
+        a = min(max(a, lo), hi - span)
+        if (a, a + span) == (self.v0, self.v1):
+            return
+        self.v0, self.v1 = a, a + span
+        if self.lane is not None:
+            self.lane.update()
+        self.update()
+
+    def first_click(self) -> float:
+        if self.clicks is not self._ordered_clicks_source:
+            self._ordered_clicks_source = self.clicks
+            self._ordered_clicks = sorted(self.clicks, key=lambda click: click.time)
+            self._click_times = [click.time for click in self._ordered_clicks]
+        return self._click_times[0] if self._click_times else 0.0
+
+    def _place_overlay(self):
+        """The job progress fills the waveform; the busy card sits in its centre, the capsule at the bottom and
+        the tips card at the bottom left, or under the pause headers when the capsule leaves it no room."""
+        if self.overlay is not None:
+            self.overlay.setGeometry(self.rect())
+            for label in self.overlay.findChildren(QLabel, "progWhy"):
+                label.setVisible(self.height() >= 340)  # a low waveform has no room for the explanation
+        wh = self.height() - self.RULER
+        if self.busy is not None:
+            self.busy.adjustSize()
+            self.busy.move((self.width() - self.busy.width()) // 2, max((wh - self.busy.height()) // 2, 4))
+            self.busy.raise_()
+        if self.pill is not None:
+            self.pill.adjustSize()
+            self.pill.move((self.width() - self.pill.width()) // 2, wh - self.pill.height() - 10)
+            self.pill.raise_()
+        if self.tips is not None:
+            # The tips card takes the room left of the centred card or of the capsule. Next to the capsule a
+            # narrow waveform moves it under the pause headers; next to a centred card it gives way to that
+            # card's own tip line.
+            centred = self.busy.isVisible() or self.overlay.isVisible()
+            room = ((self.width() - self.busy.width()) // 2 if centred else self.pill.x()) - 30
+            fits = room >= 240 or not centred
+            self.tips.setFixedWidth(min(max(room, 240), 380))
+            self.tips.adjustSize()
+            self.tips.move(14, wh - self.tips.height() - 10 if room >= 240 else 30)
+            self.tips.setVisible(self.tips_on and fits)
+            self.tips.raise_()
+            for label in self.tip_lines:
+                label.setVisible(not fits)
+
+    def resizeEvent(self, e):
+        self.playhead_layer.setGeometry(self.rect())
+        self.playhead_layer.sync()
+        self._place_overlay()
+        super().resizeEvent(e)
+
+    def x_of(self, t: float) -> float:
+        return (t - self.v0) / (self.v1 - self.v0) * self.width()
+
+    def t_of(self, x: float) -> float:
+        return self.v0 + x / max(self.width(), 1) * (self.v1 - self.v0)
+
+    def _wave_pixmap(self) -> QPixmap:
+        """Waveform layer, redrawn only when the view or size changes; playback repaints stay cheap."""
+        dpr = self.devicePixelRatioF()
+        w, h = self.width(), self.height() - self.RULER
+        color = self.palette().text().color()
+        key = (w, h, dpr, self.v0, self.v1, id(self.env), color.rgb())
+        if self._cache[0] == key:
+            return self._cache[1]
+        W, H = max(int(w * dpr), 1), max(int(h * dpr), 1)
+        img = np.zeros((H, W), np.uint32)
+        if self.env is not None and w > 1:
+            # One peak per device pixel column, painted straight into the image: building a polygon point by
+            # point in Python took 70 ms per zoom step on a six-minute song, this takes a few.
+            ts = self.v0 + np.arange(W + 1) / W * (self.v1 - self.v0)
+            env = self.env
+            idx = np.clip((ts * 1000).astype(int), 0, len(env) - 1)
+            idx = np.maximum.accumulate(idx)
+            peaks = np.maximum.reduceat(env, idx)[:-1]
+            peaks[(ts[:-1] < 0) | (ts[:-1] > self.duration)] = 0
+            mid = H / 2
+            half = np.maximum(peaks * mid * 0.92, 0.5)
+            half[peaks == 0] = 0
+            rows = np.abs(np.arange(H) + 0.5 - mid)[:, None]
+            rgba = np.array([color.red(), color.green(), color.blue(), 140], np.uint8).view(np.uint32)[0]
+            np.copyto(img, rgba, where=rows <= half[None, :])
+        q = QImage(np.ascontiguousarray(img).data, W, H, 4 * W, QImage.Format_RGBA8888).copy()
+        pix = QPixmap.fromImage(q)
+        pix.setDevicePixelRatio(dpr)
+        self._cache = (key, pix)
+        return pix
+
+    def _grid_pixmap(self, accent: QColor) -> QPixmap:
+        """Beat lines and clicks, cached like the waveform: playback repaints only draw this pixmap and the
+        playhead, which keeps the interpreter free for the audio callback."""
+        dpr = self.devicePixelRatioF()
+        w, wh = self.width(), self.height() - self.RULER
+        key = (w, wh, dpr, self.v0, self.v1, id(self.beats), id(self.downs), id(self.clicks), len(self.clicks),
+               self.t0, accent.rgb())
+        if self._grid[0] == key:
+            return self._grid[1]
+        pix = QPixmap(max(int(w * dpr), 1), max(int(wh * dpr), 1))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        # Only what is on screen, and no beat lines closer than 4 px: a whole song would be a grey wall
+        px_per_s = w / max(self.v1 - self.v0, 1e-6)
+        dense = len(self.beats) > 1 and (self.duration / len(self.beats)) * px_per_s < 4
+        p.setPen(QPen(QColor(127, 127, 127, 70), 1))
+        p.drawLines([QLineF(self.x_of(t), 0, self.x_of(t), wh) for t in ([] if dense else self._visible(self.beats))])
+        p.setPen(QPen(QColor(127, 127, 127, 160), 1, Qt.DashLine if not dense else Qt.SolidLine))
+        p.drawLines([QLineF(self.x_of(t), 0, self.x_of(t), wh) for t in self._visible(self.downs)])
+
+        self.first_click()
+        start = bisect_left(self._click_times, self.v0 - 1)
+        end = bisect_right(self._click_times, self.v1 + 1)
+        paths = (QPainterPath(), QPainterPath())
+        paths[0].setFillRule(Qt.WindingFill)
+        paths[1].setFillRule(Qt.WindingFill)
+        last_x = None
+        for c in self._ordered_clicks[start:end]:
+            x = self.x_of(c.time)
+            if last_x is not None and x - last_x < 5 and not c.accent:  # zoomed out: bar starts only
+                continue
+            last_x = x
+            inside = self.t0 is not None and c.time >= self.t0 - 0.05
+            hgt = wh * (0.42 if c.accent else 0.28) * min(c.gain, 1.6)
+            paths[1 if inside else 0].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
+        p.fillPath(paths[0], accent)
+        p.fillPath(paths[1], GREEN)
+        p.end()
+        self._grid = (key, pix)
+        return pix
+
+    def _visible(self, times) -> list[float]:
+        a = np.asarray(times)
+        return a[np.searchsorted(a, self.v0) : np.searchsorted(a, self.v1, side="right")].tolist()
+
+    def _ruler_step(self) -> float:
+        per_px = (self.v1 - self.v0) / max(self.width(), 1)
+        return next((s for s in (0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60) if s / per_px >= 70), 120)
+
+    def paintEvent(self, _event):
+        w, h, dpr = self.width(), self.height(), self.devicePixelRatioF()
+        key = w, h, dpr
+        if self._scene is None or self._scene[0] != key:
+            scene = QPixmap(math.ceil(w * dpr), math.ceil(h * dpr))
+            scene.setDevicePixelRatio(dpr)
+            scene.fill(Qt.transparent)
+            painter = QPainter(scene)
+            painter.setFont(self.font())
+            self._paint_scene(painter, w, h)
+            painter.end()
+            self._scene = key, scene
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._scene[1])
+
+    def _paint_scene(self, p, w, h):
+        p.setRenderHint(QPainter.Antialiasing)
+        wh = h - self.RULER
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
+        p.setClipPath(clip)
+        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
+
+        accent = accent_color(QApplication.instance())
+        if self.clicks and self.t0 is not None:
+            zone = QColor(accent)
+            zone.setAlpha(28)
+            x0 = self.x_of(self.first_click())
+            p.fillRect(QRectF(x0, 0, self.x_of(self.t0) - x0, wh), zone)
+        if self.v0 < 0:
+            p.fillRect(QRectF(0, 0, self.x_of(0), wh), QColor(127, 127, 127, 30))
+        fill = QColor(GREEN)
+        fill.setAlpha(46 if self.fill else 18)
+        edge = QColor(GREEN)
+        edge.setAlpha(200 if self.fill else 80)
+        for i, z in enumerate(self.zones):
+            a, b = zn.bounds(self.bars, z)
+            if b < self.v0 or a > self.v1:
+                continue
+            xa, xb = self.x_of(a), self.x_of(b)
+            fill.setAlpha((78 if i == self.current_zone else 34) if self.fill else 18)
+            p.fillRect(QRectF(xa, 0, xb - xa, wh), fill)
+            p.setPen(QPen(edge, 3 if i == self.current_zone else 2))
+            p.drawLine(QPointF(xa, 0), QPointF(xa, wh))
+            p.drawLine(QPointF(xb, 0), QPointF(xb, wh))
+
+        p.drawPixmap(0, 0, self._wave_pixmap())
+        p.drawPixmap(0, 0, self._grid_pixmap(accent))
+
+        if self.t0 is not None:
+            x = self.x_of(self.t0)
+            p.setPen(QPen(ORANGE, 2))
+            p.drawLine(QPointF(x, 0), QPointF(x, wh))
+            p.setPen(Qt.NoPen)
+            p.setBrush(ORANGE)
+            p.drawEllipse(QPointF(x, 12), 9, 9)
+            p.setPen(QColor(255, 255, 255))
+            f = p.font()
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(QRectF(x - 9, 3, 18, 18), Qt.AlignCenter, "1")
+        if self.loop:
+            la, lb, on = self.loop
+            if self.loop_preview is not None:
+                la, lb = self.loop_preview
+            xa, xb = self.x_of(la), self.x_of(lb)
+            band = QColor(accent)
+            band.setAlpha(40 if on else 16)
+            p.fillRect(QRectF(xa, 0, xb - xa, wh), band)
+            band.setAlpha(230 if on else 110)
+            p.setPen(Qt.NoPen)
+            p.setBrush(band)
+            p.drawRect(QRectF(xa, wh - 4, xb - xa, 4))
+        for edit in self.edits:
+            xa, xb = self.x_of(edit.start), self.x_of(edit.end)
+            if edit.speed is None:
+                p.fillRect(QRectF(xa, 0, xb - xa, wh), QColor(80, 80, 80, 155))
+                p.setPen(QPen(QColor(210, 110, 95, 220), 2, Qt.DashLine))
+                p.drawLine(QPointF(xa, wh / 2), QPointF(xb, wh / 2))
+            else:
+                p.fillRect(QRectF(xa, 0, xb - xa, wh), QColor(80, 145, 195, 55))
+                p.setPen(self.palette().text().color())
+                p.drawText(QRectF(xa + 4, wh - 26, max(xb - xa - 8, 0), 20), Qt.AlignLeft,
+                           f"{round(edit.speed * 100)}%")
+        if self.sel:
+            a, b = self.sel
+            xa, xb = self.x_of(a), self.x_of(b)
+            sel = QColor(accent)
+            sel.setAlpha(72)
+            p.fillRect(QRectF(xa, 0, xb - xa, wh), sel)
+            p.setPen(QPen(accent, 2))
+            for x in (xa, xb):
+                p.drawLine(QPointF(x, 0), QPointF(x, wh))
+
+        # Pause threshold as an orange band from the top and bottom: bars whose level stays inside the gap
+        # between them become pauses (RMS shown as a sine peak). While the slider moves, the band covers the
+        # whole track; otherwise only a strip at the right edge shows it.
+        if self.fill and self.ref_db is not None and self.threshold_db is not None and self.env is not None:
+            a = min(10 ** ((self.ref_db + self.threshold_db) / 20) * 1.414 / self.peak, 1.0)
+            mid = wh / 2
+            gap = a * mid * 0.92
+            band = QColor(ORANGE)
+            band.setAlpha(38 if self.threshold_full else 150)
+            x0, bw = (0, w) if self.threshold_full else (w - 12, 8)
+            p.setPen(Qt.NoPen)
+            p.setBrush(band)
+            p.drawRoundedRect(QRectF(x0, 4, bw, max(mid - gap - 4, 0)), 3, 3)
+            p.drawRoundedRect(QRectF(x0, mid + gap, bw, max(mid - gap - 4, 0)), 3, 3)
+
+        self._paint_pauses(p, w, wh)
+        if self.sel:
+            self._paint_range_grips(p, self.sel, wh / 2, 28, accent)
+        if self.loop:
+            self._paint_range_grips(p, (la, lb), wh - self.LOOP_LANE / 2, 14, band)
+        if self.overlay is not None and self.overlay.isVisible():
+            veil = QColor(self.palette().window().color())
+            veil.setAlpha(225)
+            p.fillRect(QRectF(0, 0, w, h), veil)
+
+        # Ruler.
+        p.setPen(QPen(QColor(127, 127, 127, 60), 1))
+        p.drawLine(QPointF(0, wh), QPointF(w, wh))
+        f = QFont(self.font())
+        f.setBold(False)
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        p.setPen(QPen(QColor(127, 127, 127, 140), 1))
+        if self.bars:
+            # Bar numbers, as tabs and scores count them; every k-th bar when they would crowd
+            px = (self.bars[min(1, len(self.bars) - 1)].end - self.bars[0].start) * w / max(self.v1 - self.v0, 1e-6)
+            k = next((k for k in (1, 2, 4, 8, 16, 32, 64) if px * k >= 36), 128)
+            for i, b in enumerate(self.bars):
+                if i % k or not self.v0 <= b.start <= self.v1:
+                    continue
+                x = self.x_of(b.start)
+                p.drawLine(QPointF(x, wh), QPointF(x, wh + 4))
+                p.drawText(QRectF(x + 3, wh + 2, 60, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter, str(i + 1))
+        else:
+            step = self._ruler_step()
+            t = np.ceil(self.v0 / step) * step
+            while t <= self.v1:
+                x = self.x_of(t)
+                p.drawLine(QPointF(x, wh), QPointF(x, wh + 4))
+                p.drawText(QRectF(x + 3, wh + 2, 80, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter,
+                           f"{t:.2f}".rstrip("0").rstrip(".") + _(" с"))
+                t += step
+        self._paint_markers(p, w, wh)
+
+    def _paint_markers(self, p: QPainter, w: float, wh: float):
+        """Section markers: a faint line over the waveform and the name on the ruler; right-click edits."""
+        self.marker_boxes = []
+        accent = accent_color(QApplication.instance())
+        fm = p.fontMetrics()
+        for i, (t, name) in enumerate(self.markers):
+            x = self.x_of(t)
+            if not -200 <= x <= w:
+                continue
+            line = QColor(accent)
+            line.setAlpha(110)
+            p.setPen(QPen(line, 1, Qt.DashLine))
+            p.drawLine(QPointF(x, 22), QPointF(x, wh))
+            text = f"{i + 1} {name}" if i < 9 else name
+            box = QRectF(x, wh + 2, fm.horizontalAdvance(text) + 12, self.RULER - 4)
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(on_accent(QApplication.instance()))
+            p.drawText(box, Qt.AlignCenter, text)
+            self.marker_boxes.append((box, i))
+
+    def _paint_pauses(self, p: QPainter, w: float, wh: float):
+        """Pause headers (number, meter, tempo; a click opens the editor) and the handles on pause edges."""
+        self.labels, self.closes = [], []
+        f = QFont(self.font())
+        f.setBold(True)
+        f.setPointSizeF(f.pointSizeF() * 0.85)
+        p.setFont(f)
+        white = QColor(255, 255, 255)
+        for i, z in enumerate(self.zones):
+            a, b = zn.bounds(self.bars, z)
+            xa, xb = self.x_of(a), self.x_of(b)
+            left, right = max(xa, 0.0), min(xb, w)
+            if left >= right:
+                continue
+            bpm, n = zn.describe(self.bars, z)[2:]
+            cur = i == self.current_zone
+            head = QRectF(xa, 0, xb - xa, 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(36, 138, 61, 245 if cur else 150))
+            p.drawRect(head)
+            meter = f"{n}/4" if z.beats else self.bars[z.first].meter or f"{n}/4"
+            text = _("Пауза {n}", n=i + 1) + f" · {meter} · {bpm:.0f} BPM" + (" ✎" if z.kept else "")
+            if z.count_in:
+                text += " · " + _("Отсчёт")
+            close_width = min(22.0, right - left)
+            close = QRectF(right - close_width, 0, close_width, head.height())
+            room = QRectF(left + 9, 0, max(0.0, close.left() - left - 12), head.height())
+            p.setPen(white)
+            p.drawText(room, Qt.AlignVCenter | Qt.AlignLeft,
+                       p.fontMetrics().elidedText(text, Qt.ElideRight, int(room.width())))
+            self.labels.append((QRectF(left, 0, close.left() - left, head.height()), i))
+            self.closes.append((close, i))
+            center, arm = close.center(), min(3.5, close_width / 4)
+            p.setPen(QPen(QColor(255, 255, 255, 255 if i == self.hover_close else 190),
+                          1.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(center + QPointF(-arm, -arm), center + QPointF(arm, arm))
+            p.drawLine(center + QPointF(arm, -arm), center + QPointF(-arm, arm))
+            for side, x in (("start", xa), ("end", xb)):
+                self._paint_handle(p, x, wh, side, self.hover_edge == (i, side))
+
+    def _paint_handle(self, p: QPainter, x: float, wh: float, side: str, hot: bool):
+        """Grip in the middle of a pause edge; under the pointer it grows and says what dragging does."""
+        white = QColor(255, 255, 255)
+        hw, hh = (7, 27) if hot else (5, 18)
+        p.setPen(QPen(white, 1.5))
+        p.setBrush(GREEN if hot else QColor(36, 138, 61))
+        p.drawRoundedRect(QRectF(x - hw, wh / 2 - hh, 2 * hw, 2 * hh), hw, hw)
+        p.setPen(QPen(white, 1.2, Qt.SolidLine, Qt.RoundCap))
+        for dx in (-1.6, 1.6):
+            p.drawLine(QPointF(x + dx, wh / 2 - hh * 0.4), QPointF(x + dx, wh / 2 + hh * 0.4))
+        if hot:
+            text = "⇤ ⇥  " + _("тяните по тактам")
+            tw = p.fontMetrics().horizontalAdvance(text) + 16
+            box = QRectF(x + 14 if side == "start" else x - 14 - tw, wh / 2 - 11, tw, 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(30, 30, 32, 225))
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(white)
+            p.drawText(box, Qt.AlignCenter, text)
+
+    def _paint_range_grips(self, p: QPainter, span, center: float, height: int, color: QColor):
+        ink = QColor(on_accent(QApplication.instance()))
+        fill = QColor(color)
+        fill.setAlpha(255)
+        for at in span:
+            x = self.x_of(at)
+            if not -6 < x < self.width() + 6:
+                continue
+            p.setBrush(fill)
+            p.setPen(QPen(ink, 1))
+            p.drawRoundedRect(QRectF(x - 6, center - height / 2, 12, height), 4, 4)
+            for dx in (-1.6, 1.6):
+                p.drawLine(QPointF(x + dx, center - height / 5), QPointF(x + dx, center + height / 5))
+
+    def _range_handle(self, pos: QPointF):
+        bottom = self.height() - self.RULER
+        if not 24 <= pos.y() < bottom:
+            return None
+        # The bottom lane belongs to the loop even when its ends coincide with the selection.
+        kind = "loop-bounds" if self.loop and pos.y() >= bottom - self.LOOP_LANE else "select"
+        span = self.loop[:2] if kind == "loop-bounds" else self.sel
+        if not span:
+            return None
+        side = min((0, 1), key=lambda i: abs(self.x_of(span[i]) - pos.x()))
+        if abs(self.x_of(span[side]) - pos.x()) <= self.RANGE_EDGE:
+            return kind, side, span
+        return None
+
+    def _near_marker(self, x: float) -> bool:
+        return self.t0 is not None and abs(x - self.x_of(self.t0)) < 10
+
+    def _bar_at(self, t: float) -> int | None:
+        return next((i for i, b in enumerate(self.bars) if b.start <= t < b.end), None)
+
+    def _near_edge(self, x: float):
+        """Index and side of the closest pause edge within 9 pixels."""
+        best = min(((abs(x - px), (x <= px) != (side == "end"), i, side)
+                    for i, z in enumerate(self.zones)
+                    for side, at in zip(("start", "end"), zn.bounds(self.bars, z))
+                    for px in (self.x_of(at),)), default=None)
+        return best[2:] if best and best[0] < 9 else None
+
+    def _snap_beat(self, at: float, lo: float, hi: float, fallback: float) -> float:
+        return min((b for b in (*self.beats, 0.0, self.duration) if lo <= b <= hi),
+                   key=lambda b: abs(b - at), default=fallback)
+
+    def _selection_range(self, x: float, free: bool) -> tuple[float, float]:
+        _, _, side, previous, origin, _ = self.drag
+        b = float(np.clip(self.t_of(max(0., min(x, self.width()))), 0., self.duration))
+        if side is not None:
+            a = previous[1 - side]
+            lo, hi = (0., a - .001) if side == 0 else (a + .001, self.duration)
+            if lo > hi:
+                return previous
+            b = min(max(b, lo), hi)
+            if self.beats and not free:
+                b = self._snap_beat(b, lo, hi, previous[side])
+            return (b, a) if side == 0 else (a, b)
+        a = origin
+        if self.beats and not free:
+            a, b = (self._snap_beat(t, 0.0, self.duration, t) for t in (a, b))
+        return tuple(sorted((a, b)))
+
+    def _start_selection(self, x: float, popup: bool, handle=None):
+        origin = float(np.clip(self.t_of(x), 0., self.duration))
+        kind, side, span = handle if handle else ("select", None, self.sel)
+        self.drag = (kind, x, side, span, origin, popup)
+        self.selection_pointer = None
+
+    def _preview_range(self, x: float, free: bool):
+        span = self._selection_range(x, free)
+        if self.drag[0] == "loop-bounds":
+            self.loop_preview = span
+        else:
+            self.sel = span
+        self.update()
+
+    def _scroll_selection(self):
+        if not self.drag or self.drag[0] not in ("select", "loop-bounds") or self.selection_pointer is None:
+            self.selection_scroll.stop()
+            return
+        x, free = self.selection_pointer
+        edge = max(1., min(48., self.width() / 6))
+        direction = min(0., (x - edge) / edge) + max(0., (x - self.width() + edge) / edge)
+        if not direction:
+            self.selection_scroll.stop()
+            return
+        step = .045 * (self.v1 - self.v0) * max(-2., min(direction, 2.))
+        previous = self.v0
+        self.show_range(self.v0 + step, self.v1 + step)
+        if self.v0 == previous:
+            self.selection_scroll.stop()
+        self._preview_range(x, free)
+
+    def _resize_pause(self, x: float, free: bool) -> bool:
+        _, z, side, x0, original = self.drag
+        if not any(z is other for other in self.zones):
+            return False
+        a, b = zn.bounds(self.bars, original)
+        neighbors = [zn.bounds(self.bars, other) for other in self.zones if other is not z]
+        start = side == "start"
+        if start:
+            lo, hi = max((end for _, end in neighbors if end <= a), default=0.0), b - .001
+        else:
+            lo, hi = a + .001, min((first for first, _ in neighbors if first >= b), default=self.duration)
+        old = a if start else b
+        target = float(np.clip(old + self.t_of(x) - self.t_of(x0), lo, hi))
+        if not free and self.beats:
+            target = self._snap_beat(target, lo, hi, old)
+        updated = original
+        if abs(x - x0) > 2 and abs(target - old) > 1e-8:
+            updated = zn.mapped(original, self.bars, target if start else a, b if start else target)
+            updated.manual = True
+            updated.free = original.free or free
+        z.first, z.last, z.start, z.end = updated.first, updated.last, updated.start, updated.end
+        z.manual, z.free = updated.manual, updated.free
+        self.update()
+        return z != original
+
+    def _zone_at(self, bar: int) -> int | None:
+        return next((i for i, z in enumerate(self.zones) if z.first <= bar <= z.last), None)
+
+    def _zone_at_time(self, at: float) -> int | None:
+        return next((i for i, z in enumerate(self.zones)
+                     if (bounds := zn.bounds(self.bars, z))[0] <= at < bounds[1]), None)
+
+    def _set_zones(self, zones: list):
+        self.hover_close = None
+        self.zones = sorted(zones, key=lambda z: z.first)
+        self.zonesEdited.emit(self.zones)
+        self.update()
+
+    def _remove_pause_at(self, pos) -> bool:
+        close = next((i for box, i in self.closes if box.contains(pos)), None)
+        if close is None:
+            return False
+        self.current_zone = None
+        self._set_zones(self.zones[:close] + self.zones[close + 1:])
+        self.navChanged.emit()
+        return True
+
+    def add_zone(self, bar: int, length: int = 1):
+        """A pause over bars bar..bar+length-1, unless one already covers it. Next to a pause that follows the
+        song, that pause grows instead, so the hi-hat runs on without a count-in in between."""
+        last = min(bar + length, len(self.bars)) - 1
+        if not self.bars or any(self._zone_at(i) is not None for i in range(bar, last + 1)):
+            return
+        for z in self.zones:
+            if z.bpm is None and z.beats is None and z.last == bar - 1:
+                z.last, z.end, z.manual = last, self.bars[last].end, True
+                return self._set_zones(self.zones)
+            if z.bpm is None and z.beats is None and z.first == last + 1:
+                z.first, z.start, z.manual = bar, self.bars[bar].start, True
+                return self._set_zones(self.zones)
+        self._set_zones(self.zones + [zn.Zone(bar, last, manual=True)])
+
+    def mousePressEvent(self, e):
+        if isinstance(QApplication.focusWidget(), QAbstractSpinBox):
+            QApplication.focusWidget().clearFocus()  # a click on the waveform ends typing in a number field
+        x, pos = e.position().x(), e.position()
+        if e.button() == Qt.LeftButton and (handle := self._range_handle(pos)):
+            self._start_selection(x, popup=False, handle=handle)
+            return
+        if e.button() == Qt.LeftButton and self.duration and (
+                self.selection_mode or e.modifiers() & Qt.ShiftModifier or pos.y() > self.height() - self.RULER):
+            self._start_selection(x, popup=not self.selection_mode)
+            self.update()
+            return
+        if e.button() == Qt.LeftButton and e.modifiers() & Qt.AltModifier and self.bars:
+            at = self.t_of(x)
+            hit = self._near_edge(x)
+            if hit:
+                z = self.zones[hit[0]]
+                self.current_zone = hit[0]
+                self.drag = ("edge", z, hit[1], x, replace(z))
+                return
+            i = self._zone_at_time(at)
+            if i is not None:
+                z = self.zones[i]
+                self.current_zone = i
+                self.drag = ("free-zone", z, at, *zn.bounds(self.bars, z))
+            elif self._near_marker(x) and pos.y() < 22:
+                self.drag = "marker"
+            else:
+                self.drag = ("phase", at, x)
+            return
+        if e.button() == Qt.RightButton:
+            m = next((i for box, i in self.marker_boxes if box.contains(pos)), None)
+            if m is not None:
+                self.markerMenu.emit(m)
+            else:
+                self.waveMenu.emit(self.t_of(x), e.globalPosition().toPoint())
+            return
+        if e.button() == Qt.LeftButton and self._remove_pause_at(pos):
+            return
+        label = next((i for box, i in self.labels if box.contains(pos)), None)
+        self.press_x = x
+        hit = self._near_edge(x) if self.bars else None
+        if label is not None and e.button() == Qt.LeftButton:
+            z = self.zones[label]
+            self.drag = ("zone-move", z, x, replace(z))
+            return
+        if e.button() == Qt.LeftButton and hit and (pos.y() > 22 or not self._near_marker(x)):
+            z = self.zones[hit[0]]
+            self.drag = ("edge", z, hit[1], x, replace(z))
+        elif e.button() == Qt.LeftButton and self._near_marker(x) and pos.y() < 22:
+            self.drag = "marker"
+        elif e.button() == Qt.LeftButton and self.duration:
+            self._start_selection(x, popup=False)
+        else:
+            self.drag = ("pan", x, self.v0, self.v1)
+
+    def mouseMoveEvent(self, e):
+        x = e.position().x()
+        if self.drag == "marker":
+            t = self.t_of(x)
+
+            # Snap to a detected beat within 6 px; Alt places it freely.
+            if self.beats and not e.modifiers() & Qt.AltModifier:
+                b = min(self.beats, key=lambda b: abs(self.x_of(b) - x))
+                if abs(self.x_of(b) - x) < 6:
+                    t = b
+            self.t0 = float(np.clip(t, 0.0, max(self.duration - 0.01, 0.0)))
+            self.update()
+        elif self.drag and self.drag[0] == "free-zone":
+            _, z, at, a, b = self.drag
+            if z not in self.zones:
+                self.drag = None
+                return
+            dt = self.t_of(x) - at
+            lo = max((zn.bounds(self.bars, o)[1] for o in self.zones if o is not z and zn.bounds(self.bars, o)[1] <= a),
+                     default=0.0)
+            hi = min((zn.bounds(self.bars, o)[0] for o in self.zones if o is not z and zn.bounds(self.bars, o)[0] >= b),
+                     default=self.duration)
+            dt = float(np.clip(dt, lo - a, hi - b))
+            a, b = a + dt, b + dt
+            moved = zn.mapped(z, self.bars, a, b)
+            z.first, z.last, z.start, z.end = moved.first, moved.last, a, b
+            z.free = z.manual = True
+            self.update()
+        elif self.drag and self.drag[0] == "phase":
+            self.setCursor(Qt.SizeHorCursor)
+        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
+            if self.selection_pointer is not None or abs(x - self.drag[1]) > 4:
+                free = bool(e.modifiers() & Qt.AltModifier)
+                self.selection_pointer = (x, free)
+                self._preview_range(x, free)
+                if not self.selection_scroll.isActive():
+                    self.selection_scroll.start()
+        elif self.drag and self.drag[0] == "zone-move":
+            _, z, x0, original = self.drag
+            if not any(z is other for other in self.zones):
+                return
+            first, last = zn.bounds(self.bars, original)
+            bars = original.last - original.first
+            neighbors = [zn.bounds(self.bars, other) for other in self.zones if other is not z]
+            lo = max((b for _, b in neighbors if b <= first), default=0.0)
+            hi = min((a for a, _ in neighbors if a >= last), default=self.duration)
+            desired = first + self.t_of(x) - self.t_of(x0)
+            bounds = ((bar.start, bar.start + last - first if z.free else self.bars[i + bars].end)
+                      for i, bar in enumerate(self.bars[:len(self.bars) - bars]))
+            picked = min(((a, b) for a, b in bounds if lo <= a < b <= hi),
+                         key=lambda span: abs(span[0] - desired), default=None)
+            if picked and picked != (first, last) and abs(x - x0) > 4:
+                moved = zn.mapped(z, self.bars, *picked)
+                z.first, z.last, z.start, z.end, z.manual = moved.first, moved.last, *picked, True
+            else:
+                z.first, z.last, z.start, z.end, z.manual = (original.first, original.last, original.start,
+                                                            original.end, original.manual)
+            self.update()
+        elif self.drag and self.drag[0] == "edge":
+            self._resize_pause(x, bool(e.modifiers() & Qt.AltModifier))
+        elif self.drag:
+            _kind, x0, a, b = self.drag
+            dt = (x - x0) / max(self.width(), 1) * (b - a)
+            self.show_range(a - dt, b - dt)
+        else:
+            handle = self._range_handle(e.position())
+            edge = not handle and self.bars and self._near_edge(x)
+            close = next((i for box, i in self.closes if box.contains(e.position())), None)
+            if (edge or None) != self.hover_edge or close != self.hover_close:
+                self.hover_edge = edge or None
+                self.hover_close = close
+                self.update()
+            on_label = any(box.contains(e.position()) for box, _i in self.labels)
+            on_downbeat = e.position().y() < 22 and self._near_marker(x)
+            self.setCursor(Qt.PointingHandCursor if close is not None else
+                           Qt.SizeHorCursor if handle else
+                           Qt.CrossCursor if self.selection_mode else
+                           Qt.PointingHandCursor if on_label else
+                           Qt.SizeHorCursor if on_downbeat or edge else Qt.CrossCursor)
+
+    def leaveEvent(self, e):
+        if self.hover_close is not None:
+            self.hover_close = None
+            self.update()
+        super().leaveEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and not self.selection_mode:
+            self.playFrom.emit(self.t_of(e.position().x()))
+
+    def clear_selection(self) -> bool:
+        if self.drag and self.drag[0] == "loop-bounds":
+            self.drag = self.selection_pointer = self.loop_preview = None
+            self.selection_scroll.stop()
+            self.update()
+            return True
+        if self.drag and self.drag[0] == "select":
+            self.drag = None
+            self.selection_scroll.stop()
+            self.selection_pointer = None
+        if self.sel is None:
+            return False
+        self.sel = None
+        self.spanSelected.emit(False)
+        return True
+
+    def _clear_selection_on_click(self, e):
+        if (self.sel and e.button() == Qt.LeftButton and not e.modifiers()
+                and e.position().y() < self.height() - self.RULER):
+            a, b = self.sel
+            if not a <= self.t_of(e.position().x()) <= b:
+                self.clear_selection()
+
+    def mouseReleaseEvent(self, e):
+        if self.drag == "marker":
+            self.t0Changed.emit(self.t0)
+        elif self.drag and self.drag[0] == "phase":
+            at, x0 = self.drag[1:]
+            if abs(e.position().x() - x0) > 2:
+                self.phaseDragged.emit(at, self.t_of(e.position().x()) - at)
+            else:
+                self.set_playhead(at, snap=False)
+                self.playheadClicked.emit()
+        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
+            kind, x0, side, previous, _, popup = self.drag
+            x = e.position().x()
+            a, b = self._selection_range(x, bool(e.modifiers() & Qt.AltModifier))
+            moved = self.selection_pointer is not None or abs(x - x0) > 4
+            self.selection_scroll.stop()
+            self.selection_pointer = None
+            changed = moved and b - a >= .000999 and (a, b) != previous
+            if kind == "loop-bounds":
+                self.drag = self.loop_preview = None
+                self.update()
+                if changed:
+                    self.loopResized.emit((a, b))
+                return
+            self.sel = (a, b) if changed else previous
+            self.drag = None
+            self.update()
+            if changed:
+                self.spanSelected.emit(popup)
+            elif side is None and not moved and not e.modifiers() & Qt.ShiftModifier:
+                if not self._remove_pause_at(e.position()):
+                    self._clear_selection_on_click(e)
+                    if not self.selection_mode:
+                        self.set_playhead(self.t_of(x), snap=not e.modifiers() & Qt.AltModifier)
+                        self.playheadClicked.emit()
+        elif self.drag and self.drag[0] == "zone-move":
+            _, z, x0, original = self.drag
+            if any(z is other for other in self.zones):
+                if abs(e.position().x() - x0) > 4:
+                    if z != original:
+                        self.zonesEdited.emit(self.zones)
+                else:
+                    self.current_zone = next(i for i, other in enumerate(self.zones) if other is z)
+                    self.zoneClicked.emit(self.current_zone)
+        elif self.drag and self.drag[0] == "edge":
+            if self._resize_pause(e.position().x(), bool(e.modifiers() & Qt.AltModifier)):
+                self.zonesEdited.emit(self.zones)
+        elif self.drag and self.drag[0] == "free-zone":
+            self.zonesEdited.emit(self.zones)
+        elif self.drag and self.drag[0] == "pan" and abs(e.position().x() - self.press_x) < 4:
+            self._clear_selection_on_click(e)
+            self.set_playhead(self.t_of(e.position().x()), snap=not e.modifiers() & Qt.AltModifier)
+            self.playheadClicked.emit()
+        self.drag = None
+
+    def set_playhead(self, t: float, snap: bool = True):
+        """Puts the play position at t, on the nearest beat within 8 px unless snap is off, and makes the
+        pause under it the current one."""
+        if snap and self.beats:
+            b = min(self.beats, key=lambda b: abs(b - t))
+            if abs(self.x_of(b) - self.x_of(t)) < 8:
+                t = b
+        self.play_t = float(np.clip(t, min(self.v0, 0.0), max(self.duration, 0.0)))
+        self.current_zone = self._zone_at_time(self.play_t)
+        self.navChanged.emit()
+        self.update()
+
+    def wheelEvent(self, e):
+        """Zoom in proportion to the scroll, so a trackpad zooms smoothly and a wheel notch by about 20%;
+        sideways trackpad scrolling pans."""
+        span = self.v1 - self.v0
+        dx = e.pixelDelta().x() or e.angleDelta().x() / 4
+        if abs(dx) > abs(e.pixelDelta().y() or e.angleDelta().y() / 4):
+            d = -dx / max(self.width(), 1) * span
+            self.show_range(self.v0 + d, self.v1 + d)
+            return
+        dy = e.pixelDelta().y() * 4 if not e.pixelDelta().isNull() else e.angleDelta().y()
+        if not dy:
+            return
+        t = self.t_of(e.position().x())
+        k = 0.9985 ** dy
+        span = float(np.clip((self.v1 - self.v0) * k, 0.3, max(self.duration + 10, 10)))
+        r = (t - self.v0) / (self.v1 - self.v0)
+        self.show_range(t - r * span, t + (1 - r) * span)

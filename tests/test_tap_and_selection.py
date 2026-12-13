@@ -224,3 +224,29 @@ def test_wave_right_click_keeps_existing_selection_and_pauses_until_an_action(wa
     assert reset in context(5.75, reset)
     assert w.current.edits == wave.edits == (keep_cut, keep_speed)
     assert len(wave.zones) == 1
+
+
+def test_editor_can_undo_loop_removal_and_reset_mix_on_close(wave_window):
+    w = wave_window
+    w.loop, w.loop_rate, w.loop_on = (4., 8.), .8, False
+    w._apply_loop()
+    w._remove_current_loop()
+    assert w.loop is None
+    w._undo()
+    assert w.loop == (4., 8.) and w.loop_rate == .8 and w.wave.loop == (4., 8., False)
+    w._undo(redo=True)
+    assert w.loop is None
+    w.solo_b_click.setChecked(True)
+    w.click_mute.setChecked(True)
+    w._close_track()
+    assert not w.player.solo and not w.click_mute.isChecked()
+    assert not w.player.src[1] and not len(w.player.src[0])
+
+
+def test_selection_quick_actions_follow_selection(wave_window):
+    w = wave_window
+    w.wave.sel = 2., 6.
+    w._span_selected(False)
+    assert not w.quick_actions.isHidden()
+    assert w.wave.clear_selection()
+    assert w.quick_actions.isHidden()

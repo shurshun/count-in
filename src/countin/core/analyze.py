@@ -105,17 +105,17 @@ def snap_onset(pcm: np.ndarray, sr: int, t: float, radius: float = 0.025, min_ri
     Of several attacks in the window, the one nearest t wins, so a grace note or pick noise
     just before the beat cannot pull the downbeat away.
     """
-    mono = np.abs(pcm.mean(axis=1))
     block = sr // 1000
     lo = int((t - radius) * sr) - 4 * block
     hi = int((t + radius) * sr)
     n = (hi - lo) // block + 1
 
     # Zeros stand in for audio before the file start and after its end.
+    a, b = max(lo, 0), max(0, min(lo + n * block, len(pcm)))
+    mono = np.abs(pcm[a:b].mean(axis=1))
     x = np.zeros(n * block, dtype=mono.dtype)
-    a, b = max(lo, 0), min(lo + n * block, len(mono))
     if a < b:
-        x[a - lo : b - lo] = mono[a:b]
+        x[a - lo : b - lo] = mono
     env = 20 * np.log10(x.reshape(n, block).max(axis=1) + 1e-9)
     rise = env[4:] - np.array([env[j - 4 : j].max() for j in range(4, len(env))])
 
@@ -252,16 +252,20 @@ def detect_key(pcm: np.ndarray, sr: int) -> tuple[int, bool, float]:
     n, hop = 8192, 4096
     if len(x) < n:
         return 0, False, 0.0
-    frames = np.lib.stride_tricks.sliding_window_view(x, n)[::hop] * np.hanning(n).astype(np.float32)
-    power = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+    frames = np.lib.stride_tricks.sliding_window_view(x, n)[::hop]
+    window = np.hanning(n).astype(np.float32)
     f = np.fft.rfftfreq(n, 1 / rate)
     band = (f >= 55) & (f <= 2000)
     pc = np.round(12 * np.log2(f[band] / 440.0) + 69).astype(int) % 12
-    chroma = np.zeros((len(power), 12))
-    for k in range(12):
-        chroma[:, k] = power[:, band][:, pc == k].sum(axis=1)
-    chroma /= chroma.sum(axis=1, keepdims=True) + 1e-12  # each frame counts the same, loud or quiet
-    profile = chroma.mean(axis=0)
+    profile = np.zeros(12)
+    # Bound FFT scratch space for long tracks on machines with little RAM.
+    for start in range(0, len(frames), 64):
+        power = np.abs(np.fft.rfft(frames[start : start + 64] * window, axis=1)) ** 2
+        power = power[:, band]
+        chroma = np.column_stack([power[:, pc == k].sum(axis=1) for k in range(12)])
+        chroma /= chroma.sum(axis=1, keepdims=True) + 1e-12  # loud and quiet frames count equally
+        profile += chroma.sum(axis=0)
+    profile /= len(frames)
     if np.ptp(profile) == 0:
         return 0, False, 0.0
     scores = [(np.corrcoef(profile, np.roll(p, t))[0, 1], t, minor)

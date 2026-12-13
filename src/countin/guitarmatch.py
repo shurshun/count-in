@@ -138,9 +138,10 @@ class GuitarMatchDialog(QDialog):
     """Drop a take, see the EQ that brings it to the original guitar, hear it over the backing, save it."""
 
     def __init__(self, window, pcm: np.ndarray, sr: int, stems: dict[str, np.ndarray], song: str):
-        from .gui import Player
+        from .player import Player
 
         super().__init__(window)
+        self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowTitle(_("Подогнать мою гитару"))
         self.setAcceptDrops(True)
         self.resize(820, 760)
@@ -246,7 +247,7 @@ class GuitarMatchDialog(QDialog):
         self._start(load_take, path, self.sr, self.backing.shape[1], self.guitar, done=self._loaded)
 
     def _start(self, fn, *args, done):
-        from .gui import Job
+        from .jobs import Job
 
         self.job = Job(fn, *args)
         self.job.signals.progress.connect(self._progress)

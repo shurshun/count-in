@@ -22,12 +22,38 @@ import numpy as np
 from PySide6.QtCore import QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
+    QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QPlainTextEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
     QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTextBrowser, QToolTip, QVBoxLayout, QWidget,
 )
 
+from .export import (
+    export_audio, export_job, export_zones, find_zones, multitrack_dir, save_job, source_revision,
+    target_path,
+)
+from .jobs import AudioWork, Cancelled, Job
+from .loop_audio import (
+    audible_edits, clicks_for, count_clicks, count_pattern, edit_clock, edited_clicks,
+    edited_downbeat, pause_count, song_clicks_for, song_grid_beats,
+)
+from .player import Player
+from .preview import (
+    PREVIEW_AFTER, PREVIEW_FROM, PreviewState, STARTER_CACHE_LIMIT, STARTER_SECONDS, _thin_lead,
+    cache_playback_job, prepare_lead_job, preview_job, render_live_clicks, stretch_preview,
+    tap_audio_job,
+)
+from .separation import (
+    CLOUD_KEY, CLOUD_OVERLAP, PARTS, _covers, _stems, cloud_key, cloud_on, cloud_overlap, pref_bool,
+    separate_job,
+)
+from .session import (
+    COUNT_VOICE_DEFAULT, GuitarProImport, METRONOME_VOICE_DEFAULT, Settings, Track, preview_settings,
+)
+from .theme import GREEN, ORANGE, accent_color, contrast, is_dark, luminance, on_accent, window_color
+from .waveform import Overview, PlayheadLayer, Wave, peaks_per_ms
 from . import changes, i18n, update
+from .diagnostics import metrics
+from .editor_controls import EditLane, GainSlider, GainLabel, Meter, fold
 from .i18n import _
 from .help import HELP, TIPS
 from .tempo_lane import TempoLane
@@ -42,20 +68,9 @@ from .core.io import resource
 log = logging.getLogger("countin")
 
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}
-PREVIEW_AFTER = 10.0  # seconds of song after the downbeat while the excerpt gets separated on its own
-PREVIEW_FROM = 30.0  # seconds played from a point in that case
-STARTER_SECONDS = 12.0
-STARTER_CACHE_LIMIT = 128 * 1024**2
 SPECULATIVE_DELAY_MS = 1200
 MUTE = -41  # level slider bottom means "remove"
 # Parts the backing-track card can turn down: (stem name in the model, label, icon, mute tooltip)
-PARTS = (
-    ("guitar", "Гитара", "guitar", "Убрать гитару"),
-    ("vocals", "Вокал", "mic", "Убрать вокал"),
-    ("bass", "Бас", "bass", "Убрать бас"),
-    ("drums", "Барабаны", "drums", "Убрать барабаны"),
-    ("piano", "Пианино", "piano", "Убрать пианино"),
-)
 # Why each job runs, shown under its progress title
 JOB_WHY = {
     "zones_job": "Раскладываю песню на дорожки, чтобы найти паузы без убранных инструментов. Это делается один раз на трек.",
@@ -79,8 +94,6 @@ PHRASES = (
     "Темп держим, даже когда очень хочется ускориться",
 )
 FORMAT_NAMES = {None: "Как у исходника", "mp3": "MP3 320 kbps", "flac": "FLAC", "alac": "ALAC (.m4a)", "wav": "WAV"}
-ORANGE = QColor(255, 159, 10)
-GREEN = QColor(48, 209, 88)
 
 # What the centred progress card says under its title
 BUSY_WHY = {
@@ -226,197 +239,6 @@ def apply_icon(app: QApplication) -> str:
     return variant
 
 
-class Cancelled(Exception):
-    pass
-
-
-@dataclass(frozen=True)
-class GuitarProImport:
-    sections: tuple[tempo.Section, ...]
-    first: float
-    bpm_manual: bool
-    markers: tuple[tuple[float, str], ...] = ()
-
-
-@dataclass(eq=False)
-class Track:
-    path: Path
-    analysis: an.Analysis | None = None
-    info: io.AudioInfo | None = field(default=None, kw_only=True)
-    source_revision: tuple | None = field(default=None, kw_only=True)
-    stem_keys: dict = field(default_factory=dict, kw_only=True)
-    bpm: float = 120.0
-    bpm_manual: bool = False  # set by the BPM field, ×2/÷2 or Tap; a meter change then keeps it
-    t0: float = 0.0
-    duration: float = 0.0
-    error: str | None = None
-    bars: list[zn.Bar] = field(default_factory=list)  # whole-song bars from the detected downbeats
-    zones: list[zn.Zone] | None = None  # pauses that get the hi-hat; None until searched
-    zones_key: tuple | None = None  # (levels, threshold) the search ran with
-    search_levels: dict | None = None  # each part's lowest level on this track; pauses are searched with these
-    auto_done: bool = False  # the silence threshold was fitted to this track's separated backing
-    bar_db: list | None = None  # level of each bar against the song (zones.bar_levels); sets the hi-hat level
-    ref_db: float | None = None  # level of the whole song (zones.level_db)
-    covered: set = field(default_factory=set)  # bars under the pauses as last shown
-    dismissed: set = field(default_factory=set)  # bars whose pause the user removed; a search never brings them back
-    tonal: tuple | None = None  # (tonic pitch class, minor, confidence) from analyze.detect_key
-    key: str | None = None  # the file's content hash; what the user set is kept under it (core/songs.py)
-    markers: list = field(default_factory=list)  # (song time, name) of the song's sections
-    extra: np.ndarray | None = None  # the player's own guitar, EQ'd and lined up with the song; preview and save mix it in
-    sections: list[tempo.Section] = field(default_factory=list)
-    proposed: list[tempo.Section] = field(default_factory=list)
-    dismissed_times: list = field(default_factory=list)
-    energy: np.ndarray | None = None  # cumulative mean-square energy in ~10 ms blocks for changed bar edges
-    edits: tuple[timeline.Edit, ...] = ()
-    cut_fade_ms: float = 5.0
-    saved_loops: tuple[timeline.Loop, ...] = ()
-    guitar_import: GuitarProImport | None = None
-
-
-COUNT_VOICE_DEFAULT = "hihat"
-METRONOME_VOICE_DEFAULT = "hihat"
-
-
-@dataclass
-class Settings:
-    style: str  # even, buildup, midi
-    bars: int
-    meter: str
-    pattern: Path | None
-    volume_db: float
-    levels: dict[str, float] = field(default_factory=dict)  # stem -> dB, only turned-down stems
-    pre_roll: str = "keep"
-    fmt: str | None = None  # None follows the source
-    out_root: Path | None = None  # None: next to the source
-    group: tuple[bool, bool, bool] | None = None  # (artist, year, album) folders under out_root
-    fill: bool = True  # hi-hat in the pauses, found automatically
-    click_all: bool = False  # a click on every beat outside enabled pause fills
-    click_voice: str = METRONOME_VOICE_DEFAULT
-    click_db: float = 0.0  # song click level, independent of the count-in
-    fill_build: bool = False  # optionally leads into the entry in eighths
-    speed: float = 1.0  # playback and export speed, pitch kept (0.8 = 20% slower)
-    semis: float = 0.0  # transposition in semitones, tempo kept
-    split: bool = False  # backing track with the click alone on the left and the music in mono on the right
-    normalize: bool = False  # the saved backing track at −14 LUFS, peaks at most −1 dB
-    threshold: float = zn.QUIET_DB  # dB below the song average that counts as a pause
-    count_voice: str = COUNT_VOICE_DEFAULT
-    practice: timeline.Edit | None = None
-    training: tuple[float, float, int] | None = None
-    suppress_lead: bool = False
-
-
-def preview_settings(s: Settings) -> Settings:
-    """Remove export settings and live mixer controls from the playback render identity."""
-    return replace(s, levels={}, threshold=0., fmt=None, out_root=None, group=None,
-                   pre_roll="keep", split=False, normalize=False, suppress_lead=False)
-
-
-def audible_edits(t: Track, s: Settings) -> tuple[timeline.Edit, ...]:
-    edits = t.edits
-    if s.practice:
-        p = s.practice
-        edits = timeline.with_edit(edits, p.start, p.end, p.speed)
-    if s.training:
-        start, end, steps = s.training
-        for a, b, rate in timeline.Timeline(t.duration, s.speed, edits).slices(start, end):
-            if rate < 1:
-                edits = timeline.with_edit(edits, a, b, min(1., rate + steps * .05))
-    return edits
-
-
-def edit_clock(t: Track, s: Settings, duration: float | None = None):
-    return timeline.Timeline(t.duration if duration is None else duration, s.speed, audible_edits(t, s), t.cut_fade_ms)
-
-
-def song_grid_beats(t: Track) -> np.ndarray:
-    if t.analysis.manual:
-        return np.arange(t.t0, t.duration, 60.0 / t.bpm)
-    return t.analysis.beats
-
-
-def count_pattern(s: Settings, entry: float, period: float, meter: str) -> list[rd.Click]:
-    if s.style == "midi" and s.pattern:
-        clicks = rd.pattern_grid(s.pattern, entry, period, meter)
-    else:
-        grid = rd.buildup_grid if s.style == "buildup" else rd.click_grid
-        clicks = grid(entry, period, s.bars, meter)
-    count_gain = 10 ** (s.volume_db / 20)
-    return [replace(c, voice=s.count_voice, gain=c.gain * count_gain) for c in clicks]
-
-
-def count_clicks(t: Track, s: Settings) -> list[rd.Click]:
-    period = 60.0 / t.bpm
-    clicks = count_pattern(s, t.t0, period, s.meter)
-    pickup = t.sections[0].pickup_start if t.sections else None
-    if pickup is None and t.analysis and abs(t.t0 - t.analysis.first_downbeat) < 0.001:
-        pickup = t.analysis.pickup_start
-    if pickup is not None and pickup < t.t0:
-        clicks = rd.before_pickup(clicks, pickup, period * rd.meter_shape(s.meter)[0])
-    return clicks
-
-
-def pause_count(t: Track, s: Settings, start: float, end: float, clock: timeline.Timeline | None) -> list[rd.Click]:
-    a, b = (clock.output_at(start), clock.output_at(end)) if clock else (start, end)
-    if b >= (clock.length if clock else t.duration) - 1e-8 or b <= a:
-        return []
-    entry = clock.source_at(b) if clock else end
-    section = t.sections[tempo.index(t.sections, entry)] if t.sections else None
-    meter, period = (section.meter, section.period) if section else (s.meter, 60.0 / t.bpm)
-    if clock:
-        period /= clock.rate_at(entry)
-    return [c for c in count_pattern(s, b, period, meter) if a - 1e-8 <= c.time < b]
-
-
-def song_clicks_for(t: Track, s: Settings, clock: timeline.Timeline | None = None) -> list[rd.Click]:
-    def place(clicks):
-        return [replace(c, time=clock.output_at(c.time)) for c in clicks if clock.contains(c.time)] if clock else clicks
-
-    period = 60.0 / t.bpm
-    song_clicks = []
-    if s.click_all and t.sections:
-        gain = 10 ** (s.click_db / 20)
-        song_clicks = [rd.Click(at, i == 0 and b.accent, gain, s.click_voice) for b in t.bars
-                       for i, at in enumerate(b.beats)]
-    elif s.click_all and (t.bars or (t.analysis and t.analysis.manual)):
-        from .core import daw
-
-        song_clicks = daw.song_clicks(song_grid_beats(t), t.t0, period, rd.meter_shape(s.meter)[0], s.click_voice,
-                                      10 ** (s.click_db / 20))
-    spans, fills = [], []
-    for zone in t.zones or []:
-        if not (s.fill or zone.count_in):
-            continue
-        a, b = zn.bounds(t.bars, zone)
-        count = pause_count(t, s, a, b, clock) if zone.count_in else []
-        if clock:
-            a, b = clock.output_at(a), clock.output_at(b)
-        start_count = min((c.time for c in count), default=b)
-        if s.fill:
-            hats = place(zn.zone_clicks(t.bars, [zone], t.t0, t.bar_db, s.fill_build))
-            fills.extend(c for c in hats if not count or c.time < start_count - 1e-8)
-            spans.append((a, b))
-        elif count:
-            spans.append((start_count, b))
-        fills.extend(count)
-    return [c for c in place(song_clicks) if not any(a - 1e-8 <= c.time < b - 1e-8 for a, b in spans)] + fills
-
-
-def clicks_for(t: Track, s: Settings) -> list[rd.Click]:
-    return count_clicks(t, s) + song_clicks_for(t, s)
-
-
-def edited_clicks(t: Track, s: Settings, clock: timeline.Timeline) -> list[rd.Click]:
-    downbeat = edited_downbeat(t, clock)
-    rate = clock.rate_at(t.t0)
-    lead = [replace(c, time=downbeat + (c.time - t.t0) / rate) for c in count_clicks(t, s)]
-    return lead + song_clicks_for(t, s, clock)
-
-
-def edited_downbeat(t: Track, clock: timeline.Timeline) -> float:
-    at = clock.output_at(t.t0)
-    return at if at < clock.length - .001 else 0.0
-
-
 def search_levels(t: Track, s: Settings) -> dict:
     """The levels the pauses are searched with: each part at the lowest level it was set to on this track.
     Raising a part again, fully or partly, to check the hi-hat against it keeps the pauses where they were;
@@ -434,23 +256,6 @@ def search_key(t: Track, s: Settings) -> tuple:
 
 def zones_key(s: Settings) -> tuple:
     return tuple(sorted(s.levels.items())), s.threshold
-
-
-def find_zones(t: Track, pcm: np.ndarray, sr: int, st: dict[str, np.ndarray] | None, s: Settings,
-               backing: np.ndarray | None = None) -> list[zn.Zone]:
-    """Pauses: bars that go quiet once the turned-down stems are taken out (backing, when already made)."""
-    from .core import stems
-
-    if backing is None:
-        backing = stems.attenuate(pcm, st, s.levels) if s.levels and st else pcm
-    return zn.zones_from(zn.quiet_bars(backing, sr, t.bars, t.ref_db, s.threshold))
-
-
-def export_zones(t, pcm, sr, st, s):
-    if s.fill and t.bars and t.zones_key is None:
-        found = find_zones(t, pcm, sr, st, s)
-        kept = [z for z in t.zones or [] if z.kept]
-        t.zones = zn.merge(kept, [z for z in found if not any(i in t.dismissed for i in range(z.first, z.last + 1))])
 
 
 def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, search, memo=None):
@@ -544,85 +349,6 @@ def setup_log() -> None:
 
 # --- background work ---
 
-class AudioWork:
-    """Serializes expensive local preparation and gives playback exclusive access while it runs."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.stage = None
-
-    @contextmanager
-    def run(self, stage, check_cancel):
-        while not self.lock.acquire(timeout=.1):
-            check_cancel()
-        began = time.monotonic()
-        try:
-            check_cancel()
-            self.stage = stage
-            yield
-        finally:
-            self.stage = None
-            self.lock.release()
-            elapsed = time.monotonic() - began
-            if elapsed >= .3:
-                log.info("local audio preparation: %s (%.2f s)", stage, elapsed)
-
-
-class Job(QRunnable):
-    """Runs fn(job, *args) in a pool thread. fn calls job.report() between steps, which also checks for cancel."""
-
-    class Signals(QObject):
-        progress = Signal(str, int, int)
-        done = Signal(object)
-        failed = Signal(str)
-        cancelled = Signal()
-        decoded = Signal(object)
-        cache_miss = Signal(object)
-
-    def __init__(self, fn, *args, work=None, stage=None):
-        super().__init__()
-        self.fn, self.args = fn, args
-        self.track_source = None
-        self.signals = Job.Signals()
-        self.cancelled = threading.Event()
-        self.work = work
-        self.stage = stage
-
-    def local_work(self, stage):
-        return self.work.run(stage, self.check_cancel) if self.work is not None else nullcontext()
-
-    def report(self, text: str, done: int = 0, total: int = 0) -> None:
-        self.check_cancel()
-        self.signals.progress.emit(text, done, total)
-
-    def check_cancel(self) -> None:
-        if self.cancelled.is_set():
-            raise Cancelled
-
-    def run(self):
-        try:
-            with self.local_work(self.stage) if self.stage is not None else nullcontext():
-                result = self.fn(self, *self.args)
-            if self.track_source is not None:
-                result = (self.track_source, *result[1:])
-            self.signals.done.emit(result)
-        except Cancelled:
-            try:
-                self.signals.cancelled.emit()
-            except RuntimeError:  # the window is gone, nobody listens
-                pass
-        except Exception as e:  # shown to the user, the app keeps running
-            log.exception("job %s failed", getattr(self.fn, "__name__", self.fn))
-            try:
-                self.signals.failed.emit(f"{type(e).__name__}: {e}")
-            except RuntimeError:  # the window is gone, nobody listens
-                pass
-
-
-def source_revision(path):
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
-
 
 def analyze_job(job: Job, track: Track, default_meter="4/4"):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
@@ -644,6 +370,7 @@ def analyze_job(job: Job, track: Track, default_meter="4/4"):
         job.check_cancel()
         job.signals.decoded.emit((track, pcm, sr))
         cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
+        metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
             track.analysis, track.tonal = cached
         else:
@@ -679,457 +406,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4"):
     return track, pcm, sr, env
 
 
-def cloud_key() -> bool:
-    from .core import cloud
-
-    return bool(cloud.key())
-
-
-def cloud_on() -> bool:
-    """Cloud separation is switched on and a key is stored."""
-    from .core import cloud
-
-    return pref_bool(CLOUD_KEY, False) and bool(cloud.key())
-
-
-def cloud_overlap() -> int:
-    from .core import cloud
-
-    try:
-        v = int(QSettings().value(CLOUD_OVERLAP, 4))
-    except (TypeError, ValueError):
-        v = 4
-    return v if v in cloud.OVERLAPS else 4
-
-
-def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None, *,
-           stem_keys=None, info=None, cache_flac=None) -> tuple[dict[str, np.ndarray], int | None, bool]:
-    """Stems from the separation process (core/worker.py), so the interface and the audio keep running. An
-    urgent request, a preview excerpt, goes ahead of the whole-song separation. A whole song (song given) goes
-    to the cloud when that is on; when the cloud fails, this computer separates it."""
-    from .core import worker
-
-    if song is not None and cloud_on():
-        from .core import cloud, stemcache
-
-        try:
-            began = time.monotonic()
-            try:
-                tags = (info or io.probe(song)).tags
-            except (OSError, RuntimeError):
-                tags = {}
-            title = tags.get("title", "").strip()
-            artist = tags.get("artist", "").strip()
-            track_title = " — ".join(filter(None, (artist, title))) if title else song.name
-            overlap = cloud_overlap()
-            key = (stem_keys or {}).get(overlap) or stemcache.key(song, overlap)
-            st = cloud.separate(pcm, sr, key, job.report, job.cancelled.is_set, overlap,
-                                track_title=track_title, cache_flac=cache_flac,
-                                local_work=job.local_work if job.stage is None else None)
-            worker.separator().last = (time.monotonic() - began, _("в облаке"))
-            return st, overlap, False
-        except cloud.Cancelled:
-            raise Cancelled
-        except cloud.CloudError as e:
-            log.warning("cloud separation failed, separating here: %s", e)
-            label = _("Облако недоступно, разделяю на этом компьютере")
-            try:
-                with job.local_work(label) if job.stage is None else nullcontext():
-                    local_key = (stem_keys or {}).get(None) or stemcache.key(song)
-                    local = stemcache.load(local_key, tuple(p[0] for p in PARTS), len(pcm), parallel=job.work is None)
-            except (OSError, RuntimeError):
-                log.warning("local stem cache unreadable", exc_info=True)
-                local = None
-            if local is not None:
-                return local, None, True
-    job.report(label)
-    try:
-        with job.local_work(label) if job.stage is None else nullcontext():
-            st = worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
-                                            only=tuple(p[0] for p in PARTS), urgent=urgent,
-                                            cancelled=job.cancelled.is_set)
-        return st, None, False
-    except worker.Cancelled:
-        raise Cancelled
-
-
-def _covers(cached, i0: int, i1: int) -> bool:
-    """cached is (first sample, {stem: array}) and holds samples i0..i1."""
-    return bool(cached) and cached[0] <= i0 and cached[0] + len(cached[1]["guitar"]) >= i1
-
-
-@dataclass
-class PreviewState:
-    start: float
-    sound: tuple
-    stem_cache: tuple | None
-    extra: np.ndarray | None
-    clock: timeline.Timeline | None = None
-    origin: float = 0.0
-    input_span: tuple[int, int] = (0, 0)
-    clipped: int = 0
-    starter: bool = False
-    cache_write: tuple | None = None
-    lead: np.ndarray | None = None
-    training: tuple[float, float, int] | None = None
-
-    def seconds_at(self, source: float) -> float:
-        return self.clock.output_at(source) - self.origin if self.clock else (source - self.start) / self.sound[0]
-
-    def source_at(self, seconds: float) -> float:
-        return self.clock.source_at(self.origin + seconds) if self.clock else self.start + seconds * self.sound[0]
-
-    def sample_at(self, source: float, sr: int, frames: int) -> int | None:
-        left, right = self.input_span
-        if self.starter and right > left and (source >= right / sr or (left and source < left / sr)):
-            return None
-        sample = round(self.seconds_at(source) * sr)
-        return sample if 0 <= sample < frames else None
-
-
-def render_live_clicks(job: Job, track: Track, settings: Settings, state: PreviewState, source, sr: int):
-    base, stems = source
-    click = np.zeros(len(base), dtype=np.float32)
-    clicks = clicks_for(track, settings)
-    points = ((c, c.time - state.origin) for c in edited_clicks(track, settings, state.clock)) if state.clock else (
-        (c, state.seconds_at(c.time)) for c in clicks)
-    for c, seconds in points:
-        job.check_cancel()
-        at = round(seconds * sr)
-        if not 0 <= at < len(click):
-            continue
-        pair = rd.voice_samples(c.voice, sr)
-        x = (pair[0] if c.accent else pair[1]) * c.gain
-        n = min(len(x), len(click) - at)
-        click[at : at + n] += x[:n]
-    job.check_cancel()
-    mixed = base - stems["click"][0]
-    mixed += click[:, None]
-    return (mixed, {**stems, "click": (click[:, None], 0)}), clicks
-
-
-def _thin_lead(job, pcm, part, sr, prepared=None):
-    from .core.lead_guitar import cached_lead
-
-    if part is None or "guitar" not in part:
-        return pcm, part
-    guitar = part["guitar"]
-    lead = prepared[1] if prepared is not None and prepared[0] is guitar else cached_lead(guitar, sr, job.check_cancel)
-    return pcm - lead, {**part, "guitar": part["guitar"] - lead}
-
-
-def prepare_lead_job(job, guitar, sr, prepared, state, *, urgent=False):
-    from .core.lead_guitar import cached_lead
-
-    lead = prepared if prepared is not None else cached_lead(guitar, sr, job.check_cancel)
-    if state is None:
-        return lead, None
-    start, end = state.input_span
-    first = state.stem_cache[0]
-    segment = lead[start - first:end - first]
-    job.check_cancel()
-    speed, semis = state.sound[:2]
-    if state.clock:
-        segment, = state.clock.audio([segment], sr, start / sr, end / sr, semis, check_cancel=job.check_cancel,
-                                     urgent=urgent)
-    elif speed != 1.0 or semis:
-        segment, = rd.stretch_many([segment], sr, speed, semis, check_cancel=job.check_cancel, urgent=urgent)
-    return lead, segment
-
-
-def cache_playback_job(job, path, song, parts):
-    from .core import playback_cache
-
-    playback_cache.write(path, song, parts, job.check_cancel)
-
-
-def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, cached, separate: bool,
-                at: float | None = None, audio_memo=None, starter_at: float | None = None,
-                starter_from_count: bool = False, prepared_lead=None):
-    """The whole song from the count-in, with stems kept apart so the player can mix them live, rendered at
-    s.speed; the player then jumps anywhere in it at once. Only when the parts have yet to be separated for it,
-    it runs from song time `at` (or the count-in) and stops PREVIEW_FROM seconds after `at` (PREVIEW_AFTER after
-    the downbeat).
-
-    Returns (song with clicks, {stem: (array, output offset)}, sr, original-song time of the first sample, new
-    stem cache, clipped samples, preview state). Output time runs at s.speed.
-    """
-    clicks = clicks_for(track, s)
-    dur = len(pcm) / sr
-    edits = audible_edits(track, s)
-    clock = timeline.Timeline(dur, s.speed, edits, track.cut_fade_ms) if edits else None
-    count_in = min(c.time for c in clicks)
-    if not separate or _covers(cached, int(max(0.0, min(count_in, at or count_in) - 0.5) * sr), len(pcm)):
-        first, end = min(count_in, at if at is not None else count_in), dur
-    else:
-        first = count_in if at is None else at
-        end = (max(track.t0, clock.source_at(0) if clock else 0) + PREVIEW_AFTER
-               if at is None else at + PREVIEW_FROM)
-    i0 = int(max(0.0, first - 0.5) * sr)
-    i1 = int(min(end, dur) * sr)
-    audio_memo = {} if audio_memo is None else audio_memo
-    stretch = bool(clock or s.speed != 1.0 or s.semis)
-    names = tuple(sorted(cached[1])) if _covers(cached, i0, i1) else ()
-    disk = None
-    full_audio = None
-    full_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
-    memo = audio_memo.get("audio")
-    if memo is not None and memo[0] == full_key:
-        full_audio = memo[1:3]
-    if stretch and full_audio is None and track.key and track.extra is None and not separate:
-        from .core import playback_cache
-
-        disk = playback_cache.entry(track.key, (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names),
-                                    cached if names else None, audio_memo, job.check_cancel)
-        length = (round(clock.output_at(i1 / sr) * sr) - round(clock.output_at(i0 / sr) * sr)
-                  if clock else round((i1 - i0) / s.speed))
-        if audio_memo.get("miss") != disk:
-            full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
-            audio_memo["miss"] = disk if full_audio is None else None
-    starter = starter_at is not None and stretch and full_audio is None
-    short_audio = None
-    cache_write = None
-    if starter:
-        starter_from_count = starter_from_count or starter_at <= count_in
-        if not starter_from_count:
-            first = max(first, starter_at - 5.0)
-        end = min(end, max(0., starter_at) + STARTER_SECONDS)
-        i0 = int(max(0.0, first - 0.5) * sr)
-        i1 = int(end * sr)
-        minimum_end = min(i1, int((starter_at + STARTER_SECONDS / 2) * sr))
-        recent = audio_memo.setdefault("starters", [])
-        for index, (key, left, right, original_first, bundle, _size) in reversed(list(enumerate(recent))):
-            if key == full_key and left <= i0 and right >= minimum_end:
-                short_audio = bundle[:2]
-                i0, i1 = left, right
-                first, end = original_first, i1 / sr
-                recent.append(recent.pop(index))
-                break
-    part, new_cache = None, None
-    if _covers(cached, i0, i1):
-        c0, st = cached
-        part = {k: st[k][i0 - c0 : i1 - c0] for k in sorted(st)}
-    elif separate and not cloud_on():  # with the cloud the whole song is on its way; the excerpt plays as is
-        part, _overlap, _cached = _stems(job, pcm[i0:i1], sr, _("Разделяю отрывок"), urgent=True)
-        new_cache = (i0, part)
-
-    job.report(_("Сборка отрывка"))
-    lo_t = i0 / sr
-    origin = round(clock.output_at(lo_t) * sr) / sr if clock else lo_t / s.speed
-    if clock:
-        limit = clock.output_at(min(end, dur))
-        first_out = clock.output_at(first)
-        lower = origin if starter and not starter_from_count else first_out - .35 if at is not None else -math.inf
-        all_clicks = edited_clicks(track, s, clock)
-        win = [replace(c, time=c.time - origin) for c in all_clicks
-               if lower <= c.time < limit]
-    else:
-        win = [replace(c, time=(c.time - lo_t) / s.speed) for c in clicks if first - 0.35 <= c.time < end]
-    song, part = pcm[i0:i1], dict(part or {})
-    if track.extra is not None:
-        song = song + track.extra[i0:i1]
-    if stretch:
-        audio_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
-        if full_audio is not None:
-            song, part = full_audio
-        elif short_audio is not None:
-            song, part = short_audio
-        else:
-            song, part = stretch_preview(song, part, clock, sr, lo_t, i1 / sr, s.speed, s.semis,
-                                         job.check_cancel, urgent=starter)
-            job.check_cancel()
-            if starter:
-                size = song.nbytes + sum(v.nbytes for v in part.values())
-                if size <= STARTER_CACHE_LIMIT:
-                    recent.append((full_key, i0, i1, first, (song, part, pcm, cached, track.extra), size))
-                    while len(recent) > 3 or sum(row[-1] for row in recent) > STARTER_CACHE_LIMIT:
-                        recent.pop(0)
-            elif disk is not None:
-                cache_write = disk, song, part
-        # Retain source references so an identity cannot be recycled while the memo is in use.
-        if not starter and new_cache is None:
-            audio_memo["audio"] = (audio_key, song, part, pcm, cached, track.extra)
-    job.check_cancel()
-    hits = rd.voice_samples("stick", sr)
-    out, click, offset, clipped = rd.preview_mix(song, sr, win, hits)
-
-    # Stems play at the output positions of the song samples they came from.
-    a = int(round(offset * sr))
-    stems_out = {k: (v, a) for k, v in part.items()}
-    stems_out["click"] = (click[:, None], 0)
-    state = PreviewState(lo_t - offset * s.speed, (s.speed, s.semis, clicks, edits, track.cut_fade_ms),
-                         new_cache if new_cache is not None else cached, track.extra, clock, origin - offset, (i0, i1),
-                         clipped, starter, cache_write, training=s.training)
-    if (prepared_lead is not None and state.stem_cache is not None and "guitar" in stems_out
-            and state.stem_cache[1]["guitar"] is prepared_lead[0]):
-        lead_key = (id(prepared_lead[1]), state.input_span, s.speed, s.semis, edits, track.cut_fade_ms)
-        recent_lead = audio_memo.setdefault("lead", {})
-        if lead_key not in recent_lead:
-            try:
-                _estimate, segment = prepare_lead_job(job, prepared_lead[0], sr, prepared_lead[1], state, urgent=starter)
-            except (RuntimeError, ValueError, OSError):
-                log.warning("could not prepare lead reduction alongside preview", exc_info=True)
-            else:
-                recent_lead[lead_key] = (prepared_lead[1], segment)
-                while len(recent_lead) > 3 or (len(recent_lead) > 1
-                                               and sum(v[1].nbytes for v in recent_lead.values()) > 64 * 1024**2):
-                    recent_lead.pop(next(iter(recent_lead)))
-        if lead_key in recent_lead:
-            state.lead = recent_lead[lead_key][1]
-    return track, out, stems_out, sr, state.source_at(0.0), new_cache, clipped, state
-
-
-def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cancel=None, *, urgent=False):
-    # Stretch phases separately and rebuild the result so live stem subtraction still cancels.
-    rest = song - sum(part.values()) if part else song
-    tracks = [*part.values(), rest]
-    *slow, rest = (clock.audio(tracks, sr, start, end, semis, check_cancel=check_cancel, urgent=urgent) if clock else
-                   rd.stretch_many(tracks, sr, speed, semis, check_cancel=check_cancel, urgent=urgent))
-    part = dict(zip(part, slow))
-    return (rest + sum(part.values()) if part else rest), part
-
-
-def target_path(song: Path, s: Settings, info: io.AudioInfo) -> Path:
-    """Where the saved file goes: the output folder from the preferences, optionally Artist/Year - Album."""
-    folder = s.out_root
-    if folder and s.group:
-        folder = io.organized_dir(folder, info.tags, *s.group)
-    out = io.output_path(song, s.fmt or info.format, s.levels, folder, s.speed, s.semis)
-    return out.with_name(f"{out.stem}_stage{out.suffix}") if s.split else out
-
-
-def export_audio(t, source):
-    if source is not None and t.info is not None and t.source_revision is not None:
-        if t.source_revision != source_revision(t.path):
-            raise ValueError(_("Исходный файл изменился. Откройте песню заново перед экспортом."))
-        return source, t.info
-    return io.decode(t.path)
-
-
-def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Path | None = None,
-             source=None, lead=None):
-    """Writes the track. Returns (track, saved path, (0, stems) when separated or None, clipped samples)."""
-    from .core import stems
-
-    job.report(_("{name}: чтение", name=t.path.name))
-    pcm, info = export_audio(t, source)
-    full, st = None, None
-    if s.levels or s.suppress_lead:
-        full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
-            _("{name}: разделение", name=t.path.name), song=t.path, info=info, stem_keys=t.stem_keys)[0])
-        st = full[1]
-    export_zones(t, pcm, info.sr, st, s)
-    sr = info.sr
-    clock = edit_clock(t, s, len(pcm) / sr) if span or t.edits else None
-    start, end = (round(at * sr) / sr for at in span) if span else (0., len(pcm) / sr)
-    i, j = round(start * sr), round(end * sr)
-    part = {name: samples[i:j] for name, samples in st.items()} if span and st else st
-    mix = pcm[i:j] if span else pcm
-    if s.suppress_lead:
-        from .core.lead_guitar import cached_lead
-
-        guitar = st["guitar"]
-        estimate = lead[1] if lead is not None and lead[0] is guitar else cached_lead(guitar, sr, job.check_cancel)
-        mix, part = mix - estimate[i:j], {**part, "guitar": part["guitar"] - estimate[i:j]}
-    if s.levels:
-        mix = stems.attenuate(mix, part, s.levels)
-    if t.extra is not None and len(t.extra) == len(pcm):
-        mix = mix + t.extra[i:j]
-    job.report(_("{name}: запись", name=t.path.name))
-    if s.speed != 1.0 or s.semis:
-        job.report(_("{name}: замедление", name=t.path.name))
-    if span:
-        a, b = clock.output_at(start), clock.output_at(end)
-        if round(b * sr) - round(a * sr) < 1:
-            raise ValueError(_("В выделении нет аудио для экспорта."))
-        entry = clock.source_at(a)
-        section = t.sections[tempo.index(t.sections, entry)] if t.sections else None
-        meter, period = (section.meter, section.period) if section else (s.meter, 60 / t.bpm)
-        clicks = count_pattern(s, 0., period / clock.rate_at(entry), meter)
-        origin = round(a * sr) / sr
-        clicks.extend(replace(c, time=c.time - origin) for c in song_clicks_for(t, s, clock) if a <= c.time < b)
-        mix, = clock.audio([mix], sr, start, end, s.semis)
-        r = rd.render(mix, sr, clicks, 0.)
-    elif t.edits:
-        mix, = clock.audio([mix], sr, 0, clock.duration, s.semis)
-        r = rd.render(mix, sr, edited_clicks(t, s, clock), edited_downbeat(t, clock), s.pre_roll)
-    else:
-        r = rd.render(mix, sr, clicks_for(t, s), t.t0, s.pre_roll, speed=s.speed, semis=s.semis)
-    out = destination or target_path(t.path, s, info)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pcm_out = r.pcm
-    if s.split:  # stage mix: the click alone on the left, the music in mono on the right
-        pcm_out = np.stack([r.click, (r.pcm - r.click[:, None]).mean(axis=1)], axis=1)
-    if s.normalize:
-        pcm_out = rd.normalize(pcm_out, info.sr)
-    if out.resolve() == t.path.resolve() or (out.exists() and out.samefile(t.path)):
-        raise ValueError(_("Выберите имя, отличное от исходного файла."))
-    with TemporaryDirectory(dir=out.parent, prefix=".count-in-export-") as tmp:
-        staged = Path(tmp) / out.name
-        io.encode(pcm_out, info, staged, tags_from=t.path)
-        job.report(_("Сохраняю готовый файл"))
-        staged.replace(out)
-    return t, out, full, r.clipped
-
-
-def multitrack_dir(song: Path, s: Settings, info: io.AudioInfo) -> Path:
-    """The folder of a multitrack export, where the backing track would go."""
-    out = target_path(song, s, info)
-    tag = (f"_{round(s.speed * 100)}pct" if s.speed != 1.0 else "") + (f"_{s.semis:+g}st" if s.semis else "")
-    return out.parent / f"{song.stem}_multitrack{tag}"
-
-
-def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None, lead=None):
-    """Multitrack for a DAW in one folder: the parts (or the whole song) as WAV, the click grid and the tempo
-    map as MIDI, all starting on bar 1. Parts come at full level; the whole song, when parts are off, has the
-    turned-down parts taken out. Returns (track, folder, (0, stems) when separated or None, 0)."""
-    from .core import daw, stems
-
-    job.report(_("{name}: чтение", name=t.path.name))
-    pcm, info = export_audio(t, source)
-    full, st = None, None
-    if what["parts"] or s.levels or s.suppress_lead:
-        full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
-            _("{name}: разделение", name=t.path.name), song=t.path, info=info, stem_keys=t.stem_keys)[0])
-        st = full[1]
-    export_zones(t, pcm, info.sr, st, s)
-    if s.suppress_lead:
-        pcm, st = _thin_lead(job, pcm, st, info.sr, lead)
-    clicks = clicks_for(t, s)
-    clock = edit_clock(t, s, len(pcm) / info.sr) if t.edits else None
-    audio_start = min(t.t0, rd.leading_silence(pcm, info.sr)) if s.pre_roll == "trim" else min(t.t0, 0.0)
-    earliest = min([audio_start] + [c.time for c in clicks])
-    markers = t.markers
-    if clock:
-        clicks = edited_clicks(t, s, clock)
-        start_out = min([clock.output_at(audio_start)] + [c.time for c in clicks])
-        start_source = clock.source_at(start_out)
-        earliest = min(earliest, start_source)
-        markers = [(clock.output_at(at), name) for at, name in markers if clock.contains(at)]
-    g = daw.grid(song_grid_beats(t), t.bars, t.zones if s.fill else None, t.t0, 60.0 / t.bpm, s.meter,
-                 earliest)
-    folder = multitrack_dir(t.path, s, info)
-    backing = stems.attenuate(pcm, st, s.levels) if st and s.levels else pcm
-    name = t.path.stem
-    if what.get("clickwav") and name.casefold() == "click":
-        name += "_backing"
-    tracks = daw.parts(pcm, st) if what["parts"] else {name: backing}
-    job.report(_("Сборка дорожек"))
-    with daw.staged_export(folder) as stage:
-        for name, x in zip(tracks, daw.place(list(tracks.values()), info.sr, g, s.speed, s.semis, clock=clock)):
-            job.report(_("{name}: запись", name=f"{name}.wav"))
-            daw.write_wav(stage / f"{name}.wav", x, info.sr)
-        if what.get("clickwav"):
-            start, end, speed = (clock.output_at(g.start), clock.length, 1.0) if clock else (g.start, t.duration, s.speed)
-            n = round(max(end - start, 0) / speed * info.sr) + info.sr
-            daw.write_wav(stage / "click.wav", rd.click_track(clicks, info.sr, start, n, speed=speed)[:, None], info.sr)
-        if what["click"]:
-            daw.write_clicks(stage / "click.mid", g, clicks, s.meter, 1.0 if clock else s.speed, clock=clock)
-        if what["tempo"]:
-            daw.write_tempo(stage / "tempo.mid", g, s.meter, 1.0 if clock else s.speed, markers, clock=clock)
-    return t, folder, full, 0
-
-
 def warm_models():
     """Starts the separation process and loads its models there, so the first separation does not wait for
     them; on a Mac's first run it also builds the Core ML model. They stay loaded for the life of the app.
@@ -1138,7 +414,8 @@ def warm_models():
     try:
         from .core import worker
 
-        worker.separator().warm()
+        if not assets.missing("separator"):
+            worker.separator().warm()
     except Exception:
         log.exception("model warm-up failed")
 
@@ -1151,346 +428,13 @@ def zones_job(job: Job, t: Track, s: Settings, pcm: np.ndarray, sr: int, cached)
     return t, find_zones(t, pcm, sr, st, s), zones_key(s), (0, st)
 
 
-def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False):
-    """Separates the whole song in the background right after it opens, or takes the stems from the disk cache
-    when the song was separated before. Returns (track, (0, stems), from the cache)."""
-    from .core import stemcache
-
-    names = tuple(p[0] for p in PARTS)
-    job.report(_("Разделение на дорожки"))
-    requested_overlap = cloud_overlap() if cloud_on() else None
-    try:
-        k = t.stem_keys.get(requested_overlap) or stemcache.key(t.path, requested_overlap)
-        with job.local_work(_("Чтение дорожек из кэша")):
-            st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
-    except Cancelled:
-        raise
-    except Exception:
-        log.exception("stem cache unreadable")
-        k, st = None, None
-    if st is not None:
-        return t, (0, st), True
-    job.check_cancel()
-    if cache_only:
-        return t, None, False
-    job.signals.cache_miss.emit(t)
-    flacs = {}
-    st, actual_overlap, cached = _stems(job, pcm, sr, _("Разделение на дорожки"),
-                                       song=t.path, stem_keys=t.stem_keys, info=t.info, cache_flac=flacs)
-    if cached:
-        return t, (0, st), True
-    if k is not None:
-        def keep():
-            try:
-                key = k if actual_overlap == requested_overlap else (
-                    t.stem_keys.get(actual_overlap) or stemcache.key(t.path, actual_overlap))
-                with job.local_work(_("Сохранение дорожек в кэш")):
-                    stemcache.save(key, st, sr, flacs=flacs if actual_overlap is not None else None,
-                                   check_cancel=job.check_cancel)
-            except Cancelled:
-                return
-            except Exception:
-                log.exception("stem cache not written")
-
-        if job.work is None:
-            threading.Thread(target=keep, name="stem-cache", daemon=True).start()
-        else:
-            keep()
-    return t, (0, st), False
-
-
 def _bars_of(zones) -> set[int]:
     return {i for z in zones or [] for i in range(z.first, z.last + 1)}
-
-
-def peaks_per_ms(pcm: np.ndarray, sr: int) -> np.ndarray:
-    """Peak of every millisecond. Bins start at exact millisecond boundaries: whole-sample bins of sr // 1000
-    run short at 44.1 kHz and draw a hit 0.4 s late by the third minute."""
-    if pcm.shape[1] <= 2:
-        m = np.abs(pcm[:, 0])
-        if pcm.shape[1] == 2:
-            np.maximum(m, np.abs(pcm[:, 1]), out=m)
-    else:
-        m = np.maximum(pcm.max(axis=1), -pcm.min(axis=1))
-    starts = (np.arange(int(len(m) * 1000 // sr)) * sr // 1000).astype(np.int64)
-    return np.maximum.reduceat(m, starts) if len(starts) else m[:0]
 
 
 def keep(slider_value: int) -> float:
     """Linear gain a level slider leaves on its stem."""
     return 0.0 if slider_value == MUTE else 10 ** (slider_value / 20)
-
-
-class Player:
-    """Mixes the song and its stems block by block, so stem levels change while it plays. Stems come as
-    (array, offset): stem sample 0 sits at output sample `offset`, so the cache needs no aligned copies."""
-
-    streams = 0  # open streams of all players
-
-    def __init__(self):
-        self.stream = None
-        self.src: tuple[np.ndarray, dict] = (np.zeros((0, 2), np.float32), {})
-        self.pos = 0
-        self.done = False
-        self.gains: dict[str, float] = {}
-        self.volume = 1.0  # speaker level only; the saved file never sees it
-        self.loop: tuple[int, int] | None = None  # output samples [start, end) played round
-        self.loop_intro: np.ndarray | None = None
-        self.loop_intro_pos: int | None = None
-        self.ticks: list[tuple[int, np.ndarray]] = []  # clicks mixed live: (output sample, mono hit)
-        self.laps = 0  # times the loop came round
-        self.low_latency = False
-        self.frames_played = 0
-        self._fill_lock = threading.Lock()
-        self._transport_lock = threading.Lock()
-        self._transport_revision = 0
-        self._fade = None
-        self._source_clock = None
-        self._audible_blocks = deque()
-        self.periodic: tuple[float, float, np.ndarray] | None = None  # first sample, period, hit in unwrapped time
-        self.solo: set[str] = set()  # stems played alone; empty plays the whole mix
-        self.lead: tuple[np.ndarray, int, np.ndarray] | None = None
-        self.suppress_lead = False
-
-    def play(self, base: np.ndarray, stems: dict, sr: int, start: int = 0, *, source_clock=None):
-        """Starts playback, or swaps the buffer of a running stream so a rebuilt preview carries on gaplessly."""
-        import sounddevice as sd
-
-        if self.stream is not None and (self.sr, self.src[0].shape[1]) != (sr, base.shape[1]):
-            self.stop()
-        with self._transport_lock:
-            self.src, self.sr, self.pos, self.done, self.ticks = (base, stems), sr, max(0, start), False, []
-            self.frames_played = 0
-            self.loop_intro_pos = None
-            self._fade = None
-            self._source_clock = source_clock
-            self._audible_blocks.clear()
-            self._transport_revision += 1
-        if self.stream is not None:
-            return
-        self.dry = self.bad = 0
-
-        # PortAudio reads the devices and the system default once; reload them, so a switched or plugged-in
-        # output gets used. Reloading closes every stream, so only when none is open.
-        if not Player.streams:
-            sd._terminate()
-            sd._initialize()
-        log.info("audio output: %s", sd.query_devices(kind="output")["name"])
-
-        # A large buffer keeps audio smooth while the GUI thread holds the interpreter.
-        stream = sd.OutputStream(samplerate=sr, channels=base.shape[1], dtype="float32",
-                                 blocksize=256 if self.low_latency else 2048,
-                                 latency="low" if self.low_latency else "high", callback=self._fill)
-        try:
-            stream.start()
-        except Exception:
-            try:
-                stream.close()
-            except Exception:
-                log.exception("could not close failed audio output")
-            raise
-        self.stream = stream
-        Player.streams += 1
-
-    def replace_buffer(self, base, stems, map_sample, *, source_clock=None, lead=None, reset_laps=False):
-        """Swap at the next frame the callback will submit, while queued audio drains normally."""
-        with self._fill_lock, self._transport_lock:
-            previous, previous_stems = self.src
-            old_pos = self.pos
-            pos = map_sample(old_pos)
-            if not 0 <= pos < len(base):
-                return False
-            length = min(round(self.sr * .035), len(previous) - old_pos, len(base) - pos)
-            self._fade = None
-            if length > 0:
-                old = self._segment(previous, previous_stems, old_pos, old_pos + length, self.ticks)
-                self._fade = pos, old, np.linspace(0, 1, length, dtype=np.float32)[:, None]
-            self.src, self.pos, self.done = (base, stems), pos, False
-            self.lead = lead
-            if reset_laps:
-                self.laps = 0
-            self.ticks = [(map_sample(sample), hit) for sample, hit in self.ticks]
-            if self.loop is not None:
-                a, b = (map_sample(sample) for sample in self.loop)
-                self.loop = (a, b) if 0 <= a < b <= len(base) else None
-                if self.loop is None:
-                    self.loop_intro_pos = None
-            if source_clock is not None:
-                self._source_clock = source_clock
-            self._transport_revision += 1
-            return True
-
-    def seek(self, sample: int, ticks) -> None:
-        with self._transport_lock:
-            self.ticks, self.pos, self.done = ticks, sample, False
-            self.loop_intro_pos = None
-            self._fade = None
-            self._audible_blocks.clear()
-            self._transport_revision += 1
-
-    def set_loop(self, loop, intro=None, start_intro=False, *, clamp_position=False):
-        with self._fill_lock, self._transport_lock:
-            if loop != self.loop or intro is None:
-                self.loop_intro_pos = None
-            elif self.loop_intro_pos is not None and self.loop_intro_pos >= len(intro):
-                self.loop_intro_pos = None
-            self.loop, self.loop_intro = loop, intro
-            if clamp_position and loop is not None and not loop[0] <= self.pos < loop[1]:
-                self.pos, self.ticks, self.done = loop[0], [], False
-                self._fade = None
-            if start_intro and intro is not None:
-                self.pos, self.ticks, self.loop_intro_pos = loop[0], [], 0
-            self._transport_revision += 1
-
-    def _segment(self, base: np.ndarray, stems: dict, a: int, b: int, ticks) -> np.ndarray:
-        solo = self.solo & stems.keys()
-        gains = self.gains
-        x = np.zeros_like(base[a:b]) if solo else base[a:b].copy()
-        for k, (st, off) in stems.items():
-            g = gains.get(k, 1.0)
-            lo, hi = max(a, off), min(b, off + len(st))
-            if lo >= hi:
-                continue
-            if solo:
-                if k in solo:
-                    x[lo - a : hi - a] += (g or 1.0) * st[lo - off : hi - off]
-            elif g != 1.0:
-                x[lo - a : hi - a] -= (1.0 - g) * st[lo - off : hi - off]
-        if (self.suppress_lead and (lead := self.lead) is not None and "guitar" in stems
-                and lead[2] is stems["guitar"][0] and (not solo or "guitar" in solo)):
-            st, off, _guitar = lead
-            gain = gains.get("guitar", 1.0)
-            if solo:
-                gain = gain or 1.0
-            lo, hi = max(a, off), min(b, off + len(st))
-            if gain and lo < hi:
-                x[lo - a:hi - a] -= gain * st[lo - off:hi - off]
-        for p, hit in ticks:
-            lo, hi = max(a, p), min(b, p + len(hit))
-            if lo < hi:
-                x[lo - a : hi - a] += hit[lo - p : hi - p, None]
-        return x
-
-    def _fill(self, out, frames, timing, status):
-        dac = time.monotonic() + timing.outputBufferDacTime - timing.currentTime if timing is not None else None
-        with self._fill_lock:
-            self._fill_block(out, frames, status, dac)
-
-    def _fill_block(self, out, frames, status, dac):
-        if status.output_underflow:
-            self.dry += 1
-        with self._transport_lock:
-            base, stems = self.src
-            pos, done, ticks, loop = self.pos, self.done, self.ticks, self.loop
-            intro, cursor = self.loop_intro, self.loop_intro_pos
-            played, revision = self.frames_played, self._transport_revision
-            source_clock = self._source_clock
-        blocks = []
-        wraps = 0
-        out[:] = 0
-        n = 0
-        while n < frames and not done:
-            if intro is not None and cursor is not None:
-                size = min(frames - n, len(intro) - cursor)
-                if dac is not None and source_clock is not None and size:
-                    blocks.append((dac + n / self.sr, size / self.sr, pos / self.sr, source_clock, False))
-                gain = self.gains.get("click", 1.) if not self.solo or "click" in self.solo else 0.
-                out[n:n + size] = gain * intro[cursor:cursor + size, None]
-                n += size
-                cursor = cursor + size if cursor + size < len(intro) else None
-                continue
-            end = loop[1] if loop and pos < loop[1] else len(base)
-            b = min(pos + frames - n, end, len(base))
-            if b > pos:
-                if dac is not None and source_clock is not None:
-                    blocks.append((dac + n / self.sr, (b - pos) / self.sr, pos / self.sr, source_clock, True))
-                block = self._segment(base, stems, pos, b, ticks)
-                if (fade_state := self._fade) is not None:
-                    at, old, ramp = fade_state
-                    lo, hi = max(pos, at), min(b, at + len(old))
-                    if lo < hi:
-                        span, fade = slice(lo - pos, hi - pos), slice(lo - at, hi - at)
-                        block[span] = (1 - ramp[fade]) * old[fade] + ramp[fade] * block[span]
-                    if b >= at + len(old):
-                        self._fade = None
-                out[n : n + b - pos] = block
-                n += b - pos
-            pos = b
-            if loop and b == loop[1]:
-                pos, ticks = loop[0], []
-                cursor = 0 if intro is not None else None
-                wraps += 1
-            elif b >= len(base):
-                done = True
-        x = out[:n]
-        if (pulse := self.periodic) is not None and n:
-            first, period, hit = pulse
-            start, end = played, played + n
-            k = max(0, int((start - first - len(hit)) // period + 1))
-            while (at := round(first + k * period)) < end:
-                lo, hi = max(at, start), min(at + len(hit), end)
-                if lo < hi:
-                    x[lo - start:hi - start] += hit[lo - at:hi - at, None]
-                k += 1
-        with self._transport_lock:
-            if revision == self._transport_revision:
-                self.pos, self.done, self.ticks = pos, done, ticks
-                self.loop_intro_pos = cursor
-                self.laps += wraps
-                self.frames_played = played + n
-                if blocks:
-                    # Device timestamps can jitter slightly relative to the GUI's monotonic clock.
-                    if self._audible_blocks and not status.output_underflow:
-                        at, length, *_ = self._audible_blocks[-1]
-                        correction = at + length - blocks[0][0]
-                        if abs(correction) < .005:
-                            blocks = [(at + correction, length, pos, clock, moving)
-                                      for at, length, pos, clock, moving in blocks]
-                    self._audible_blocks.extend(blocks)
-                    cutoff = time.monotonic() - .1
-                    while len(self._audible_blocks) > 1 and sum(self._audible_blocks[0][:2]) < cutoff:
-                        self._audible_blocks.popleft()
-        x *= self.volume
-        if not np.isfinite(x).all():  # one NaN makes Core Audio click and fall silent for the rest of the stream
-            self.bad += 1
-            np.nan_to_num(x, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-        np.clip(x, -1.0, 1.0, out=x)
-
-    def position(self) -> float:
-        """Seconds heard so far: samples handed to the device minus its output latency."""
-        lag = self.stream.latency if self.stream else 0.0
-        if self.loop_intro_pos is not None:
-            return self.pos / self.sr
-        return max(0.0, self.pos / self.sr - lag)
-
-    def source_position(self, state) -> float:
-        """Interpolate the audio currently at the DAC, including blocks queued before a rate change."""
-        with self._transport_lock:
-            if self._audible_blocks:
-                now = time.monotonic()
-                at, length, pos, clock, moving = next(
-                    (block for block in reversed(self._audible_blocks) if block[0] <= now), self._audible_blocks[0])
-                return clock.source_at(pos + (min(length, max(0.0, now - at)) if moving else 0.0))
-            return state.source_at(self.position())
-
-    def stop(self):
-        if s := self.stream:
-            self.stream = None
-            Player.streams -= 1
-            try:
-                s.stop()
-            except Exception:
-                log.warning("could not stop audio output", exc_info=True)
-            finally:
-                try:
-                    s.close()
-                except Exception:
-                    log.warning("could not close audio output", exc_info=True)
-            if self.dry or self.bad:
-                log.warning("preview audio ran dry in %d blocks, %d blocks had NaN or inf", self.dry, self.bad)
-        with self._transport_lock:
-            self._source_clock = self._fade = None
-            self._audible_blocks.clear()
 
 
 # --- widgets ---
@@ -1777,1097 +721,6 @@ class TipCard(QFrame):
         self.text.setText(text.removeprefix("♪").strip())
 
 
-class Overview(QWidget):
-    """The whole song with section labels above the draggable waveform overview."""
-
-    markerClicked = Signal(int)
-    MARKER_HEIGHT = 20
-
-    def __init__(self, wave: "Wave", height: int):
-        super().__init__()
-        self.wave = wave
-        wave.overview = self
-        self.setFixedHeight(height)
-        self.setCursor(Qt.PointingHandCursor)
-        self.grab_dt = None
-        self._cache = (None, None)
-        self.marker_boxes: list[tuple[QRectF, int, str]] = []
-        self.pressed_marker = None
-
-    def _span(self) -> tuple[float, float]:
-        w = self.wave
-        start = min(0.0, w.first_click())
-        return start, max(w.duration, start + 1.0)
-
-    def x_of(self, t: float) -> float:
-        lo, hi = self._span()
-        return (t - lo) / (hi - lo) * self.width()
-
-    def t_of(self, x):
-        lo, hi = self._span()
-        return lo + x / max(self.width(), 1) * (hi - lo)
-
-    def _pixmap(self, h: int) -> QPixmap:
-        w, env = self.width(), self.wave.env
-        color = QColor(self.palette().text().color())
-        dpr = self.devicePixelRatioF()
-        key = (w, h, dpr, id(env), self._span(), color.rgb())
-        if self._cache[0] == key:
-            return self._cache[1]
-        pix = QPixmap(int(w * dpr), int(h * dpr))
-        pix.setDevicePixelRatio(dpr)
-        pix.fill(Qt.transparent)
-        if env is not None and w > 1:
-            p = QPainter(pix)
-            color.setAlpha(120)
-            p.setPen(QPen(color, 1))
-            ts = self.t_of(np.arange(w + 1))
-            idx = np.maximum.accumulate(np.clip((ts * 1000).astype(int), 0, len(env) - 1))
-            peaks = np.maximum.reduceat(env, idx)[:-1]
-            peaks[ts[:-1] < 0] = 0
-            mid = h / 2
-            halves = np.maximum(peaks * (mid - 3), 0.5).tolist()
-            p.drawLines([QLineF(x + 0.5, mid - half, x + 0.5, mid + half)
-                         for x, half in enumerate(halves)])
-            p.end()
-        self._cache = (key, pix)
-        return pix
-
-    def paintEvent(self, _e):
-        wv = self.wave
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        self.marker_boxes.clear()
-        top = self.MARKER_HEIGHT if wv.markers else 0
-        w, h = self.width(), self.height() - top
-        if top:
-            self._paint_markers(p)
-        p.translate(0, top)
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, w, h), min(8, h / 2), min(8, h / 2))
-        p.setClipPath(clip)
-        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
-        for i, z in enumerate(wv.zones):
-            a, b = zn.bounds(wv.bars, z)
-            xa, xb = self.x_of(a), self.x_of(b)
-            c = QColor(GREEN)
-            c.setAlpha(230 if i == wv.current_zone else 130)
-            p.fillRect(QRectF(xa, 0, max(xb - xa, 2), h), c)
-        p.drawPixmap(0, 0, self._pixmap(h))
-        if wv.t0 is not None:
-            p.fillRect(QRectF(self.x_of(wv.t0) - 1, 0, 2, h), ORANGE)
-        t = wv.cursor_t if wv.cursor_t is not None else wv.play_t
-        if t is not None:
-            p.fillRect(QRectF(self.x_of(t) - 0.75, 0, 1.5, h), wv.playhead_color())
-        xa, xb = max(self.x_of(wv.v0), 0), min(self.x_of(wv.v1), w)
-        veil = QColor(self.palette().window().color())
-        veil.setAlpha(150)
-        p.fillRect(QRectF(0, 0, xa, h), veil)
-        p.fillRect(QRectF(xb, 0, w - xb, h), veil)
-        p.setClipping(False)
-        accent = accent_color(QApplication.instance())
-        p.setPen(QPen(accent, 2))
-        p.setBrush(Qt.NoBrush)
-        box = QRectF(xa + 1, 1, max(xb - xa - 2, 6), h - 2)
-        p.drawRoundedRect(box, min(6, h / 2), min(6, h / 2))
-        if h >= 24:  # grips on the window edges
-            p.setPen(Qt.NoPen)
-            p.setBrush(accent)
-            for x in (box.left(), box.right()):
-                p.drawRoundedRect(QRectF(x - 2.5, h / 2 - 8, 5, 16), 2.5, 2.5)
-
-    def _paint_markers(self, p: QPainter):
-        lo, hi = self._span()
-        w = self.width()
-        groups = []
-        for at, items in groupby(enumerate(self.wave.markers), key=lambda entry: entry[1][0]):
-            if lo <= at < hi:
-                rows = list(items)
-                groups.append(((at - lo) * w / (hi - lo), rows[0][0], " · ".join(name for _, (_, name) in rows)))
-        palette = self.palette()
-        p.fillRect(0, 0, w, self.MARKER_HEIGHT - 2, palette.alternateBase())
-        metrics = p.fontMetrics()
-        for j, (left, i, name) in enumerate(groups):
-            right = groups[j + 1][0] if j + 1 < len(groups) else w
-            box = QRectF(left, 0, right - left, self.MARKER_HEIGHT - 1)
-            self.marker_boxes.append((box, i, name))
-            p.fillRect(QRectF(left, 2, min(2, box.width()), box.height() - 5), palette.highlight())
-            available = int(box.width()) - 9
-            if available >= metrics.horizontalAdvance("…"):
-                p.setPen(palette.text().color())
-                p.drawText(box.adjusted(5, 0, -4, 0), Qt.AlignVCenter, metrics.elidedText(name, Qt.ElideRight, available))
-
-    def _marker_at(self, point):
-        return next(((box, i, name) for box, i, name in self.marker_boxes if box.contains(point)), None)
-
-    def event(self, e):
-        if e.type() == QEvent.ToolTip:
-            hit = self._marker_at(QPointF(e.pos()))
-            if hit is not None:
-                box, _, name = hit
-                QToolTip.showText(e.globalPos(), f"<p>{escape(name)}</p>", self, box.toAlignedRect())
-                return True
-        return super().event(e)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and (hit := self._marker_at(e.position())) is not None:
-            self.pressed_marker = hit[1]
-            return
-        t, wv = self.t_of(e.position().x()), self.wave
-        if not wv.v0 <= t <= wv.v1:
-            half = (wv.v1 - wv.v0) / 2
-            wv.show_range(t - half, t + half)
-        self.grab_dt = t - wv.v0
-        self.press_x = e.position().x()
-
-    def mouseMoveEvent(self, e):
-        if self.grab_dt is not None:
-            wv = self.wave
-            a = self.t_of(e.position().x()) - self.grab_dt
-            wv.show_range(a, a + wv.v1 - wv.v0)
-
-    def mouseReleaseEvent(self, e):
-        if self.pressed_marker is not None:
-            marker, self.pressed_marker = self.pressed_marker, None
-            hit = self._marker_at(e.position())
-            if hit is not None and hit[1] == marker:
-                self.markerClicked.emit(marker)
-            return
-        self.grab_dt = None
-        if abs(e.position().x() - getattr(self, "press_x", -1e9)) < 4:  # a click, not a drag: the playhead goes there
-            self.wave.set_playhead(self.t_of(e.position().x()), snap=False)
-            self.wave.playheadClicked.emit()
-
-
-class PlayheadLayer(QWidget):
-    """Draw just the moving line and its handle, with the waveform composited underneath."""
-
-    def __init__(self, wave):
-        super().__init__(wave)
-        self.wave = wave
-        self.x = None
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setFocusPolicy(Qt.NoFocus)
-
-    def sync(self):
-        wave = self.wave
-        t = wave.cursor_t if wave.cursor_t is not None else wave.play_t
-        x = wave.x_of(t) if t is not None else None
-        if x == self.x:
-            return
-        bounds = [QRect(math.floor(at) - 9, 0, 20, self.height()) for at in (self.x, x) if at is not None]
-        self.x = x
-        for rect in bounds:
-            self.update(rect)
-
-    def paintEvent(self, _event):
-        x = self.x
-        if x is None:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(self.rect()), 12, 12)
-        p.setClipPath(clip)
-        wh = self.height() - self.wave.RULER
-        color = self.wave.playhead_color()
-        p.setPen(QPen(color, 1.8))
-        p.drawLine(QPointF(x, 0), QPointF(x, wh))
-        p.setPen(Qt.NoPen)
-        p.setBrush(color)
-        p.drawPolygon(QPolygonF([QPointF(x, wh - 1), QPointF(x + 7, wh + 6), QPointF(x + 7, wh + 17),
-                                 QPointF(x - 7, wh + 17), QPointF(x - 7, wh + 6)]))
-
-
-class Wave(QWidget):
-    """Waveform with beat lines, count-in clicks, pauses, a time ruler, a draggable first-downbeat marker and
-    the play position.
-
-    Each pause carries a header with its number, meter and tempo; clicking it edits the pause and its cross
-    removes it. Right-click opens actions for the selection, pause or bar under the pointer.
-    """
-
-    t0Changed = Signal(float)
-    zonesEdited = Signal(object)
-    zoneClicked = Signal(int)
-    spanSelected = Signal(bool)  # whether to open the actions menu after selection
-    loopResized = Signal(object)
-    waveMenu = Signal(float, QPoint)
-    phaseDragged = Signal(float, float)
-    markerMenu = Signal(int)  # a right-click on section marker i
-    playFrom = Signal(float)
-    playheadClicked = Signal()  # the user put the playhead somewhere by a click  # double-click: play from here
-    navChanged = Signal()  # the play position or the current pause changed
-    RULER = 20
-    RANGE_EDGE = 11
-    LOOP_LANE = 18
-
-    def __init__(self):
-        super().__init__()
-        self.setMinimumHeight(135)
-        self.setMouseTracking(True)
-        self.setToolTip(_("Option / Alt: потяните сетку, край или середину паузы для свободного сдвига."))
-        self.env = None  # peak per millisecond
-        self.duration = 0.0
-        self.v0, self.v1 = 0.0, 10.0
-        self.beats, self.downs, self.clicks = [], [], []
-        self.t0 = None
-        self.bars, self.zones, self.fill = [], [], True
-        self.sel: tuple[float, float] | None = None
-        self.selection_mode = False
-        self.edits: tuple[timeline.Edit, ...] = ()
-        self.loop: tuple[float, float, bool] | None = None  # loop start, end and whether it plays round
-        self.loop_preview: tuple[float, float] | None = None
-        self.markers: list[tuple[float, str]] = []  # (song time, name) of the sections
-        self.marker_boxes: list[tuple[QRectF, int]] = []  # hit boxes of the marker labels on the ruler
-        self.peak, self.ref_db, self.threshold_db = 1.0, None, None  # for the pause threshold band
-        self.threshold_full = False  # band over the whole track while the slider moves
-        self.labels: list[tuple[QRectF, int]] = []
-        self.overlay: QWidget | None = None  # progress card shown over the dimmed waveform during a job
-        self.cursor_t = None
-        self.drag = None
-        self.selection_pointer = None
-        self.selection_scroll = QTimer(self, interval=16, timeout=self._scroll_selection)
-        self._cache = (None, None)
-        self._grid: tuple = (None, None)  # beat lines and clicks layer, see _grid_pixmap
-        self._ordered_clicks_source = None
-        self._ordered_clicks = []
-        self._click_times = []
-
-        self.overview: QWidget | None = None  # mini-map of the whole song, repainted with the waveform
-        self.busy: QWidget | None = None  # centred progress card
-        self.pill: QWidget | None = None  # the same progress folded into a capsule at the bottom
-        self.tips: QWidget | None = None  # tips card at the bottom left while the app is busy
-        self.tips_on = False
-        self.tip_lines: list[QLabel] = []  # the centred cards' own tip lines, used when the card has no room
-        self.play_t: float | None = None  # where playback starts; None means from the count-in
-        self.current_zone: int | None = None
-        self.hover_edge = None  # (pause index, side) under the pointer
-        self.hover_close: int | None = None
-        self.closes: list[tuple[QRectF, int]] = []  # remove buttons in pause headers
-        self.press_x = 0.0
-        self.lane = None
-        self._scene = None
-        self.playhead_layer = PlayheadLayer(self)
-
-    def update(self, *args):
-        # QWidget can also repaint when the transparent child moves. Only explicit scene
-        # changes invalidate newly composed geometry, labels and their hit boxes.
-        self._scene = None
-        self.playhead_layer.sync()
-        if self.overview is not None:
-            self.overview.update()
-        super().update(*args)
-
-    def changeEvent(self, event):
-        if event.type() in (QEvent.PaletteChange, QEvent.FontChange, QEvent.StyleChange):
-            self._scene = None
-        super().changeEvent(event)
-
-    def playhead_color(self) -> QColor:
-        return self.palette().text().color()
-
-    def set_audio(self, pcm: np.ndarray, sr: int):
-        self.set_env(peaks_per_ms(pcm, sr), len(pcm) / sr)
-
-    def set_env(self, env: np.ndarray, duration: float):
-        """The waveform from peaks made off the UI thread (peaks_per_ms)."""
-        self.peak = max(float(env.max()), 1e-9) if len(env) else 1e-9
-        self.env = np.empty(len(env) + 1, dtype=np.float32)
-        np.divide(env, self.peak, out=self.env[:-1])
-        self.env[-1] = 0  # a sentinel provides a right edge for reduceat
-        self.duration = duration
-        self._cache = (None, None)
-        self.update()
-
-    def show_range(self, a: float, b: float):
-        """Shows song time a..b, kept within the song: 5 s before it, or as far as the count-in reaches, and 5 s
-        after the end."""
-        lo = min(-5.0, self.first_click() - 1.0)
-        hi = max(self.duration, 0.0) + 5.0
-        span = min(b - a, hi - lo)
-        a = min(max(a, lo), hi - span)
-        if (a, a + span) == (self.v0, self.v1):
-            return
-        self.v0, self.v1 = a, a + span
-        if self.lane is not None:
-            self.lane.update()
-        self.update()
-
-    def first_click(self) -> float:
-        if self.clicks is not self._ordered_clicks_source:
-            self._ordered_clicks_source = self.clicks
-            self._ordered_clicks = sorted(self.clicks, key=lambda click: click.time)
-            self._click_times = [click.time for click in self._ordered_clicks]
-        return self._click_times[0] if self._click_times else 0.0
-
-    def _place_overlay(self):
-        """The job progress fills the waveform; the busy card sits in its centre, the capsule at the bottom and
-        the tips card at the bottom left, or under the pause headers when the capsule leaves it no room."""
-        if self.overlay is not None:
-            self.overlay.setGeometry(self.rect())
-            for label in self.overlay.findChildren(QLabel, "progWhy"):
-                label.setVisible(self.height() >= 340)  # a low waveform has no room for the explanation
-        wh = self.height() - self.RULER
-        if self.busy is not None:
-            self.busy.adjustSize()
-            self.busy.move((self.width() - self.busy.width()) // 2, max((wh - self.busy.height()) // 2, 4))
-            self.busy.raise_()
-        if self.pill is not None:
-            self.pill.adjustSize()
-            self.pill.move((self.width() - self.pill.width()) // 2, wh - self.pill.height() - 10)
-            self.pill.raise_()
-        if self.tips is not None:
-            # The tips card takes the room left of the centred card or of the capsule. Next to the capsule a
-            # narrow waveform moves it under the pause headers; next to a centred card it gives way to that
-            # card's own tip line.
-            centred = self.busy.isVisible() or self.overlay.isVisible()
-            room = ((self.width() - self.busy.width()) // 2 if centred else self.pill.x()) - 30
-            fits = room >= 240 or not centred
-            self.tips.setFixedWidth(min(max(room, 240), 380))
-            self.tips.adjustSize()
-            self.tips.move(14, wh - self.tips.height() - 10 if room >= 240 else 30)
-            self.tips.setVisible(self.tips_on and fits)
-            self.tips.raise_()
-            for label in self.tip_lines:
-                label.setVisible(not fits)
-
-    def resizeEvent(self, e):
-        self.playhead_layer.setGeometry(self.rect())
-        self.playhead_layer.sync()
-        self._place_overlay()
-        super().resizeEvent(e)
-
-    def x_of(self, t: float) -> float:
-        return (t - self.v0) / (self.v1 - self.v0) * self.width()
-
-    def t_of(self, x: float) -> float:
-        return self.v0 + x / max(self.width(), 1) * (self.v1 - self.v0)
-
-    def _wave_pixmap(self) -> QPixmap:
-        """Waveform layer, redrawn only when the view or size changes; playback repaints stay cheap."""
-        dpr = self.devicePixelRatioF()
-        w, h = self.width(), self.height() - self.RULER
-        color = self.palette().text().color()
-        key = (w, h, dpr, self.v0, self.v1, id(self.env), color.rgb())
-        if self._cache[0] == key:
-            return self._cache[1]
-        W, H = max(int(w * dpr), 1), max(int(h * dpr), 1)
-        img = np.zeros((H, W), np.uint32)
-        if self.env is not None and w > 1:
-            # One peak per device pixel column, painted straight into the image: building a polygon point by
-            # point in Python took 70 ms per zoom step on a six-minute song, this takes a few.
-            ts = self.v0 + np.arange(W + 1) / W * (self.v1 - self.v0)
-            env = self.env
-            idx = np.clip((ts * 1000).astype(int), 0, len(env) - 1)
-            idx = np.maximum.accumulate(idx)
-            peaks = np.maximum.reduceat(env, idx)[:-1]
-            peaks[(ts[:-1] < 0) | (ts[:-1] > self.duration)] = 0
-            mid = H / 2
-            half = np.maximum(peaks * mid * 0.92, 0.5)
-            half[peaks == 0] = 0
-            rows = np.abs(np.arange(H) + 0.5 - mid)[:, None]
-            rgba = np.array([color.red(), color.green(), color.blue(), 140], np.uint8).view(np.uint32)[0]
-            np.copyto(img, rgba, where=rows <= half[None, :])
-        q = QImage(np.ascontiguousarray(img).data, W, H, 4 * W, QImage.Format_RGBA8888).copy()
-        pix = QPixmap.fromImage(q)
-        pix.setDevicePixelRatio(dpr)
-        self._cache = (key, pix)
-        return pix
-
-    def _grid_pixmap(self, accent: QColor) -> QPixmap:
-        """Beat lines and clicks, cached like the waveform: playback repaints only draw this pixmap and the
-        playhead, which keeps the interpreter free for the audio callback."""
-        dpr = self.devicePixelRatioF()
-        w, wh = self.width(), self.height() - self.RULER
-        key = (w, wh, dpr, self.v0, self.v1, id(self.beats), id(self.downs), id(self.clicks), len(self.clicks),
-               self.t0, accent.rgb())
-        if self._grid[0] == key:
-            return self._grid[1]
-        pix = QPixmap(max(int(w * dpr), 1), max(int(wh * dpr), 1))
-        pix.setDevicePixelRatio(dpr)
-        pix.fill(Qt.transparent)
-        p = QPainter(pix)
-        p.setRenderHint(QPainter.Antialiasing)
-
-        # Only what is on screen, and no beat lines closer than 4 px: a whole song would be a grey wall
-        px_per_s = w / max(self.v1 - self.v0, 1e-6)
-        dense = len(self.beats) > 1 and (self.duration / len(self.beats)) * px_per_s < 4
-        p.setPen(QPen(QColor(127, 127, 127, 70), 1))
-        p.drawLines([QLineF(self.x_of(t), 0, self.x_of(t), wh) for t in ([] if dense else self._visible(self.beats))])
-        p.setPen(QPen(QColor(127, 127, 127, 160), 1, Qt.DashLine if not dense else Qt.SolidLine))
-        p.drawLines([QLineF(self.x_of(t), 0, self.x_of(t), wh) for t in self._visible(self.downs)])
-
-        self.first_click()
-        start = bisect_left(self._click_times, self.v0 - 1)
-        end = bisect_right(self._click_times, self.v1 + 1)
-        paths = (QPainterPath(), QPainterPath())
-        paths[0].setFillRule(Qt.WindingFill)
-        paths[1].setFillRule(Qt.WindingFill)
-        last_x = None
-        for c in self._ordered_clicks[start:end]:
-            x = self.x_of(c.time)
-            if last_x is not None and x - last_x < 5 and not c.accent:  # zoomed out: bar starts only
-                continue
-            last_x = x
-            inside = self.t0 is not None and c.time >= self.t0 - 0.05
-            hgt = wh * (0.42 if c.accent else 0.28) * min(c.gain, 1.6)
-            paths[1 if inside else 0].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
-        p.fillPath(paths[0], accent)
-        p.fillPath(paths[1], GREEN)
-        p.end()
-        self._grid = (key, pix)
-        return pix
-
-    def _visible(self, times) -> list[float]:
-        a = np.asarray(times)
-        return a[np.searchsorted(a, self.v0) : np.searchsorted(a, self.v1, side="right")].tolist()
-
-    def _ruler_step(self) -> float:
-        per_px = (self.v1 - self.v0) / max(self.width(), 1)
-        return next((s for s in (0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60) if s / per_px >= 70), 120)
-
-    def paintEvent(self, _event):
-        w, h, dpr = self.width(), self.height(), self.devicePixelRatioF()
-        key = w, h, dpr
-        if self._scene is None or self._scene[0] != key:
-            scene = QPixmap(math.ceil(w * dpr), math.ceil(h * dpr))
-            scene.setDevicePixelRatio(dpr)
-            scene.fill(Qt.transparent)
-            painter = QPainter(scene)
-            painter.setFont(self.font())
-            self._paint_scene(painter, w, h)
-            painter.end()
-            self._scene = key, scene
-        p = QPainter(self)
-        p.drawPixmap(0, 0, self._scene[1])
-
-    def _paint_scene(self, p, w, h):
-        p.setRenderHint(QPainter.Antialiasing)
-        wh = h - self.RULER
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
-        p.setClipPath(clip)
-        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
-
-        accent = accent_color(QApplication.instance())
-        if self.clicks and self.t0 is not None:
-            zone = QColor(accent)
-            zone.setAlpha(28)
-            x0 = self.x_of(self.first_click())
-            p.fillRect(QRectF(x0, 0, self.x_of(self.t0) - x0, wh), zone)
-        if self.v0 < 0:
-            p.fillRect(QRectF(0, 0, self.x_of(0), wh), QColor(127, 127, 127, 30))
-        fill = QColor(GREEN)
-        fill.setAlpha(46 if self.fill else 18)
-        edge = QColor(GREEN)
-        edge.setAlpha(200 if self.fill else 80)
-        for i, z in enumerate(self.zones):
-            a, b = zn.bounds(self.bars, z)
-            if b < self.v0 or a > self.v1:
-                continue
-            xa, xb = self.x_of(a), self.x_of(b)
-            fill.setAlpha((78 if i == self.current_zone else 34) if self.fill else 18)
-            p.fillRect(QRectF(xa, 0, xb - xa, wh), fill)
-            p.setPen(QPen(edge, 3 if i == self.current_zone else 2))
-            p.drawLine(QPointF(xa, 0), QPointF(xa, wh))
-            p.drawLine(QPointF(xb, 0), QPointF(xb, wh))
-
-        p.drawPixmap(0, 0, self._wave_pixmap())
-        p.drawPixmap(0, 0, self._grid_pixmap(accent))
-
-        if self.t0 is not None:
-            x = self.x_of(self.t0)
-            p.setPen(QPen(ORANGE, 2))
-            p.drawLine(QPointF(x, 0), QPointF(x, wh))
-            p.setPen(Qt.NoPen)
-            p.setBrush(ORANGE)
-            p.drawEllipse(QPointF(x, 12), 9, 9)
-            p.setPen(QColor(255, 255, 255))
-            f = p.font()
-            f.setBold(True)
-            p.setFont(f)
-            p.drawText(QRectF(x - 9, 3, 18, 18), Qt.AlignCenter, "1")
-        if self.loop:
-            la, lb, on = self.loop
-            if self.loop_preview is not None:
-                la, lb = self.loop_preview
-            xa, xb = self.x_of(la), self.x_of(lb)
-            band = QColor(accent)
-            band.setAlpha(40 if on else 16)
-            p.fillRect(QRectF(xa, 0, xb - xa, wh), band)
-            band.setAlpha(230 if on else 110)
-            p.setPen(Qt.NoPen)
-            p.setBrush(band)
-            p.drawRect(QRectF(xa, wh - 4, xb - xa, 4))
-        for edit in self.edits:
-            xa, xb = self.x_of(edit.start), self.x_of(edit.end)
-            if edit.speed is None:
-                p.fillRect(QRectF(xa, 0, xb - xa, wh), QColor(80, 80, 80, 155))
-                p.setPen(QPen(QColor(210, 110, 95, 220), 2, Qt.DashLine))
-                p.drawLine(QPointF(xa, wh / 2), QPointF(xb, wh / 2))
-            else:
-                p.fillRect(QRectF(xa, 0, xb - xa, wh), QColor(80, 145, 195, 55))
-                p.setPen(self.palette().text().color())
-                p.drawText(QRectF(xa + 4, wh - 26, max(xb - xa - 8, 0), 20), Qt.AlignLeft,
-                           f"{round(edit.speed * 100)}%")
-        if self.sel:
-            a, b = self.sel
-            xa, xb = self.x_of(a), self.x_of(b)
-            sel = QColor(accent)
-            sel.setAlpha(72)
-            p.fillRect(QRectF(xa, 0, xb - xa, wh), sel)
-            p.setPen(QPen(accent, 2))
-            for x in (xa, xb):
-                p.drawLine(QPointF(x, 0), QPointF(x, wh))
-
-        # Pause threshold as an orange band from the top and bottom: bars whose level stays inside the gap
-        # between them become pauses (RMS shown as a sine peak). While the slider moves, the band covers the
-        # whole track; otherwise only a strip at the right edge shows it.
-        if self.fill and self.ref_db is not None and self.threshold_db is not None and self.env is not None:
-            a = min(10 ** ((self.ref_db + self.threshold_db) / 20) * 1.414 / self.peak, 1.0)
-            mid = wh / 2
-            gap = a * mid * 0.92
-            band = QColor(ORANGE)
-            band.setAlpha(38 if self.threshold_full else 150)
-            x0, bw = (0, w) if self.threshold_full else (w - 12, 8)
-            p.setPen(Qt.NoPen)
-            p.setBrush(band)
-            p.drawRoundedRect(QRectF(x0, 4, bw, max(mid - gap - 4, 0)), 3, 3)
-            p.drawRoundedRect(QRectF(x0, mid + gap, bw, max(mid - gap - 4, 0)), 3, 3)
-
-        self._paint_pauses(p, w, wh)
-        if self.sel:
-            self._paint_range_grips(p, self.sel, wh / 2, 28, accent)
-        if self.loop:
-            self._paint_range_grips(p, (la, lb), wh - self.LOOP_LANE / 2, 14, band)
-        if self.overlay is not None and self.overlay.isVisible():
-            veil = QColor(self.palette().window().color())
-            veil.setAlpha(225)
-            p.fillRect(QRectF(0, 0, w, h), veil)
-
-        # Ruler.
-        p.setPen(QPen(QColor(127, 127, 127, 60), 1))
-        p.drawLine(QPointF(0, wh), QPointF(w, wh))
-        f = QFont(self.font())
-        f.setBold(False)
-        f.setPointSizeF(f.pointSizeF() * 0.85)
-        p.setFont(f)
-        p.setPen(QPen(QColor(127, 127, 127, 140), 1))
-        if self.bars:
-            # Bar numbers, as tabs and scores count them; every k-th bar when they would crowd
-            px = (self.bars[min(1, len(self.bars) - 1)].end - self.bars[0].start) * w / max(self.v1 - self.v0, 1e-6)
-            k = next((k for k in (1, 2, 4, 8, 16, 32, 64) if px * k >= 36), 128)
-            for i, b in enumerate(self.bars):
-                if i % k or not self.v0 <= b.start <= self.v1:
-                    continue
-                x = self.x_of(b.start)
-                p.drawLine(QPointF(x, wh), QPointF(x, wh + 4))
-                p.drawText(QRectF(x + 3, wh + 2, 60, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter, str(i + 1))
-        else:
-            step = self._ruler_step()
-            t = np.ceil(self.v0 / step) * step
-            while t <= self.v1:
-                x = self.x_of(t)
-                p.drawLine(QPointF(x, wh), QPointF(x, wh + 4))
-                p.drawText(QRectF(x + 3, wh + 2, 80, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter,
-                           f"{t:.2f}".rstrip("0").rstrip(".") + _(" с"))
-                t += step
-        self._paint_markers(p, w, wh)
-
-    def _paint_markers(self, p: QPainter, w: float, wh: float):
-        """Section markers: a faint line over the waveform and the name on the ruler; right-click edits."""
-        self.marker_boxes = []
-        accent = accent_color(QApplication.instance())
-        fm = p.fontMetrics()
-        for i, (t, name) in enumerate(self.markers):
-            x = self.x_of(t)
-            if not -200 <= x <= w:
-                continue
-            line = QColor(accent)
-            line.setAlpha(110)
-            p.setPen(QPen(line, 1, Qt.DashLine))
-            p.drawLine(QPointF(x, 22), QPointF(x, wh))
-            text = f"{i + 1} {name}" if i < 9 else name
-            box = QRectF(x, wh + 2, fm.horizontalAdvance(text) + 12, self.RULER - 4)
-            p.setPen(Qt.NoPen)
-            p.setBrush(accent)
-            p.drawRoundedRect(box, 6, 6)
-            p.setPen(on_accent(QApplication.instance()))
-            p.drawText(box, Qt.AlignCenter, text)
-            self.marker_boxes.append((box, i))
-
-    def _paint_pauses(self, p: QPainter, w: float, wh: float):
-        """Pause headers (number, meter, tempo; a click opens the editor) and the handles on pause edges."""
-        self.labels, self.closes = [], []
-        f = QFont(self.font())
-        f.setBold(True)
-        f.setPointSizeF(f.pointSizeF() * 0.85)
-        p.setFont(f)
-        white = QColor(255, 255, 255)
-        for i, z in enumerate(self.zones):
-            a, b = zn.bounds(self.bars, z)
-            xa, xb = self.x_of(a), self.x_of(b)
-            left, right = max(xa, 0.0), min(xb, w)
-            if left >= right:
-                continue
-            bpm, n = zn.describe(self.bars, z)[2:]
-            cur = i == self.current_zone
-            head = QRectF(xa, 0, xb - xa, 22)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(36, 138, 61, 245 if cur else 150))
-            p.drawRect(head)
-            meter = f"{n}/4" if z.beats else self.bars[z.first].meter or f"{n}/4"
-            text = _("Пауза {n}", n=i + 1) + f" · {meter} · {bpm:.0f} BPM" + (" ✎" if z.kept else "")
-            if z.count_in:
-                text += " · " + _("Отсчёт")
-            close_width = min(22.0, right - left)
-            close = QRectF(right - close_width, 0, close_width, head.height())
-            room = QRectF(left + 9, 0, max(0.0, close.left() - left - 12), head.height())
-            p.setPen(white)
-            p.drawText(room, Qt.AlignVCenter | Qt.AlignLeft,
-                       p.fontMetrics().elidedText(text, Qt.ElideRight, int(room.width())))
-            self.labels.append((QRectF(left, 0, close.left() - left, head.height()), i))
-            self.closes.append((close, i))
-            center, arm = close.center(), min(3.5, close_width / 4)
-            p.setPen(QPen(QColor(255, 255, 255, 255 if i == self.hover_close else 190),
-                          1.5, Qt.SolidLine, Qt.RoundCap))
-            p.drawLine(center + QPointF(-arm, -arm), center + QPointF(arm, arm))
-            p.drawLine(center + QPointF(arm, -arm), center + QPointF(-arm, arm))
-            for side, x in (("start", xa), ("end", xb)):
-                self._paint_handle(p, x, wh, side, self.hover_edge == (i, side))
-
-    def _paint_handle(self, p: QPainter, x: float, wh: float, side: str, hot: bool):
-        """Grip in the middle of a pause edge; under the pointer it grows and says what dragging does."""
-        white = QColor(255, 255, 255)
-        hw, hh = (7, 27) if hot else (5, 18)
-        p.setPen(QPen(white, 1.5))
-        p.setBrush(GREEN if hot else QColor(36, 138, 61))
-        p.drawRoundedRect(QRectF(x - hw, wh / 2 - hh, 2 * hw, 2 * hh), hw, hw)
-        p.setPen(QPen(white, 1.2, Qt.SolidLine, Qt.RoundCap))
-        for dx in (-1.6, 1.6):
-            p.drawLine(QPointF(x + dx, wh / 2 - hh * 0.4), QPointF(x + dx, wh / 2 + hh * 0.4))
-        if hot:
-            text = "⇤ ⇥  " + _("тяните по тактам")
-            tw = p.fontMetrics().horizontalAdvance(text) + 16
-            box = QRectF(x + 14 if side == "start" else x - 14 - tw, wh / 2 - 11, tw, 22)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(30, 30, 32, 225))
-            p.drawRoundedRect(box, 6, 6)
-            p.setPen(white)
-            p.drawText(box, Qt.AlignCenter, text)
-
-    def _paint_range_grips(self, p: QPainter, span, center: float, height: int, color: QColor):
-        ink = QColor(on_accent(QApplication.instance()))
-        fill = QColor(color)
-        fill.setAlpha(255)
-        for at in span:
-            x = self.x_of(at)
-            if not -6 < x < self.width() + 6:
-                continue
-            p.setBrush(fill)
-            p.setPen(QPen(ink, 1))
-            p.drawRoundedRect(QRectF(x - 6, center - height / 2, 12, height), 4, 4)
-            for dx in (-1.6, 1.6):
-                p.drawLine(QPointF(x + dx, center - height / 5), QPointF(x + dx, center + height / 5))
-
-    def _range_handle(self, pos: QPointF):
-        bottom = self.height() - self.RULER
-        if not 24 <= pos.y() < bottom:
-            return None
-        # The bottom lane belongs to the loop even when its ends coincide with the selection.
-        kind = "loop-bounds" if self.loop and pos.y() >= bottom - self.LOOP_LANE else "select"
-        span = self.loop[:2] if kind == "loop-bounds" else self.sel
-        if not span:
-            return None
-        side = min((0, 1), key=lambda i: abs(self.x_of(span[i]) - pos.x()))
-        if abs(self.x_of(span[side]) - pos.x()) <= self.RANGE_EDGE:
-            return kind, side, span
-        return None
-
-    def _near_marker(self, x: float) -> bool:
-        return self.t0 is not None and abs(x - self.x_of(self.t0)) < 10
-
-    def _bar_at(self, t: float) -> int | None:
-        return next((i for i, b in enumerate(self.bars) if b.start <= t < b.end), None)
-
-    def _near_edge(self, x: float):
-        """Index and side of the closest pause edge within 9 pixels."""
-        best = min(((abs(x - px), (x <= px) != (side == "end"), i, side)
-                    for i, z in enumerate(self.zones)
-                    for side, at in zip(("start", "end"), zn.bounds(self.bars, z))
-                    for px in (self.x_of(at),)), default=None)
-        return best[2:] if best and best[0] < 9 else None
-
-    def _snap_beat(self, at: float, lo: float, hi: float, fallback: float) -> float:
-        return min((b for b in (*self.beats, 0.0, self.duration) if lo <= b <= hi),
-                   key=lambda b: abs(b - at), default=fallback)
-
-    def _selection_range(self, x: float, free: bool) -> tuple[float, float]:
-        _, _, side, previous, origin, _ = self.drag
-        b = float(np.clip(self.t_of(max(0., min(x, self.width()))), 0., self.duration))
-        if side is not None:
-            a = previous[1 - side]
-            lo, hi = (0., a - .001) if side == 0 else (a + .001, self.duration)
-            if lo > hi:
-                return previous
-            b = min(max(b, lo), hi)
-            if self.beats and not free:
-                b = self._snap_beat(b, lo, hi, previous[side])
-            return (b, a) if side == 0 else (a, b)
-        a = origin
-        if self.beats and not free:
-            a, b = (self._snap_beat(t, 0.0, self.duration, t) for t in (a, b))
-        return tuple(sorted((a, b)))
-
-    def _start_selection(self, x: float, popup: bool, handle=None):
-        origin = float(np.clip(self.t_of(x), 0., self.duration))
-        kind, side, span = handle if handle else ("select", None, self.sel)
-        self.drag = (kind, x, side, span, origin, popup)
-        self.selection_pointer = None
-
-    def _preview_range(self, x: float, free: bool):
-        span = self._selection_range(x, free)
-        if self.drag[0] == "loop-bounds":
-            self.loop_preview = span
-        else:
-            self.sel = span
-        self.update()
-
-    def _scroll_selection(self):
-        if not self.drag or self.drag[0] not in ("select", "loop-bounds") or self.selection_pointer is None:
-            self.selection_scroll.stop()
-            return
-        x, free = self.selection_pointer
-        edge = max(1., min(48., self.width() / 6))
-        direction = min(0., (x - edge) / edge) + max(0., (x - self.width() + edge) / edge)
-        if not direction:
-            self.selection_scroll.stop()
-            return
-        step = .045 * (self.v1 - self.v0) * max(-2., min(direction, 2.))
-        previous = self.v0
-        self.show_range(self.v0 + step, self.v1 + step)
-        if self.v0 == previous:
-            self.selection_scroll.stop()
-        self._preview_range(x, free)
-
-    def _resize_pause(self, x: float, free: bool) -> bool:
-        _, z, side, x0, original = self.drag
-        if not any(z is other for other in self.zones):
-            return False
-        a, b = zn.bounds(self.bars, original)
-        neighbors = [zn.bounds(self.bars, other) for other in self.zones if other is not z]
-        start = side == "start"
-        if start:
-            lo, hi = max((end for _, end in neighbors if end <= a), default=0.0), b - .001
-        else:
-            lo, hi = a + .001, min((first for first, _ in neighbors if first >= b), default=self.duration)
-        old = a if start else b
-        target = float(np.clip(old + self.t_of(x) - self.t_of(x0), lo, hi))
-        if not free and self.beats:
-            target = self._snap_beat(target, lo, hi, old)
-        updated = original
-        if abs(x - x0) > 2 and abs(target - old) > 1e-8:
-            updated = zn.mapped(original, self.bars, target if start else a, b if start else target)
-            updated.manual = True
-            updated.free = original.free or free
-        z.first, z.last, z.start, z.end = updated.first, updated.last, updated.start, updated.end
-        z.manual, z.free = updated.manual, updated.free
-        self.update()
-        return z != original
-
-    def _zone_at(self, bar: int) -> int | None:
-        return next((i for i, z in enumerate(self.zones) if z.first <= bar <= z.last), None)
-
-    def _zone_at_time(self, at: float) -> int | None:
-        return next((i for i, z in enumerate(self.zones)
-                     if (bounds := zn.bounds(self.bars, z))[0] <= at < bounds[1]), None)
-
-    def _set_zones(self, zones: list):
-        self.hover_close = None
-        self.zones = sorted(zones, key=lambda z: z.first)
-        self.zonesEdited.emit(self.zones)
-        self.update()
-
-    def _remove_pause_at(self, pos) -> bool:
-        close = next((i for box, i in self.closes if box.contains(pos)), None)
-        if close is None:
-            return False
-        self.current_zone = None
-        self._set_zones(self.zones[:close] + self.zones[close + 1:])
-        self.navChanged.emit()
-        return True
-
-    def add_zone(self, bar: int, length: int = 1):
-        """A pause over bars bar..bar+length-1, unless one already covers it. Next to a pause that follows the
-        song, that pause grows instead, so the hi-hat runs on without a count-in in between."""
-        last = min(bar + length, len(self.bars)) - 1
-        if not self.bars or any(self._zone_at(i) is not None for i in range(bar, last + 1)):
-            return
-        for z in self.zones:
-            if z.bpm is None and z.beats is None and z.last == bar - 1:
-                z.last, z.end, z.manual = last, self.bars[last].end, True
-                return self._set_zones(self.zones)
-            if z.bpm is None and z.beats is None and z.first == last + 1:
-                z.first, z.start, z.manual = bar, self.bars[bar].start, True
-                return self._set_zones(self.zones)
-        self._set_zones(self.zones + [zn.Zone(bar, last, manual=True)])
-
-    def mousePressEvent(self, e):
-        if isinstance(QApplication.focusWidget(), QAbstractSpinBox):
-            QApplication.focusWidget().clearFocus()  # a click on the waveform ends typing in a number field
-        x, pos = e.position().x(), e.position()
-        if e.button() == Qt.LeftButton and (handle := self._range_handle(pos)):
-            self._start_selection(x, popup=False, handle=handle)
-            return
-        if e.button() == Qt.LeftButton and self.duration and (
-                self.selection_mode or e.modifiers() & Qt.ShiftModifier or pos.y() > self.height() - self.RULER):
-            self._start_selection(x, popup=not self.selection_mode)
-            self.update()
-            return
-        if e.button() == Qt.LeftButton and e.modifiers() & Qt.AltModifier and self.bars:
-            at = self.t_of(x)
-            hit = self._near_edge(x)
-            if hit:
-                z = self.zones[hit[0]]
-                self.current_zone = hit[0]
-                self.drag = ("edge", z, hit[1], x, replace(z))
-                return
-            i = self._zone_at_time(at)
-            if i is not None:
-                z = self.zones[i]
-                self.current_zone = i
-                self.drag = ("free-zone", z, at, *zn.bounds(self.bars, z))
-            elif self._near_marker(x) and pos.y() < 22:
-                self.drag = "marker"
-            else:
-                self.drag = ("phase", at, x)
-            return
-        if e.button() == Qt.RightButton:
-            m = next((i for box, i in self.marker_boxes if box.contains(pos)), None)
-            if m is not None:
-                self.markerMenu.emit(m)
-            else:
-                self.waveMenu.emit(self.t_of(x), e.globalPosition().toPoint())
-            return
-        if e.button() == Qt.LeftButton and self._remove_pause_at(pos):
-            return
-        label = next((i for box, i in self.labels if box.contains(pos)), None)
-        self.press_x = x
-        hit = self._near_edge(x) if self.bars else None
-        if label is not None and e.button() == Qt.LeftButton:
-            z = self.zones[label]
-            self.drag = ("zone-move", z, x, replace(z))
-            return
-        if e.button() == Qt.LeftButton and hit and (pos.y() > 22 or not self._near_marker(x)):
-            z = self.zones[hit[0]]
-            self.drag = ("edge", z, hit[1], x, replace(z))
-        elif e.button() == Qt.LeftButton and self._near_marker(x) and pos.y() < 22:
-            self.drag = "marker"
-        elif e.button() == Qt.LeftButton and self.duration:
-            self._start_selection(x, popup=False)
-        else:
-            self.drag = ("pan", x, self.v0, self.v1)
-
-    def mouseMoveEvent(self, e):
-        x = e.position().x()
-        if self.drag == "marker":
-            t = self.t_of(x)
-
-            # Snap to a detected beat within 6 px; Alt places it freely.
-            if self.beats and not e.modifiers() & Qt.AltModifier:
-                b = min(self.beats, key=lambda b: abs(self.x_of(b) - x))
-                if abs(self.x_of(b) - x) < 6:
-                    t = b
-            self.t0 = float(np.clip(t, 0.0, max(self.duration - 0.01, 0.0)))
-            self.update()
-        elif self.drag and self.drag[0] == "free-zone":
-            _, z, at, a, b = self.drag
-            if z not in self.zones:
-                self.drag = None
-                return
-            dt = self.t_of(x) - at
-            lo = max((zn.bounds(self.bars, o)[1] for o in self.zones if o is not z and zn.bounds(self.bars, o)[1] <= a),
-                     default=0.0)
-            hi = min((zn.bounds(self.bars, o)[0] for o in self.zones if o is not z and zn.bounds(self.bars, o)[0] >= b),
-                     default=self.duration)
-            dt = float(np.clip(dt, lo - a, hi - b))
-            a, b = a + dt, b + dt
-            moved = zn.mapped(z, self.bars, a, b)
-            z.first, z.last, z.start, z.end = moved.first, moved.last, a, b
-            z.free = z.manual = True
-            self.update()
-        elif self.drag and self.drag[0] == "phase":
-            self.setCursor(Qt.SizeHorCursor)
-        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
-            if self.selection_pointer is not None or abs(x - self.drag[1]) > 4:
-                free = bool(e.modifiers() & Qt.AltModifier)
-                self.selection_pointer = (x, free)
-                self._preview_range(x, free)
-                if not self.selection_scroll.isActive():
-                    self.selection_scroll.start()
-        elif self.drag and self.drag[0] == "zone-move":
-            _, z, x0, original = self.drag
-            if not any(z is other for other in self.zones):
-                return
-            first, last = zn.bounds(self.bars, original)
-            bars = original.last - original.first
-            neighbors = [zn.bounds(self.bars, other) for other in self.zones if other is not z]
-            lo = max((b for _, b in neighbors if b <= first), default=0.0)
-            hi = min((a for a, _ in neighbors if a >= last), default=self.duration)
-            desired = first + self.t_of(x) - self.t_of(x0)
-            bounds = ((bar.start, bar.start + last - first if z.free else self.bars[i + bars].end)
-                      for i, bar in enumerate(self.bars[:len(self.bars) - bars]))
-            picked = min(((a, b) for a, b in bounds if lo <= a < b <= hi),
-                         key=lambda span: abs(span[0] - desired), default=None)
-            if picked and picked != (first, last) and abs(x - x0) > 4:
-                moved = zn.mapped(z, self.bars, *picked)
-                z.first, z.last, z.start, z.end, z.manual = moved.first, moved.last, *picked, True
-            else:
-                z.first, z.last, z.start, z.end, z.manual = (original.first, original.last, original.start,
-                                                            original.end, original.manual)
-            self.update()
-        elif self.drag and self.drag[0] == "edge":
-            self._resize_pause(x, bool(e.modifiers() & Qt.AltModifier))
-        elif self.drag:
-            _kind, x0, a, b = self.drag
-            dt = (x - x0) / max(self.width(), 1) * (b - a)
-            self.show_range(a - dt, b - dt)
-        else:
-            handle = self._range_handle(e.position())
-            edge = not handle and self.bars and self._near_edge(x)
-            close = next((i for box, i in self.closes if box.contains(e.position())), None)
-            if (edge or None) != self.hover_edge or close != self.hover_close:
-                self.hover_edge = edge or None
-                self.hover_close = close
-                self.update()
-            on_label = any(box.contains(e.position()) for box, _i in self.labels)
-            on_downbeat = e.position().y() < 22 and self._near_marker(x)
-            self.setCursor(Qt.PointingHandCursor if close is not None else
-                           Qt.SizeHorCursor if handle else
-                           Qt.CrossCursor if self.selection_mode else
-                           Qt.PointingHandCursor if on_label else
-                           Qt.SizeHorCursor if on_downbeat or edge else Qt.CrossCursor)
-
-    def leaveEvent(self, e):
-        if self.hover_close is not None:
-            self.hover_close = None
-            self.update()
-        super().leaveEvent(e)
-
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton and not self.selection_mode:
-            self.playFrom.emit(self.t_of(e.position().x()))
-
-    def clear_selection(self) -> bool:
-        if self.drag and self.drag[0] == "loop-bounds":
-            self.drag = self.selection_pointer = self.loop_preview = None
-            self.selection_scroll.stop()
-            self.update()
-            return True
-        if self.drag and self.drag[0] == "select":
-            self.drag = None
-            self.selection_scroll.stop()
-            self.selection_pointer = None
-        if self.sel is None:
-            return False
-        self.sel = None
-        self.spanSelected.emit(False)
-        return True
-
-    def _clear_selection_on_click(self, e):
-        if (self.sel and e.button() == Qt.LeftButton and not e.modifiers()
-                and e.position().y() < self.height() - self.RULER):
-            a, b = self.sel
-            if not a <= self.t_of(e.position().x()) <= b:
-                self.clear_selection()
-
-    def mouseReleaseEvent(self, e):
-        if self.drag == "marker":
-            self.t0Changed.emit(self.t0)
-        elif self.drag and self.drag[0] == "phase":
-            at, x0 = self.drag[1:]
-            if abs(e.position().x() - x0) > 2:
-                self.phaseDragged.emit(at, self.t_of(e.position().x()) - at)
-            else:
-                self.set_playhead(at, snap=False)
-                self.playheadClicked.emit()
-        elif self.drag and self.drag[0] in ("select", "loop-bounds"):
-            kind, x0, side, previous, _, popup = self.drag
-            x = e.position().x()
-            a, b = self._selection_range(x, bool(e.modifiers() & Qt.AltModifier))
-            moved = self.selection_pointer is not None or abs(x - x0) > 4
-            self.selection_scroll.stop()
-            self.selection_pointer = None
-            changed = moved and b - a >= .000999 and (a, b) != previous
-            if kind == "loop-bounds":
-                self.drag = self.loop_preview = None
-                self.update()
-                if changed:
-                    self.loopResized.emit((a, b))
-                return
-            self.sel = (a, b) if changed else previous
-            self.drag = None
-            self.update()
-            if changed:
-                self.spanSelected.emit(popup)
-            elif side is None and not moved and not e.modifiers() & Qt.ShiftModifier:
-                if not self._remove_pause_at(e.position()):
-                    self._clear_selection_on_click(e)
-                    if not self.selection_mode:
-                        self.set_playhead(self.t_of(x), snap=not e.modifiers() & Qt.AltModifier)
-                        self.playheadClicked.emit()
-        elif self.drag and self.drag[0] == "zone-move":
-            _, z, x0, original = self.drag
-            if any(z is other for other in self.zones):
-                if abs(e.position().x() - x0) > 4:
-                    if z != original:
-                        self.zonesEdited.emit(self.zones)
-                else:
-                    self.current_zone = next(i for i, other in enumerate(self.zones) if other is z)
-                    self.zoneClicked.emit(self.current_zone)
-        elif self.drag and self.drag[0] == "edge":
-            if self._resize_pause(e.position().x(), bool(e.modifiers() & Qt.AltModifier)):
-                self.zonesEdited.emit(self.zones)
-        elif self.drag and self.drag[0] == "free-zone":
-            self.zonesEdited.emit(self.zones)
-        elif self.drag and self.drag[0] == "pan" and abs(e.position().x() - self.press_x) < 4:
-            self._clear_selection_on_click(e)
-            self.set_playhead(self.t_of(e.position().x()), snap=not e.modifiers() & Qt.AltModifier)
-            self.playheadClicked.emit()
-        self.drag = None
-
-    def set_playhead(self, t: float, snap: bool = True):
-        """Puts the play position at t, on the nearest beat within 8 px unless snap is off, and makes the
-        pause under it the current one."""
-        if snap and self.beats:
-            b = min(self.beats, key=lambda b: abs(b - t))
-            if abs(self.x_of(b) - self.x_of(t)) < 8:
-                t = b
-        self.play_t = float(np.clip(t, min(self.v0, 0.0), max(self.duration, 0.0)))
-        self.current_zone = self._zone_at_time(self.play_t)
-        self.navChanged.emit()
-        self.update()
-
-    def wheelEvent(self, e):
-        """Zoom in proportion to the scroll, so a trackpad zooms smoothly and a wheel notch by about 20%;
-        sideways trackpad scrolling pans."""
-        span = self.v1 - self.v0
-        dx = e.pixelDelta().x() or e.angleDelta().x() / 4
-        if abs(dx) > abs(e.pixelDelta().y() or e.angleDelta().y() / 4):
-            d = -dx / max(self.width(), 1) * span
-            self.show_range(self.v0 + d, self.v1 + d)
-            return
-        dy = e.pixelDelta().y() * 4 if not e.pixelDelta().isNull() else e.angleDelta().y()
-        if not dy:
-            return
-        t = self.t_of(e.position().x())
-        k = 0.9985 ** dy
-        span = float(np.clip((self.v1 - self.v0) * k, 0.3, max(self.duration + 10, 10)))
-        r = (t - self.v0) / (self.v1 - self.v0)
-        self.show_range(t - r * span, t + (1 - r) * span)
-
-
 def card(title: str, *buttons: QWidget) -> tuple[QFrame, QGridLayout]:
     """A titled card; buttons sit at the right end of the title row."""
     f = QFrame(objectName="card")
@@ -2894,7 +747,7 @@ class MuteButton(QPushButton):
 
     def __init__(self, slider: QSlider, tip: str):
         super().__init__(objectName="small", checkable=True, toolTip=tip, accessibleName=tip, focusPolicy=Qt.TabFocus)
-        self.setFixedSize(30, 22)
+        self.setFixedSize(32, 32)
         self.slider, self.level = slider, slider.value() if slider.value() != MUTE else 0
         self.toggled.connect(self._toggle)
         slider.valueChanged.connect(self._sync)
@@ -3077,9 +930,7 @@ def stack(grid: QGridLayout, label: str, *widgets) -> None:
 OUT_DIR, OUT_GROUP = "output/dir", "output/group"
 OUT_REVEAL = "output/reveal"
 FILL_KEY = "fill/enabled"
-CLOUD_KEY = "cloud/enabled"
 UPDATE_CHANNEL_KEY = "updates/channel"
-CLOUD_OVERLAP = "cloud/overlap"
 FILL_BUILD_KEY = "fill/buildup"
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
@@ -3099,10 +950,6 @@ OUT_LEVELS = {"output/artist": "Исполнитель", "output/year": "Год"
 def output_volume() -> float:
     """Speaker level for previews, 0..1, remembered between runs."""
     return int(QSettings().value(OUTPUT_VOLUME_KEY, 80)) / 100
-
-
-def pref_bool(key: str, default: bool) -> bool:
-    return QSettings().value(key, default) in (True, "true", "1", 1)
 
 
 def click_voice_picker(default: str) -> QComboBox:
@@ -3132,19 +979,30 @@ def output_prefs() -> tuple[Path | None, tuple[bool, bool, bool] | None]:
     return Path(root), group
 
 
+def run_dialog(dialog):
+    """Dispose parent-owned dialogs once the caller has read the result."""
+    try:
+        return dialog.exec()
+    finally:
+        dialog.deleteLater()
+
+
 class AssetsDialog(QDialog):
     """First run without the models: download them once, or take them from a folder (a flash drive, a backup).
     App updates no longer carry them, so they stay small."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, group):
         super().__init__(parent)
+        self.group = group
         self.setWindowTitle(_("Модели для Count-In"))
         self.setMinimumWidth(560)
         v = QVBoxLayout(self)
         v.setSpacing(12)
         v.addWidget(QLabel(_("Нужно скачать модели"), objectName="progTitle"))
-        mb = assets.missing_bytes() / 1e6
-        text = QLabel(_("Count-In находит доли и разделяет песню на дорожки нейросетями. Их веса ({mb:.0f} МБ) скачиваются один раз и потом не меняются, поэтому обновления программы остаются маленькими. Если модели уже есть на флешке или в другой папке, укажите её. Папка assets рядом с программой подхватывается сама.", mb=mb), wordWrap=True, objectName="progWhy")
+        mb = assets.missing_bytes(group) / 1e6
+        explanation = (_("Для анализа темпа нужно скачать {mb:.0f} МБ. Модели разделения понадобятся только при локальной обработке.", mb=mb)
+                       if group == "analysis" else _("Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.", mb=mb))
+        text = QLabel(explanation, wordWrap=True, objectName="progWhy")
         v.addWidget(text)
         self.bar = QProgressBar(textVisible=False, fixedHeight=8)
         self.bar.hide()
@@ -3202,7 +1060,7 @@ class AssetsDialog(QDialog):
                     text += " · " + _("осталось ~{m}:{s:02d}", m=int(left // 60), s=int(left % 60))
                 job.report(text, d, n)
 
-            assets.download(progress, job.cancelled.is_set)
+            assets.download(progress, job.cancelled.is_set, self.group)
         self._start(run)
 
     def _folder(self):
@@ -3217,7 +1075,7 @@ class AssetsDialog(QDialog):
             return
 
         def run(job):
-            assets.copy_from(folder, lambda d, n: job.report(_("Скопировано {d:.0f} из {n:.0f} МБ", d=d / 1e6, n=n / 1e6), d, n))
+            assets.copy_from(folder, lambda d, n: job.report(_("Скопировано {d:.0f} из {n:.0f} МБ", d=d / 1e6, n=n / 1e6), d, n), self.group)
         self._start(run)
 
     def reject(self):
@@ -3227,12 +1085,12 @@ class AssetsDialog(QDialog):
         super().reject()
 
 
-def ensure_assets(parent) -> bool:
+def ensure_assets(parent, group="analysis") -> bool:
     """True when the models are in place, after asking for them if needed."""
-    if not assets.missing():
+    if not assets.missing(group):
         return True
-    AssetsDialog(parent).exec()
-    return not assets.missing()
+    run_dialog(AssetsDialog(parent, group))
+    return not assets.missing(group)
 
 
 class TapDialog(QDialog):
@@ -3645,6 +1503,8 @@ def system_info() -> dict[str, str]:
         # The setting alone: reading the key would touch the Keychain and could ask for access.
         _("Разделение"): _("в облаке") if pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
     }
+    if metrics.enabled:
+        info[_("Диагностика производительности")] = metrics.report()
     if worker.separator().last:
         sec, how = worker.separator().last
         info[_("Последнее разделение")] = f"{sec:.0f} s, {how}"
@@ -3944,6 +1804,15 @@ class PrefsDialog(QDialog):
         g3.addWidget(QLabel(_("Песню, которую уже разделяли, программа открывает без нового разделения."),
                             objectName="field", wordWrap=True), g3.rowCount(), 0, 1, 2)
         self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(1)
+        self.extra_cache = {}
+        for key, title in (("playback", _("Звук для воспроизведения")), ("analysis", _("Анализ темпа"))):
+            label = QLabel(objectName="field")
+            clear = QPushButton(_("Очистить"), objectName="small", enabled=False)
+            clear.clicked.connect(lambda _checked, k=key: self._inspect_extra(k, True))
+            self.extra_cache[key] = label, clear
+            row(g3, title, label, clear)
+            self._inspect_extra(key)
         self._count_cache()
 
         close = QPushButton(_("Готово"), objectName="primary", clicked=self.accept)
@@ -3958,6 +1827,17 @@ class PrefsDialog(QDialog):
         conserve.setToolTip(_("Тяжёлая подготовка звука выполняется, пока воспроизведение остановлено."))
         conserve.toggled.connect(parent._change_resource_mode)
         performance_grid.addWidget(conserve, 0, 0)
+        diagnostics = QCheckBox(_("Диагностика производительности"), checked=metrics.enabled)
+        diagnostics.setToolTip(_("Замеры за текущий сеанс попадут в отчёт об ошибке."))
+        diagnostics.toggled.connect(metrics.enable)
+        diagnostics.toggled.connect(lambda on: QSettings().setValue("performance/metrics", on))
+        performance_grid.addWidget(diagnostics, 1, 0, 1, 2)
+        scale = QComboBox()
+        for pct in (80, 90, 100, 110, 125):
+            scale.addItem(f"{pct}%", str(pct))
+        scale.setCurrentIndex(max(0, scale.findData(str(QSettings().value("editor/scale", "100")))))
+        scale.currentIndexChanged.connect(lambda _i: QSettings().setValue("editor/scale", scale.currentData()))
+        row(performance_grid, _("Масштаб после перезапуска"), scale)
         v.addWidget(performance)
         v.addWidget(cache)
         from .core import cloud
@@ -3994,6 +1874,13 @@ class PrefsDialog(QDialog):
             g4.addWidget(self.music_l, 3, 0, 1, 2)
             self.remove_key = QPushButton(_("Удалить ключ"), objectName="small", clicked=self._remove_key)
             g4.addWidget(self.remove_key, 4, 0, 1, 2, Qt.AlignLeft)
+            policy = QComboBox()
+            for name, value in ((_("Спросить"), "ask"), (_("Только облако"), "cloud"),
+                                (_("Разделить локально"), "local")):
+                policy.addItem(name, value)
+            policy.setCurrentIndex(max(0, policy.findData(QSettings().value("cloud/fallback", "ask"))))
+            policy.currentIndexChanged.connect(lambda _i: QSettings().setValue("cloud/fallback", policy.currentData()))
+            row(g4, _("При ошибке облака"), policy)
             self.key_box = box
             v.addWidget(box)
             self.cloud_job = Job(lambda _job: cloud.me())
@@ -4064,6 +1951,22 @@ class PrefsDialog(QDialog):
 
     def _cloud_refused(self, error: str):
         self.cloud_l.setText(_("Ключ не принят: {e}", e=error))
+
+    def _inspect_extra(self, key, clear=False):
+        from .core import playback_cache
+
+        label, button = self.extra_cache[key]
+        button.setEnabled(False)
+        label.setText(_("считаю…"))
+        task = Job(lambda job: (key, playback_cache.inspect_cache(key, clear)))
+        task.signals.done.connect(self._extra_counted)
+        self.pool.start(task)
+
+    def _extra_counted(self, result):
+        key, size = result
+        label, button = self.extra_cache[key]
+        label.setText(f"{size / 1e6:.1f} MB" if size else _("пусто"))
+        button.setEnabled(size > 0)
 
     def _count_cache(self):
         from .core import stemcache
@@ -4179,6 +2082,7 @@ class Window(QMainWindow):
         self.lead_job: Job | None = None
         self.lead_estimate: tuple[np.ndarray, np.ndarray] | None = None
         self.lead_preview: PreviewState | None = None
+        self.mix_task = None
         self.mix_seq, self.mix_wanted = 0, (None, None, None)
         self.mix_pending = None
         self.mix_audio = {}
@@ -4250,7 +2154,7 @@ class Window(QMainWindow):
             return True
         if (e.type() == QEvent.KeyPress and e.key() == Qt.Key_Space and not e.isAutoRepeat()
                 and not e.modifiers() and QApplication.activeModalWidget() is None
-                and QApplication.activePopupWidget() is None):
+                and QApplication.activePopupWidget() is None and isinstance(obj, QWidget) and obj.window() is self):
             # Key events go to the focused widget first, so obj is what would type the space.
             if not isinstance(obj, (QLineEdit, QAbstractSpinBox)):
                 self._play()
@@ -4365,7 +2269,7 @@ class Window(QMainWindow):
         help_.addAction(_("Что нового"), lambda: self._whats_new(None))
         help_.addAction(_("Страница проекта"), lambda: QDesktopServices.openUrl(QUrl(site_url())))
         help_.addSeparator()
-        help_.addAction(_("Сообщить о проблеме…"), lambda: ReportDialog(self).exec())
+        help_.addAction(_("Сообщить о проблеме…"), lambda: run_dialog(ReportDialog(self)))
 
         # Not in any menu: the cloud key is for people the author gave one to.
         key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
@@ -4387,6 +2291,7 @@ class Window(QMainWindow):
         self.title = QLabel("Count-In", objectName="title")
         self.subtitle = QLabel(objectName="subtitle")
         for w in (self.title, self.subtitle, self.detector, self.warning):
+            w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             sv.addWidget(w)
         sv.addStretch()
         h.addWidget(song, 1)
@@ -4405,8 +2310,9 @@ class Window(QMainWindow):
         h.addWidget(self.info_card, 0)
 
         # Speaker level of the playback; never part of the saved file
+        self.meters["master"] = Meter()
         self.out_pct = QLabel(objectName="unit")
-        acts, g = card(_("Громкость вывода"), self.out_pct)
+        acts, g = card(_("Громкость вывода"), self.meters["master"], self.out_pct)
         self.speaker = QLabel(toolTip=_("Громкость прослушивания"))
         self.out_volume = QSlider(Qt.Horizontal, minimum=0, maximum=100, minimumWidth=120,
                                   toolTip=_("Громкость прослушивания"), accessibleName=_("Громкость прослушивания"))
@@ -4728,7 +2634,7 @@ class Window(QMainWindow):
 
     def _marker_menu(self, i: int):
         t = self.current
-        menu = QMenu(self)
+        menu = QMenu()
         rename, delete = menu.addAction(_("Переименовать…")), menu.addAction(_("Убрать метку"))
         chosen = menu.exec(QCursor.pos())
         at, name = t.markers[i]
@@ -4768,6 +2674,8 @@ class Window(QMainWindow):
     def _solo(self, name: str, on: bool):
         self.player.solo = {n for n, b in self.solo_b.items() if b.isChecked()} | (
             {"click"} if self.solo_b_click.isChecked() else set())
+        if on and name != "click" and self._request_parts():
+            return
         if on and name != "click" and not self.player.src[1].keys() - {"click"} and self.play_start is not None:
             self._restart_preview(separate=True)  # the playing preview has no parts yet
         elif on and name != "click" and self._full_stems() is None and not self.sep_job:
@@ -4795,14 +2703,22 @@ class Window(QMainWindow):
         self._refresh()
         self._restart_preview()
 
-    def _speed_bpm(self):
-        """The tempo the song plays at with the speed applied, next to the speed; empty at 100%."""
+    def _speed_bpm(self, at=None):
         t = self.current
-        if t is None or not t.bpm or self.speed == 100:
-            self.speed_bpm_l.setText("")
+        if t is None or not t.bpm:
+            self.speed_bpm_l.clear()
             return
-        bpm = t.sections[self.section_i].bpm if t.sections else t.bpm
-        self.speed_bpm_l.setText(_("→ {bpm} BPM", bpm=QLocale().toString(bpm * self.speed / 100, "f", 1)))
+        at = self._here() if at is None else at
+        if self.loop_on and self.loop and (at is None or not self.loop[0] <= at < self.loop[1]):
+            at = self.loop[0]
+        at = t.t0 if at is None else at
+        bpm = t.sections[tempo.index(t.sections, at)].bpm if t.sections else t.bpm
+        if self.play_start is not None and self.ready_preview:
+            state = self.ready_preview
+            rate = state.clock.rate_at(at) if state.clock else state.sound[0]
+        else:
+            rate = edit_clock(t, self._playback_settings()).rate_at(at)
+        self.speed_bpm_l.setText(_("→ {bpm} BPM", bpm=QLocale().toString(bpm * rate, "f", 1)))
 
     def _nav_changed(self):
         """Shows the play position and the current pause in the transport bar."""
@@ -4810,6 +2726,8 @@ class Window(QMainWindow):
         t = w.cursor_t if w.cursor_t is not None else w.play_t
         if t is None:
             t = w.first_click()
+        if self.play_start is not None:
+            self._speed_bpm(t)
         bar = w._bar_at(t)
         self.lcd_time.setText(fmt_time(t)[:-1])
         self.lcd_bar.setText(_("такт {n}", n=bar + 1) if bar is not None else _("отсчёт"))
@@ -4819,7 +2737,10 @@ class Window(QMainWindow):
             self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance())))
         self.pause_l.setText(_("{i} из {n}", i=w.current_zone + 1, n=len(w.zones)) if w.current_zone is not None
                              else str(len(w.zones)))  # the group title already says what it counts
-        w.overview.update()
+        cursor = round(w.overview.x_of(t) * w.overview.devicePixelRatioF())
+        if cursor != getattr(w.overview, "last_pixel", None):
+            w.overview.last_pixel = cursor
+            w.overview.update()
 
     def _jump_pause(self, d: int):
         """Previous (-1) or next (+1) pause from the current one, or from the play position."""
@@ -4969,6 +2890,25 @@ class Window(QMainWindow):
         g.addWidget(self.alt_b, 5, 0, 1, 2)
         return tempo
 
+    def _tool_strip(self, content):
+        strip = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        strip.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        strip.setWidget(content)
+        strip.setFixedHeight(content.sizeHint().height() + 2)
+        strip.horizontalScrollBar().rangeChanged.connect(
+            lambda _a, b: strip.setFixedHeight(content.sizeHint().height() + 2 +
+                                                (strip.horizontalScrollBar().sizeHint().height() if b else 0)))
+        return strip
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "transport"):
+            compact = event.size().width() < 1380
+            for title in self.transport.findChildren(QLabel, "groupTitle"):
+                title.setVisible(not compact)
+            self.transport.layout().setSpacing(1 if compact else 4)
+            self.info_card.setVisible(event.size().width() >= 1100)
+
     def _editor(self) -> QWidget:
         self.detector = QLabel(objectName="subtitle")
         # One reserved line, so notes appearing or going away never move the waveform
@@ -4995,6 +2935,18 @@ class Window(QMainWindow):
         edit_tools = QHBoxLayout()
         for button in (self.selection_b, self.selection_actions, self.saved_loops_b):
             edit_tools.addWidget(button)
+        self.quick_actions = QWidget()
+        quick = QHBoxLayout(self.quick_actions)
+        quick.setContentsMargins(0, 0, 0, 0)
+        for title, fn in ((_("Петля"), lambda: self._activate_loop(self.wave.sel)),
+                          ("Tap Tempo", lambda: self._tap_span(self.current, self.wave.sel)),
+                          (_("Скорость…"), self._selection_speed), ("×", self.wave.clear_selection)):
+            action = QPushButton(title, objectName="tool", clicked=fn)
+            if title == "×":
+                action.setToolTip(_("Снять выделение"))
+            quick.addWidget(action)
+        self.quick_actions.hide()
+        edit_tools.addWidget(self.quick_actions)
         edit_tools.addWidget(self.selection_time)
         edit_tools.addStretch()
         edit_tools.addWidget(self.reset_tempo_map_b)
@@ -5025,6 +2977,8 @@ class Window(QMainWindow):
         tempo = self._tempo_card()
 
         count, g = card(_("Отсчёт"), self._icon_button("reset", _("Вернуть отсчёт по умолчанию"), self._reset_count))
+        count_grid = g
+        g = fold(count_grid, _("Отсчёт"), "count", count.layout().itemAt(0).layout())
         self.style_seg = Segmented([(_("Ровный"), "even"), (_("Нарастание"), "buildup"), ("MIDI…", "midi")], "buildup")
         self.style_seg.changed.connect(self._style_changed)
         row(g, _("Рисунок"), self.style_seg)
@@ -5039,8 +2993,8 @@ class Window(QMainWindow):
         row(g, _("Размер участка"), self.meter_seg)
         self.count_voice = click_voice_picker(COUNT_VOICE_DEFAULT)
         row(g, _("Звук отсчёта"), self.count_voice)
-        self.volume = QSlider(Qt.Horizontal, minimum=-24, maximum=6, value=0, minimumWidth=90, tracking=False)
-        self.volume_l = QLabel(minimumWidth=60)
+        self.volume = GainSlider(Qt.Horizontal, minimum=-24, maximum=6, value=0, minimumWidth=90, tracking=False)
+        self.volume_l = GainLabel(self.volume, 60)
         row(g, _("Громкость"), self.volume, self.volume_l)
         self.preroll_cb = QCheckBox(_("Такт отсчёта при старте с середины"), objectName="rowCheck",
                                     checked=pref_bool(PREROLL_KEY, True))
@@ -5049,20 +3003,20 @@ class Window(QMainWindow):
         g.addWidget(self.preroll_cb, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
 
         g.addWidget(QFrame(objectName="hline"), g.rowCount(), 0, 1, 2)
-        g.addWidget(QLabel(_("Метроном"), objectName="cardTitle"), g.rowCount(), 0, 1, 2)
+        g = fold(count_grid, _("Метроном"), "metronome")
         self.click_all = QCheckBox(_("Клик на всю песню"), objectName="rowCheck")
         self.click_all.setToolTip(_("Клик на каждую долю после отсчёта, до конца песни. Заполнение пауз при этом не нужно."))
         g.addWidget(self.click_all, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
         self.click_voice = click_voice_picker(METRONOME_VOICE_DEFAULT)
         row(g, _("Звук клика"), self.click_voice)
-        self.click_db = QSlider(Qt.Horizontal, minimum=-12, maximum=12, minimumWidth=90, tracking=False)
-        self.click_db_l = QLabel(minimumWidth=60)
-        self.click_mute = QPushButton(objectName="small", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(30, 22),
+        self.click_db = GainSlider(Qt.Horizontal, minimum=-12, maximum=12, minimumWidth=90, tracking=False)
+        self.click_db_l = GainLabel(self.click_db, 60)
+        self.click_mute = QPushButton(objectName="small", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
                                       toolTip=_("Выключить клик в прослушивании: отсчёт, паузы и клик песни"),
                                       accessibleName=_("Выключить клик"))
         self.click_mute.toggled.connect(self._click_mute)
         self._click_mute(False)
-        click_solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(26, 22),
+        click_solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
                                  toolTip=_("Соло: в прослушивании звучит только клик"), accessibleName=_("Соло: клик"))
         click_solo.toggled.connect(lambda on: self._solo("click", on))
         self.solo_b_click = click_solo
@@ -5071,19 +3025,24 @@ class Window(QMainWindow):
 
         save_b = self._icon_button("save", _("Сохранить эти настройки как настройки по умолчанию"), self._save_defaults)
         reset_b = self._icon_button("reset", _("Вернуть настройки по умолчанию"), self._reset_settings)
-        mix, g = card(_("Бэктрек"), reset_b, save_b)
+        unmute = QPushButton(_("Снять M/S"), objectName="small", clicked=self._clear_mixer)
+        mix, g = card(_("Бэктрек"), unmute, reset_b, save_b)
+        self.mutes = []
+        self.meters = {}
         self.parts: dict[str, QSlider] = {}
         self.solo_b: dict[str, QPushButton] = {}
         self.part_l: dict[str, QLabel] = {}
         for name, label, icon, tip in PARTS:
-            s = self.parts[name] = QSlider(Qt.Horizontal, minimum=MUTE, maximum=BOOST, value=0, minimumWidth=110)
-            self.part_l[name] = QLabel(minimumWidth=80)
-            solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(26, 22),
+            s = self.parts[name] = GainSlider(Qt.Horizontal, minimum=MUTE, maximum=BOOST, value=0, minimumWidth=110)
+            self.part_l[name] = GainLabel(s, 80)
+            solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
                                toolTip=_("Соло оставляет в прослушивании только эту дорожку"),
                                accessibleName=_("Соло: {part}", part=_(label)))
             solo.toggled.connect(lambda on, n=name: self._solo(n, on))
             self.solo_b[name] = solo
-            row(g, icon_label(icon, _(label)), MuteButton(s, _(tip)), solo, s, self.part_l[name])
+            self.mutes.append(MuteButton(s, _(tip)))
+            self.meters[name] = Meter()
+            row(g, icon_label(icon, _(label)), self.mutes[-1], solo, s, self.meters[name], self.part_l[name])
         self.guitar, self.vocals = self.parts["guitar"], self.parts["vocals"]
         self.suppress_lead = QCheckBox(_("Приглушить соло-гитару (эксперимент)"))
         self.suppress_lead.setToolTip(_("Использует готовую гитарную дорожку. Результат зависит от сведения записи."))
@@ -5093,7 +3052,7 @@ class Window(QMainWindow):
         self.match_b.setToolTip(_("Сравнить запись своей гитары с гитарой из песни и получить настройки эквалайзера"))
         g.addWidget(self.match_b, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
         g.addWidget(QFrame(objectName="hline"), g.rowCount(), 0, 1, 2)
-        g.addWidget(QLabel(_("Паузы"), objectName="cardTitle"), g.rowCount(), 0, 1, 2)
+        g = fold(g, _("Паузы"), "pauses")
         self.fill = QCheckBox(_("Заполнять паузы хай-хэтом"), checked=pref_bool(FILL_KEY, True))
         self.fill.setToolTip(_("Такты, где без убранных дорожек тихо, получают хай-хэт на каждую долю. "
                                "Правый щелчок открывает меню, края паузы можно двигать мышью."))
@@ -5101,14 +3060,14 @@ class Window(QMainWindow):
         g.addWidget(self.fill, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
         self.fill_build = QCheckBox(_("Нарастание к концу паузы"), checked=pref_bool(FILL_BUILD_KEY, False), objectName="rowCheck")
         self.fill_build.setToolTip(_("Последний такт паузы ведёт к вступлению. Его вторая половина звучит восьмыми, последние три удара громче, как в отсчёте «Нарастание»."))
-        self.fill_build.toggled.connect(lambda on: QSettings().setValue(FILL_BUILD_KEY, on))
+        self.fill_build.toggled.connect(self._song_changed)
         self.fill_build.toggled.connect(self._refresh)
-        self.fill_build.toggled.connect(lambda _on: self._restart_preview())
+        self.fill_build.toggled.connect(lambda _on: self._swap_clicks())
         g.addWidget(self.fill_build, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
 
         # How quiet a bar must be to count as a pause; the waveform shows the level as a dashed line
         self.threshold = QSlider(Qt.Horizontal, minimum=-36, maximum=-6, minimumWidth=110)
-        self.threshold.setValue(int(QSettings().value(THRESHOLD_KEY, zn.QUIET_DB)))
+        self.threshold.setValue(int(zn.QUIET_DB))
         self.threshold.setToolTip(_("Насколько тише среднего уровня песни должен быть такт, чтобы считаться паузой. "
                                     "На волне этот уровень показан оранжевыми полосами у правого края."))
         self.threshold_l = QLabel(minimumWidth=80)
@@ -5146,7 +3105,7 @@ class Window(QMainWindow):
         self.threshold_timer.timeout.connect(self._threshold_shown)
         self.threshold.valueChanged.connect(self._threshold_moved)
         self.threshold.sliderReleased.connect(self.threshold_timer.start)
-        self.threshold.valueChanged.connect(lambda v: QSettings().setValue(THRESHOLD_KEY, v))
+        self.threshold.valueChanged.connect(self._song_changed)
 
         cards = QHBoxLayout()
         cards.setSpacing(12)
@@ -5158,8 +3117,15 @@ class Window(QMainWindow):
         v = QVBoxLayout(page)
         v.setContentsMargins(22, 4, 22, 12)
         v.setSpacing(8)
-        v.addLayout(edit_tools)
+        tools = QWidget()
+        edit_tools.setContentsMargins(0, 0, 0, 0)
+        tools.setLayout(edit_tools)
+        v.addWidget(self._tool_strip(tools))
         v.addWidget(self.lane)
+        self.wave.edit_lanes = [EditLane(self.wave, loops) for loops in (True, False)]
+        for lane in self.wave.edit_lanes:
+            lane.menuRequested.connect(self._lane_menu)
+            v.addWidget(lane)
         waveform = QWidget()
         top = QVBoxLayout(waveform)
         top.setContentsMargins(0, 0, 0, 0)
@@ -5171,8 +3137,8 @@ class Window(QMainWindow):
         bottom = QWidget()
         controls = QVBoxLayout(bottom)
         controls.setContentsMargins(0, 0, 0, 2)
-        controls.addWidget(self._transport())
-        controls.addSpacing(6)
+        self.transport = self._transport()
+        top.addWidget(self._tool_strip(self.transport))
         controls.addLayout(cards)
         controls.addStretch()
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
@@ -5190,11 +3156,33 @@ class Window(QMainWindow):
         v.addWidget(self.editor_split, 1)
         return page
 
+    def _activity(self):
+        if self.analysis_job:
+            label = _("Анализ темпа")
+        elif self.job:
+            label = self._stage or _("Подготовка")
+        elif self.play_start is not None:
+            label = _("Воспроизведение")
+        elif self.sep_job:
+            label = self.sep_stage or _("Дорожки")
+        elif self.preview_task or self.lead_job:
+            label = _("Подготовка")
+        elif self.ready_preview:
+            label = _("Готово")
+        else:
+            label = ""
+        self.activity.setText(self.activity.fontMetrics().elidedText(label, Qt.ElideRight, 190))
+
     def _build_status(self):
         sb = QStatusBar()
         sb.setSizeGripEnabled(False)
         self.setStatusBar(sb)
         self.status = QLabel()
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.activity = QLabel(objectName="field")
+        sb.addPermanentWidget(self.activity)
+        self.activity_timer = QTimer(self, interval=450, timeout=self._activity)
+        self.activity_timer.start()
         self.reveal_b = QPushButton(_("Показать в Finder") if sys.platform == "darwin" else _("Показать в папке"),
                                     objectName="small", clicked=self._reveal)
         self.reveal_b.setFocusPolicy(Qt.TabFocus)
@@ -5231,7 +3219,7 @@ class Window(QMainWindow):
     # --- dialogs ---
 
     def _prefs(self):
-        PrefsDialog(self).exec()
+        run_dialog(PrefsDialog(self))
         self.check_music_access()
 
     def _change_resource_mode(self, enabled):
@@ -5270,7 +3258,7 @@ class Window(QMainWindow):
         self.proxy_link_dialog = None
 
     def _cloud_key(self):
-        CloudKeyDialog(self).exec()
+        run_dialog(CloudKeyDialog(self))
         self.check_music_access()
 
     # --- music search: shown once the server confirms the stored key allows it ---
@@ -5344,7 +3332,7 @@ class Window(QMainWindow):
         h.addStretch()
         h.addWidget(ok)
         v.addLayout(h)
-        d.exec()
+        run_dialog(d)
 
     # --- updates ---
 
@@ -5516,7 +3504,7 @@ class Window(QMainWindow):
                                       enabled=bool(files.count()), default=True))
         files.itemDoubleClicked.connect(d.accept)
         v.addLayout(buttons)
-        if d.exec() == QDialog.Accepted and files.currentItem():
+        if run_dialog(d) == QDialog.Accepted and files.currentItem():
             self.open_files([files.currentItem().data(Qt.UserRole)])
 
     def _remember(self, path: Path):
@@ -5564,7 +3552,11 @@ class Window(QMainWindow):
             self.models_warm = True
             threading.Thread(target=lambda: __import__("sounddevice"), name="portaudio", daemon=True).start()
         self._reset_track()
-        self._load_defaults()  # every new track starts from the saved defaults
+        self.restoring = True
+        try:
+            self._load_defaults()
+        finally:
+            self.restoring = False
         t = self.current = Track(path)
         self.stack.setCurrentIndex(1)
         self.title.setText(path.stem)
@@ -5628,6 +3620,7 @@ class Window(QMainWindow):
 
         self.alt_b.setVisible(a.alt_downbeat is not None)
         self._restore_song(t)
+        self.player.suppress_lead = self.suppress_lead.isChecked()
         self._regrid()
         self._show_detector()
         self.wave.markers = t.markers
@@ -5681,7 +3674,7 @@ class Window(QMainWindow):
                      for z in t.zones or [] if z.kept)
         return (t.bpm, t.bpm_manual, t.t0, kept,
                 tuple(t.dismissed_times), tuple(t.markers), tuple(t.sections), t.edits, t.cut_fade_ms, t.saved_loops,
-                t.guitar_import)
+                t.guitar_import, self.loop, self.loop_rate, self.loop_on)
 
     def _snap_undo(self):
         if not (self.current and self.current.analysis):
@@ -5709,11 +3702,14 @@ class Window(QMainWindow):
         t.edits = state[7]
         t.cut_fade_ms, t.saved_loops = state[8:10]
         t.guitar_import = state[10]
+        self.loop, self.loop_rate, self.loop_on = state[11:14]
+        self.trainer_steps = self.player.laps = 0
         self.wave.markers = t.markers
         self.restoring = True  # the views below report changes that are this very step
         try:
             self._regrid()
             self._show_track_values()
+            self._apply_loop()
             self._refresh()
         finally:
             self.restoring = False
@@ -5741,6 +3737,7 @@ class Window(QMainWindow):
             "parts": {k: s.value() for k, s in self.parts.items()}, "speed": self.speed, "semis": self.semis,
             "click_all": self.click_all.isChecked(), "click_voice": self.click_voice.currentData(),
             "click_db": self.click_db.value(), "fill": self.fill.isChecked(),
+            "fill_build": self.fill_build.isChecked(), "threshold": self.threshold.value(),
             "zones": [{k: v for k, v in vars(z).items() if k != "count_in"} for z in kept],
             "pause_count_ins": [i for i, z in enumerate(kept) if z.count_in], "dismissed": sorted(t.dismissed),
             "loop": list(self.loop) if self.loop else None, "loop_rate": self.loop_rate,
@@ -5786,7 +3783,9 @@ class Window(QMainWindow):
             if i >= 0:
                 self.click_voice.setCurrentIndex(i)
             self.click_db.setValue(int(d.get("click_db", self.click_db.value())))
-            self.fill.setChecked(bool(d.get("fill", True)))
+            self.fill.setChecked(bool(d.get("fill", self.fill.isChecked())))
+            self.fill_build.setChecked(bool(d.get("fill_build", self.fill_build.isChecked())))
+            self.threshold.setValue(int(d.get("threshold", self.threshold.value())))
             saved = tempo.from_json(d.get("sections"), t.duration)
             if saved:
                 t.sections = saved
@@ -6076,7 +4075,7 @@ class Window(QMainWindow):
         second.toggled.connect(enable_second)
         auto.toggled.connect(update_preview)
         update_preview()
-        if dialog.exec() != QDialog.Accepted or t is not self.current:
+        if run_dialog(dialog) != QDialog.Accepted or t is not self.current:
             return
         sections, first, marks = alignment
         imported = t.guitar_import
@@ -6118,7 +4117,7 @@ class Window(QMainWindow):
         buttons.addWidget(QPushButton(_("Отмена"), clicked=dialog.reject))
         buttons.addWidget(QPushButton(_("Сбросить"), clicked=dialog.accept))
         layout.addLayout(buttons)
-        if dialog.exec() != QDialog.Accepted or t is not self.current:
+        if run_dialog(dialog) != QDialog.Accepted or t is not self.current:
             return
         markers = [mark for i, mark in enumerate(t.markers) if choices.item(i).checkState() != Qt.Checked]
         self.section_i, self.tempo_span = 0, None
@@ -6293,7 +4292,7 @@ class Window(QMainWindow):
             return
         sections = t.sections
         settings = self._playback_settings()
-        speed, prepared = settings.speed, None
+        speed, clock = settings.speed, None
         if t.edits or settings.practice or settings.training:
             clock = edit_clock(t, settings)
             lo, hi = round(a * self.sr), round(b * self.sr)
@@ -6302,11 +4301,22 @@ class Window(QMainWindow):
                 return
             audible = sum(end - start for start, end, _ in clock.slices(lo / self.sr, hi / self.sr))
             speed = audible / length
-            prepared, = clock.audio([self.pcm[lo:hi]], self.sr, lo / self.sr, hi / self.sr, 0.0)
         self._stop()
+        if clock or speed != 1.:
+            self._run(tap_audio_job, t, self.pcm, self.sr, a, b, clock, speed, on_done=self._tap_ready)
+            return
+        self._show_tap(t, sections, a, b, speed, None)
+
+    def _tap_ready(self, result):
+        self._finish()
+        t, sections, a, b, speed, prepared = result
+        if t is self.current and sections is t.sections:
+            self._show_tap(*result)
+
+    def _show_tap(self, t, sections, a, b, speed, prepared):
         s = t.sections[tempo.index(t.sections, a)]
         d = TapDialog(self, self.pcm, self.sr, a, b, s.bpm, speed, prepared)
-        if d.exec() == QDialog.Accepted and d.valid and t is self.current and t.sections is sections:
+        if run_dialog(d) == QDialog.Accepted and d.valid and t is self.current and t.sections is sections:
             updated = tempo.edit_span(sections, a, b, t.duration, bpm=d.bpm, grid=t.bars)
             self.section_i = tempo.index(updated, a)
             self.tempo_span = (a, b)
@@ -6378,6 +4388,12 @@ class Window(QMainWindow):
             except (TypeError, ValueError):
                 v = factory
             seg.set_value(v if v in seg.values else factory)
+        self.fill.setChecked(pref_bool(FILL_KEY, True))
+        self.fill_build.setChecked(pref_bool(FILL_BUILD_KEY, False))
+        try:
+            self.threshold.setValue(int(st.value(THRESHOLD_KEY, zn.QUIET_DB)))
+        except (TypeError, ValueError):
+            self.threshold.setValue(int(zn.QUIET_DB))
         self.volume.setValue(count_volume(st.value(DEFAULTS + COUNT_VOLUME_KEY), st.value(DEFAULTS + "volume", 0))
                              if saved else 0)
         voice = self.count_voice.findData(st.value(DEFAULTS + "count_voice", COUNT_VOICE_DEFAULT))
@@ -6406,7 +4422,7 @@ class Window(QMainWindow):
         # A preview started with all parts as they are has no stems to turn down: rebuild it with them. With
         # the pause fill on, the pause search separates the whole song anyway and rebuilds the preview after,
         # so a second, excerpt-only separation would only cost time.
-        if (self.play_start is not None and not self.player.src[1].keys() - {"click"}
+        if (not self.conserve_resources and self.play_start is not None and not self.player.src[1].keys() - {"click"}
                 and any(g < 1 for k, g in self.player.gains.items() if k != "click")
                 and not (self._filling() and self._full_stems() is None) and not cloud_on()):
             self._restart_preview(separate=True)
@@ -6442,6 +4458,7 @@ class Window(QMainWindow):
     def _playback_settings(self) -> Settings:
         s = self.settings()
         if self.loop_on and self.loop and self.audition_end is None:
+            s.loop_span = self.loop
             if self.loop_rate is not None:
                 s.practice = timeline.Edit(*self.loop, self.loop_rate)
             if self.trainer_steps:
@@ -6521,6 +4538,7 @@ class Window(QMainWindow):
         self.save_b.setEnabled(ready and not busy)
         self.click_voice.setEnabled(self.click_all.isChecked())
         self.click_db.setEnabled(self.click_all.isChecked())
+        self.quick_actions.setEnabled(ready and not busy)
         self.threshold.setEnabled(self._filling())
         self.fill_build.setEnabled(self._filling())
         self.save_a.setEnabled(ready and not busy)
@@ -6549,6 +4567,28 @@ class Window(QMainWindow):
         self.job_shown = self.job is not None
         self._enable()
 
+    def _interactive(self, job):
+        job.interactive = True
+        job.signals.question.connect(self._audio_question)
+
+    def _audio_question(self, request):
+        subject, message, ready, answer, cancelled = request
+        try:
+            if cancelled.is_set():
+                return
+            if subject == "models":
+                answer.append(ensure_assets(self, "separator"))
+            else:
+                box = QMessageBox(QMessageBox.Question, "Count-In",
+                                  _("Облако недоступно. Разделить на этом компьютере?"), parent=self)
+                box.setDetailedText(message)
+                local = box.addButton(_("Разделить локально"), QMessageBox.AcceptRole)
+                box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+                run_dialog(box)
+                answer.append(box.clickedButton() is local)
+        finally:
+            ready.set()
+
     def _run(self, fn, *args, on_done):
         self.reveal_b.hide()
         self.job_shown = False
@@ -6556,7 +4596,11 @@ class Window(QMainWindow):
         track = args[0]
         snapshot = replace(track, zones=[replace(z) for z in track.zones] if track.zones is not None else None,
                            markers=list(track.markers))
-        self.job = Job(fn, snapshot, *args[1:])
+        if self.conserve_resources:
+            self._stop()
+            self._cancel_preview()
+        self.job = Job(fn, snapshot, *args[1:], work=self._local_work(), stage=_("Готовлю воспроизведение…"), priority=0)
+        self._interactive(self.job)
         self.job.track_source = track
         self.job.signals.progress.connect(self._progress)
         self.job.signals.done.connect(on_done)
@@ -6618,6 +4662,9 @@ class Window(QMainWindow):
     def _reset_track(self):
         """Forgets the current track: its audio, stems, waveform and pauses."""
         self._cancel_preview()
+        if self.mix_task:
+            self.mix_task.cancelled.set()
+            self.mix_task = None
         self.player.stop()
         self.preview_audio = {}
         self.stem_cache_checked = False
@@ -6626,9 +4673,30 @@ class Window(QMainWindow):
         self._cancel_lead()
         self.current, self.pcm, self.info, self.stem_cache, self.last_saved = None, None, None, None, None
         self.suppress_lead.setChecked(False)
+        self.player.suppress_lead = False
         self.ready_preview = None
         self.player.src = np.zeros((0, 2), np.float32), {}
         self.resume_at, self.zones_pending = None, False
+        self.song_timer.stop()
+        self.undo_timer.stop()
+        self.zone_timer.stop()
+        self.threshold_timer.stop()
+        self.undo_base, self.undo_stack, self.redo_stack = None, [], []
+        self.mix_seq += 1
+        self.mix_pool.clear()
+        self.mix_wanted = (None, None, None)
+        self._set_speed(100)
+        self._set_semis(0)
+        for button in (*self.solo_b.values(), self.solo_b_click, self.click_mute):
+            button.setChecked(False)
+        for slider in self.parts.values():
+            slider.setValue(0)
+        self.pattern = None
+        self.style_seg.set_value("buildup")
+        self.bars_seg.set_value(2)
+        self.meter_seg.set_value("4/4")
+        self.trim.setChecked(False)
+        self.zone_timer.stop()
         self.wave.play_t, self.wave.current_zone, self.wave.hover_edge = None, None, None
         self.wave.selection_scroll.stop()
         self.wave.drag = self.wave.selection_pointer = self.wave.loop_preview = None
@@ -6691,6 +4759,7 @@ class Window(QMainWindow):
             return
         if self.job or not (self.current and self.current.analysis and self.pcm is not None):
             return
+        metrics.play = time.monotonic()
         if self.loop_on and self.loop:
             return self._play_at(self.loop[0], preroll=True)
         if self.wave.play_t is not None:
@@ -6746,8 +4815,8 @@ class Window(QMainWindow):
             return
         elapsed = int(time.monotonic() - self.wait_began)
         stage = self.audio_work.stage
-        title, fraction, remaining = stage or _("Готовлю воспроизведение…"), None, None
-        if self.wait_progress and stage and self.wait_progress[0] == stage:
+        title, fraction, remaining = stage or (self.sep_stage if self.sep_job else None) or _("Готовлю воспроизведение…"), None, None
+        if self.wait_progress and self.wait_progress[0] == stage:
             title = self.wait_progress[1]
             fraction, remaining = self.wait_progress[-2:]
         eta = (_("осталось ~{m}:{s:02d}", m=int(remaining // 60), s=int(remaining % 60))
@@ -6823,7 +4892,9 @@ class Window(QMainWindow):
                 self.pending_buffer = None
                 self._wait_for_audio()
         settings = self._playback_settings()
-        if self.sep_job and not self.stem_cache_checked:
+        if self.want_play and self._needs_parts(settings) and not self.sep_job and self._full_stems() is None:
+            self._start_separation(requested=True)
+        if self.sep_job and (not self.stem_cache_checked or self._needs_parts(settings)):
             if self.want_play and self.play_start is None:
                 self.status.setText(_("Готовлю воспроизведение…"))
             return
@@ -6847,6 +4918,12 @@ class Window(QMainWindow):
                 and self.preview_task.args[5:7] == (separate, at)
                 and self.preview_task.args[8:10] == (starter_at, starter_from_count)):
             return
+        if metrics.enabled:
+            old = self.ready_preview
+            reason = "open" if old is None else "speed" if old.sound[0] != settings.speed else (
+                "pitch" if old.sound[1] != settings.semis else "parts" if old.stem_cache is not self.stem_cache
+                else "loop" if settings.loop_span else "edit/seek")
+            metrics.record("preview-" + reason)
         self._cancel_preview()
         if self.lead_job is not None:
             self.lead_job.cancelled.set()
@@ -6855,8 +4932,10 @@ class Window(QMainWindow):
         snapshot = replace(t, zones=[replace(z) for z in t.zones] if t.zones is not None else None)
         task = self.preview_task = Job(preview_job, snapshot, settings, self.pcm, self.sr,
                                        self.stem_cache, separate, at, self.preview_audio, starter_at,
-                                       starter_from_count, self.lead_estimate if self.suppress_lead.isChecked() else None,
+                                       starter_from_count, (self.lead_estimate or True) if self.suppress_lead.isChecked() else None,
                                        work=self._local_work(), stage=_("Сборка отрывка"))
+        self._interactive(task)
+        task.priority = 0 if self.want_play else 1
         task.track_source = t
         task.signals.progress.connect(self._resource_progress)
         task.signals.done.connect(self._preview_ready)
@@ -6892,6 +4971,8 @@ class Window(QMainWindow):
         if new_cache:
             self.stem_cache = new_cache
         old = self.ready_preview
+        if state.estimate is not None:
+            self.lead_estimate = state.estimate
         lead = (state.lead, stems["guitar"][1], stems["guitar"][0]) if state.lead is not None else None
         if self.play_start is not None and old is not None:
             extending = (old.starter and (not state.starter or state.input_span[1] > old.input_span[1])
@@ -6956,6 +5037,8 @@ class Window(QMainWindow):
             self._release_audio()
             return
         self.play_start = state.source_at(0.0)
+        metrics.record("play", metrics.play)
+        metrics.play = metrics.last = None
         if resume is not None and preroll:
             self._jump(resume, preroll)
         self._apply_loop(start_intro=bool(preroll and resume is not None and self.loop
@@ -6964,7 +5047,27 @@ class Window(QMainWindow):
         self._enable()
         self._prepare_lead()
 
+    def _clear_mixer(self):
+        for button in (*self.solo_b.values(), self.solo_b_click, self.click_mute, *self.mutes):
+            button.setChecked(False)
+
+    def _show_peaks(self):
+        player = self.player
+        stems = player.src[1]
+        self.meters["master"].show_level(player.master_peak)
+        for name in self.parts:
+            level = 0.
+            if name in stems and (not player.solo or name in player.solo):
+                data, offset = stems[name]
+                stop = player.pos - offset
+                if 0 < stop <= len(data):
+                    part = data[max(0, stop - 2048):stop]
+                    gain = player.gains.get(name, 1.)
+                    level = max(float(part.max()), -float(part.min())) * (gain or float(name in player.solo))
+            self.meters[name].show_level(level)
+
     def _tick(self):
+        metrics.tick(time.monotonic())
         state = self.ready_preview
         if (state.starter
                 and state.input_span[1] < len(self.pcm) - 1 and not self.loop_on
@@ -6999,11 +5102,18 @@ class Window(QMainWindow):
         else:
             w.playhead_layer.sync()
         now = time.monotonic()
+        if now - getattr(self, "_last_meter", 0) >= .10:
+            self._last_meter = now
+            self._show_peaks()
         if now - self.last_transport_paint >= .030:
             self.last_transport_paint = now
             self._nav_changed()
 
     def _stop(self):
+        if self.play_start is not None:
+            metrics.record(f"underruns={self.player.dry}")
+            for meter in self.meters.values():
+                meter.show_level(0.)
         if self.want_play and self.status.text() == _("Готовлю воспроизведение…"):
             self.status.clear()
         self.want_play, self.resume_at, self.preroll = False, None, False
@@ -7041,7 +5151,7 @@ class Window(QMainWindow):
         self._stop()
         s, info, song = self.settings(), self.info or io.probe(self.current.path), self.current.path
         d = ExportDialog(self, lambda fmt, multi: (multitrack_dir if multi else target_path)(song, replace(s, fmt=fmt), info))
-        if d.exec() != QDialog.Accepted:
+        if run_dialog(d) != QDialog.Accepted:
             return
         self.export = d.choice()
         self._write()
@@ -7058,7 +5168,7 @@ class Window(QMainWindow):
             box = QMessageBox(QMessageBox.Question, "Count-In", ask.format(name=out.name), parent=self)
             replace_b = box.addButton(_("Заменить"), QMessageBox.AcceptRole)
             box.setDefaultButton(box.addButton(QMessageBox.Cancel))
-            box.exec()
+            run_dialog(box)
             if box.clickedButton() is not replace_b:
                 return
         if what is None:
@@ -7109,6 +5219,7 @@ class Window(QMainWindow):
             st.setValue(DEFAULTS + "part/" + name, s.value())
         st.setValue(DEFAULTS + "trim", self.trim.isChecked())
         st.setValue(FILL_KEY, self.fill.isChecked())
+        st.setValue(FILL_BUILD_KEY, self.fill_build.isChecked())
         st.setValue(DEFAULTS + "click_all", self.click_all.isChecked())
         st.setValue(THRESHOLD_KEY, self.threshold.value())
         self.status.setText(_("Настройки сохранены как настройки по умолчанию"))
@@ -7193,7 +5304,10 @@ class Window(QMainWindow):
             self.player.suppress_lead = self.suppress_lead.isChecked()
             self._song_changed()
             if self.player.suppress_lead:
-                self._prepare_lead()
+                if not self._request_parts():
+                    if self.conserve_resources and self.play_start is not None and self.player.lead is None:
+                        self._stop()
+                    self._prepare_lead()
             elif self.status.text() in (_("Готовлю приглушение соло…"), _("Приглушение соло готово"),
                                        _("Приглушение соло включится, когда будет готова гитарная дорожка.")):
                 self.status.clear()
@@ -7258,8 +5372,10 @@ class Window(QMainWindow):
 
     def _swap_clicks(self):
         """Render click changes off the Qt thread and discard outdated results."""
-        if self.play_start is None:
-            self._queue_preview()
+        if self.restoring:
+            return
+        if self.ready_preview is None or self.preview_task or self.want_play:
+            self._restart_preview()
             return
         source = self.player.src
         if "click" not in source[1]:
@@ -7282,7 +5398,7 @@ class Window(QMainWindow):
             if self.click_job is not click_job:
                 return
             self.click_job = None
-            if (self.play_start is not None and self.ready_preview is state and self.current is track
+            if (self.ready_preview is state and self.current is track
                     and self.player.src is source):
                 new_source, clicks = result
                 self.player.src = new_source
@@ -7298,21 +5414,37 @@ class Window(QMainWindow):
         self.click_pool.start(click_job)
 
     def _fill_toggled(self, on: bool):
-        QSettings().setValue(FILL_KEY, on)
+        if self.restoring:
+            return
         self._refresh()
         self._enable()
         if on:
             self._auto_zones()
-        self._restart_preview()
+        self._swap_clicks()
 
     def _levels_settled(self):
         """Guitar, vocals or the threshold stopped moving: show the backing and search the pauses again."""
+        if self.settings().levels and self._full_stems() is None and self.conserve_resources:
+            self._request_parts()
         self._update_backing()
         self._auto_zones()
         if self.sep_job:
             self._next_tip()  # says at once that the pauses wait for the separation
 
     # --- background separation ---
+
+    def _needs_parts(self, settings):
+        return bool(settings.levels or settings.suppress_lead or self.player.solo - {"click"})
+
+    def _request_parts(self):
+        if self.restoring or self.pcm is None or self._full_stems() is not None or self.job:
+            return False
+        if self.conserve_resources and self.play_start is not None:
+            self._stop()
+        if self.sep_job and self.sep_job.args[-1] is True:
+            self._cancel_separation()
+        self._start_separation(requested=True)
+        return True
 
     def _start_separation(self, pcm=None, sr=None, *, requested=False):
         if self.sep_job or self._full_stems() is not None:
@@ -7321,6 +5453,7 @@ class Window(QMainWindow):
         sr = self.sr if sr is None else sr
         cache_only = self.conserve_resources and not requested and not cloud_on()
         self.sep_job = Job(separate_job, self.current, pcm, sr, cache_only, work=self._local_work())
+        self._interactive(self.sep_job)
         self.sep_job.signals.cache_miss.connect(self._stem_cache_missed)
         self.sep_job.signals.progress.connect(self._sep_progress)
         self.sep_job.signals.done.connect(self._separated)
@@ -7348,8 +5481,8 @@ class Window(QMainWindow):
         if self.analysis_job is not None or self.sep_job is None or self.sender() is not self.sep_job.signals:
             return
         if self.want_play and self.conserve_resources:
-            if self.audio_work.stage:
-                self._resource_progress(text, done, total)
+            self.sep_stage = text
+            self._resource_progress(text, done, total)
             return
         # The cloud goes through stages (upload, queue, separation, download), each named and counted from zero.
         local = text == _("Разделение на дорожки")
@@ -7376,6 +5509,10 @@ class Window(QMainWindow):
         self.sep_job = None
         self.stem_cache_checked = True
         if full is None:
+            if (self.after_sep or self.player.solo - {"click"} or self.suppress_lead.isChecked()
+                    or self.settings().levels):
+                self._start_separation(requested=True)
+                return
             self._queue_preview()
             return
         self.stem_cache = full
@@ -7406,6 +5543,8 @@ class Window(QMainWindow):
         self.stem_cache_checked = True
         if self.analysis_job is None:
             self.hide_busy()
+        if self.want_play and self._needs_parts(self._playback_settings()):
+            self._stop()
         self.status.setText(msg)
         self._queue_preview()
 
@@ -7470,17 +5609,25 @@ class Window(QMainWindow):
         self.mix_seq += 1
         self.mix_wanted = (t, wave_key, tuple(sorted(sl.items())))
         self.mix_pool.clear()
-        j = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio,
+        if self.mix_task:
+            self.mix_task.cancelled.set()
+        j = self.mix_task = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio,
                 work=self._local_work(), stage=_("Подготовка волны и пауз"))
         j.signals.done.connect(self._mixed)
+        j.signals.failed.connect(self._mix_failed)
         self.mix_pool.start(j)
+
+    def _mix_failed(self, error):
+        if self.mix_task and self.sender() is self.mix_task.signals:
+            self.mix_task = self.mix_pending = None
+            self.status.setText(error)
 
     def _mixed(self, result):
         seq, frames, env, found, used = result
         if seq != self.mix_seq or self.mix_wanted[0] is not self.current:
             return  # the levels moved again or the track changed
         t, key, sl = self.mix_wanted
-        self.mix_pending = None
+        self.mix_task = self.mix_pending = None
         self.backing_key = key
         self.wave.set_env(env, frames / self.sr)
         if found is None:
@@ -7501,7 +5648,7 @@ class Window(QMainWindow):
         t, s = self.current, self.settings()
         if t:
             t.search_levels = search_levels(t, s)
-        if not (t and t.analysis and self.pcm is not None and s.fill) or t.zones_key == search_key(t, s):
+        if not (t and t.analysis and self.pcm is not None and s.fill) or self.restoring or t.zones_key == search_key(t, s):
             return
         if self.conserve_resources and self.play_start is not None:
             self.zones_pending = True
@@ -7528,7 +5675,7 @@ class Window(QMainWindow):
         t.zones, t.zones_key = zones, key
         self._refresh()
         if changed:
-            self._restart_preview()
+            self._swap_clicks()
 
     def _zones_found(self, result):
         track, zones, key, full = result
@@ -7558,7 +5705,7 @@ class Window(QMainWindow):
             t.covered = now
             t.zones = [zn.mapped(z, t.bars, *zn.bounds(t.bars, z)) if z.kept else z for z in zones]
             self._refresh()
-            self._restart_preview()
+            self._swap_clicks()
 
     def _selection_mode(self, on: bool):
         self.wave.selection_mode = on
@@ -7567,6 +5714,9 @@ class Window(QMainWindow):
     def _span_selected(self, show_menu: bool):
         span = self.wave.sel
         self.selection_actions.setEnabled(span is not None)
+        self.quick_actions.setVisible(bool(span))
+        for b in (self.import_gp_b, self.remove_gp_b, self.reset_tempo_map_b, self.add_marker_b):
+            b.setVisible(not span)
         self.zoom_selection_a.setEnabled(span is not None)
         self.selection_time.setText(f"{fmt_short(span[0])} – {fmt_short(span[1])}" if span else "")
         self.wave.update()
@@ -7648,7 +5798,7 @@ class Window(QMainWindow):
         add_buttons(buttons, QPushButton(_("Отмена"), objectName="tool", clicked=dialog.reject),
                     QPushButton(_("Применить"), objectName="primary", default=True, clicked=apply))
         box.addLayout(buttons)
-        dialog.exec()
+        run_dialog(dialog)
 
     def _export_selection(self, span):
         if self.job:
@@ -7676,6 +5826,17 @@ class Window(QMainWindow):
         if not self._wait_for_stems(save_selection, bool(s.levels) or s.suppress_lead):
             save_selection()
 
+    def _selection_speed(self, span=None):
+        t, span = self.current, span or self.wave.sel
+        if not t or not span or self.job:
+            return
+        a, b = span
+        rate = timeline.Timeline(t.duration, self.speed / 100, t.edits).rate_at(a)
+        value, ok = QInputDialog.getInt(self, _("Скорость участка"), _("Процент от исходной скорости"),
+                                        round(rate * 100), 50, 150)
+        if ok and t is self.current:
+            self._set_audio_edits(timeline.with_edit(t.edits, a, b, value / 100))
+
     def _selection_menu(self, *, include_loop=False):
         t, span = self.current, self.wave.sel
         if not (t and t.analysis and span):
@@ -7683,7 +5844,7 @@ class Window(QMainWindow):
         a, b = span
         clock = timeline.Timeline(t.duration, self.speed / 100, t.edits)
         audible = clock.output_at(b) - clock.output_at(a) >= .02
-        menu = QMenu(self)
+        menu = QMenu()
         menu.setStyleSheet("QMenu::item { font-size: 16px; min-width: 240px; padding: 8px 16px; }")
         if include_loop:
             self._add_current_loop_actions(menu)
@@ -7731,10 +5892,7 @@ class Window(QMainWindow):
         elif chosen is cut:
             self._set_audio_edits(timeline.with_edit(t.edits, a, b, None))
         elif chosen is speed:
-            value, ok = QInputDialog.getInt(self, _("Скорость участка"), _("Процент от исходной скорости"),
-                                            round(clock.rate_at(a) * 100), 50, 150)
-            if ok:
-                self._set_audio_edits(timeline.with_edit(t.edits, a, b, value / 100))
+            self._selection_speed()
         elif chosen is uncut or chosen is reset_speed:
             self._set_audio_edits(timeline.without_edit(t.edits, a, b, cutting=chosen is uncut))
         elif chosen is exact:
@@ -7760,6 +5918,29 @@ class Window(QMainWindow):
         elif chosen is clear:
             self.wave.clear_selection()
 
+    def _lane_menu(self, loop, at, pos):
+        t = self.current
+        if not t or self.job:
+            return
+        menu = QMenu()
+        if loop:
+            if self.loop and self.loop[0] <= at <= self.loop[1]:
+                self._add_current_loop_actions(menu)
+                menu.exec(pos)
+            return
+        edit = next((e for e in t.edits if e.start <= at <= e.end), None)
+        if edit is None:
+            return
+        change = menu.addAction(_("Скорость участка…")) if edit.speed is not None else None
+        reset = menu.addAction(_("Вернуть вырезанное") if edit.speed is None else _("Сбросить скорость участка"))
+        chosen = menu.exec(pos)
+        if t is not self.current or chosen is None:
+            return
+        if chosen is reset:
+            self._set_audio_edits(timeline.without_edit(t.edits, edit.start, edit.end, cutting=edit.speed is None))
+        elif chosen is change:
+            self._selection_speed((edit.start, edit.end))
+
     def _wave_menu(self, at: float, pos: QPoint):
         w, t = self.wave, self.current
         if t is None or t.analysis is None:
@@ -7768,7 +5949,7 @@ class Window(QMainWindow):
         if w.sel is not None and w.sel[0] <= at <= w.sel[1]:
             self._selection_menu(include_loop=inside_loop)
             return
-        menu = QMenu(self)
+        menu = QMenu()
         if inside_loop:
             self._add_current_loop_actions(menu)
             menu.addSeparator()
@@ -7806,7 +5987,9 @@ class Window(QMainWindow):
         if clock.output_at(span[1]) - clock.output_at(span[0]) < .02:
             self.status.setText(_("В выделении нет аудио для петли."))
             return
+        self._snap_undo()
         self.loop, self.loop_on, self.loop_rate = span, True, rate
+        self._snap_undo()
         self.trainer_steps = self.player.laps = 0
         self._apply_loop()
         self._refresh()
@@ -7820,10 +6003,12 @@ class Window(QMainWindow):
         if clock.output_at(span[1]) - clock.output_at(span[0]) < .02:
             self.status.setText(_("В выделении нет аудио для петли."))
             return
+        self._snap_undo()
         self.loop = span
         self.trainer_steps = self.player.laps = 0
         self._apply_loop(clamp_position=True)
         self._refresh()
+        self._snap_undo()
         if (self.loop_on and self.play_start is not None and self.audition_end is None
                 and (self.player.loop is None
                      or self.ready_preview.sound[3] != audible_edits(t, self._playback_settings()))):
@@ -7882,7 +6067,9 @@ class Window(QMainWindow):
         speed, ok = QInputDialog.getInt(self, _("Скорость петли"), _("Процент от исходной скорости"),
                                         self._loop_speed_pct(track, span), 50, 150)
         if ok and track is self.current and span == self.loop and self.loop_rate != speed / 100:
+            self._snap_undo()
             self.loop_rate = speed / 100
+            self._snap_undo()
             self.trainer_steps = self.player.laps = 0
             self._refresh()
             if self.loop_on:
@@ -7891,11 +6078,13 @@ class Window(QMainWindow):
     def _remove_current_loop(self):
         if self.loop is None or self.job:
             return
-        rebuild = self.loop_on and (self.loop_rate is not None or self.trainer_steps)
+        self._snap_undo()
+        rebuild = self.loop_on and (self.loop_rate is not None or self.trainer_steps or (self.ready_preview and self.ready_preview.loop_span))
         self.loop, self.loop_on, self.loop_rate = None, False, None
         self.trainer_steps = self.player.laps = 0
         self._apply_loop()
         self._refresh()
+        self._snap_undo()
         if rebuild:
             self._restart_preview()
 
@@ -7953,7 +6142,7 @@ class Window(QMainWindow):
         t = self.current
         a, b, bpm, n = zn.describe(t.bars, z)
         d = ZoneDialog(self, a, b, bpm, n, z.count_in)
-        result = d.exec()
+        result = run_dialog(d)
         if d.removed:
             return "remove"
         elif d.reset:
@@ -7979,6 +6168,8 @@ class Window(QMainWindow):
             return
         if self.play_start is not None:
             self.resume_at = self._playable(self.ready_preview.source_at(self.player.pos / self.sr))
+            if self.loop_on and self.loop and not self.loop[0] <= self.resume_at < self.loop[1]:
+                self.resume_at = self.loop[0]
             self.preroll, self.want_play = False, True  # the old buffer plays until the new one replaces it
         self._queue_preview(separate)
 
@@ -8006,10 +6197,14 @@ class Window(QMainWindow):
         clicks in the local tempo leads in."""
         if self.job or not (self.current and self.current.analysis and self.pcm is not None):
             return
+        if self.loop_on and self.loop and audition_end is None and not self.loop[0] <= start < self.loop[1]:
+            self.loop_on = False
+            self._apply_loop()
         start = self._playable(start)
         preroll = preroll and start > min((c.time for c in self.wave.clicks), default=start)
         s = self._playback_settings()
         if (self.play_start is not None and audition_end is None and self.audition_end is None
+                and (not self.ready_preview.loop_span or self.ready_preview.loop_span == s.loop_span)
                 and self.ready_preview.sound[3] == audible_edits(self.current, s) and self._jump(start, preroll)):
             if self.ready_preview.sound[:2] != (s.speed, s.semis):
                 self.resume_at, self.preroll, self.want_play = start, False, True
@@ -8029,7 +6224,11 @@ class Window(QMainWindow):
         if state is None or state.stem_cache is not self.stem_cache or state.extra is not t.extra:
             return False
         base, stems = self.player.src
-        if len(stems) <= 1 and self.sep_job is None and self._separate_now(settings):
+        if settings.suppress_lead and self.player.lead is None:
+            return False
+        if state.loop_span and state.loop_span != settings.loop_span:
+            return False
+        if len(stems) <= 1 and self._needs_parts(settings):
             return False
         try:
             clicks = clicks_for(t, settings)
@@ -8135,7 +6334,7 @@ class Window(QMainWindow):
                 and not self.loop[0] <= self.player.source_position(self.ready_preview) < self.loop[1]):
             self._play_at(self.loop[0], preroll=True)
         elif (self.play_start is not None
-              and ((self.loop_on and self.player.loop is None)
+              and ((self.loop_on and self.player.loop is None) or (self.ready_preview.loop_span and not self.loop_on)
                    or self.ready_preview.sound[3] != audible_edits(self.current, self._playback_settings()))):
             self._restart_preview()
 
@@ -8158,6 +6357,8 @@ class Window(QMainWindow):
             self.staged = None
         self._stop()
         self._cancel()
+        if self.mix_task:
+            self.mix_task.cancelled.set()
         self._cancel_separation()
         if self.analysis_job:
             self.analysis_job.cancelled.set()
@@ -8209,46 +6410,6 @@ def register_windows_proxy_links():
             winreg.SetValueEx(command, "", 0, winreg.REG_SZ, f'"{sys.executable}" --proxy-link "%1"')
 
 
-def is_dark(app: QApplication) -> bool:
-    scheme = app.styleHints().colorScheme()
-    if scheme == Qt.ColorScheme.Unknown:
-        return app.palette().window().color().lightness() < 128
-    return scheme == Qt.ColorScheme.Dark
-
-
-def luminance(c: QColor) -> float:
-    """WCAG relative luminance, 0 for black, 1 for white."""
-    def lin(v: float) -> float:
-        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
-    return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) + 0.0722 * lin(c.blueF())
-
-
-def contrast(a: QColor, b: QColor) -> float:
-    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
-    return (la + 0.05) / (lb + 0.05)
-
-
-def window_color(dark: bool) -> QColor:
-    return QColor("#1e1e20" if dark else "#f5f5f7")
-
-
-def accent_color(app: QApplication) -> QColor:
-    """The system accent, as the system's own checkboxes draw it. An accent that blends into the window (white in
-    the light theme, near-black in the dark one) falls back to system blue."""
-    pal, dark = app.palette(), is_dark(app)
-    c = pal.color(QPalette.Accent)
-    if contrast(c, window_color(dark)) < 1.6:
-        c = QColor("#0a84ff" if dark else "#007aff")
-    return c
-
-
-def on_accent(app: QApplication) -> QColor:
-    """Text and icons on the accent: white, as the system draws them, unless the accent is too light for it
-    (a white, light grey or yellow accent), then near-black."""
-    acc = accent_color(app)
-    return QColor(255, 255, 255) if contrast(acc, QColor(255, 255, 255)) >= 3.0 else QColor(28, 28, 30)
-
-
 def style_sheet(app: QApplication) -> str:
     """STYLE with colors for the system light or dark appearance."""
     dark = is_dark(app)
@@ -8288,6 +6449,9 @@ def migrate_dev_settings():
 def main() -> int:
     name = update.app_name(update.current_version())
     App.dev_links = name == "Count-In Dev"
+    pct = str(QSettings("Count-In", name).value("editor/scale", "100"))
+    if pct in ("80", "90", "110", "125"):
+        os.environ.setdefault("QT_SCALE_FACTOR", str(int(pct) / 100))
     app = App(sys.argv)
     app.setOrganizationName("Count-In")
     app.setApplicationName(name)
@@ -8295,6 +6459,7 @@ def main() -> int:
     if App.dev_links:
         migrate_dev_settings()
     apply_icon(app)
+    metrics.enable(pref_bool("performance/metrics", False))
 
     setup_log()
     i18n.set_language(QSettings().value(LANG_KEY, "system"))
