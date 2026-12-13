@@ -165,7 +165,12 @@ class Player:
         solo = set() if original else self.solo & stems.keys()
         pans = self.pans
         gains = self.gains
-        x = np.zeros_like(base[a:b]) if solo else base[a:b].copy()
+        if solo:
+            x = np.zeros((b - a, base.shape[1]), np.float32)
+        elif isinstance(base, rd.Preroll):
+            x = base.block(a, b)
+        else:
+            x = base[a:b].copy()
         for k, (st, off) in stems.items():
             if k == "click" and isinstance(st, rd.ClickBus):
                 continue

@@ -458,7 +458,8 @@ class Wave(QWidget):
                 colors[:, :3], colors[:, 3] = self.spectrum[bins], 236
                 rgba = colors.view(np.uint32).reshape(W)
             np.copyto(img, rgba, where=rows <= half[None, :])
-        q = QImage(np.ascontiguousarray(img).data, W, H, 4 * W, QImage.Format_RGBA8888).copy()
+        pixels = np.ascontiguousarray(img)
+        q = QImage(pixels.data, W, H, 4 * W, QImage.Format_RGBA8888)
         pix = QPixmap.fromImage(q)
         pix.setDevicePixelRatio(dpr)
         self._cache = (key, pix)
@@ -477,7 +478,6 @@ class Wave(QWidget):
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.transparent)
         p = QPainter(pix)
-        p.setRenderHint(QPainter.Antialiasing)
 
         # Only what is on screen, and no beat lines closer than 4 px: a whole song would be a grey wall
         px_per_s = w / max(self.v1 - self.v0, 1e-6)
@@ -490,9 +490,11 @@ class Wave(QWidget):
         self.first_click()
         start = bisect_left(self._click_times, self.v0 - 1)
         end = bisect_right(self._click_times, self.v1 + 1)
-        paths = (QPainterPath(), QPainterPath())
-        paths[0].setFillRule(Qt.WindingFill)
-        paths[1].setFillRule(Qt.WindingFill)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        song_colour = MINT if is_dark(QApplication.instance()) else GREEN
+        p.setBrush(accent)
+        in_song = False
         last_x = None
         for c in self._ordered_clicks[start:end]:
             x = self.x_of(c.time)
@@ -501,16 +503,16 @@ class Wave(QWidget):
             last_x = x
             inside = self.t0 is not None and c.time >= self.t0 - 0.05
             hgt = wh * (0.42 if c.accent else 0.28) * min(c.gain, 1.6)
-            paths[1 if inside else 0].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
-        p.fillPath(paths[0], accent)
-        p.fillPath(paths[1], MINT if is_dark(QApplication.instance()) else GREEN)
+            if inside and not in_song:
+                p.setBrush(song_colour)
+                in_song = True
+            p.drawRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
         p.end()
         self._grid = (key, pix)
         return pix
 
     def _visible(self, times) -> list[float]:
-        a = np.asarray(times)
-        return a[np.searchsorted(a, self.v0) : np.searchsorted(a, self.v1, side="right")].tolist()
+        return times[bisect_left(times, self.v0):bisect_right(times, self.v1)]
 
     def _ruler_step(self) -> float:
         per_px = (self.v1 - self.v0) / max(self.width(), 1)
@@ -785,7 +787,8 @@ class Wave(QWidget):
         return self.t0 is not None and abs(x - self.x_of(self.t0)) < 10
 
     def _bar_at(self, t: float) -> int | None:
-        return next((i for i, b in enumerate(self.bars) if b.start <= t < b.end), None)
+        i = bisect_right(self.bars, t, key=lambda bar: bar.start) - 1
+        return i if i >= 0 and t < self.bars[i].end else None
 
     def _near_edge(self, x: float):
         """Index and side of the closest pause edge within 9 pixels."""

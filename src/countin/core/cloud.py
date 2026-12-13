@@ -50,25 +50,47 @@ class Cancelled(Exception):
     pass
 
 
-def key() -> str | None:
-    try:
-        import keyring
+_key_lock = threading.Lock()
+_key_loaded = False
+_cached_key = None
 
-        return keyring.get_password(SERVICE, ACCOUNT)
-    except Exception:
-        return None
+
+def known_key():
+    """Non-blocking UI snapshot. Only workers enter the system credential store."""
+    return _cached_key
+
+
+def key_pending():
+    return not _key_loaded
+
+
+def key() -> str | None:
+    global _key_loaded, _cached_key
+    with _key_lock:
+        if not _key_loaded:
+            try:
+                import keyring
+
+                _cached_key = keyring.get_password(SERVICE, ACCOUNT)
+            except Exception:
+                return None
+            _key_loaded = True
+        return _cached_key
 
 
 def set_key(value: str | None) -> None:
+    global _key_loaded, _cached_key
     import keyring
 
-    if value:
-        keyring.set_password(SERVICE, ACCOUNT, value)
-    else:
-        try:
-            keyring.delete_password(SERVICE, ACCOUNT)
-        except keyring.errors.PasswordDeleteError:
-            pass
+    with _key_lock:
+        if value:
+            keyring.set_password(SERVICE, ACCOUNT, value)
+        else:
+            try:
+                keyring.delete_password(SERVICE, ACCOUNT)
+            except keyring.errors.PasswordDeleteError:
+                pass
+        _cached_key, _key_loaded = value, True
 
 
 def proxy_url() -> str:

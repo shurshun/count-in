@@ -217,7 +217,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
                 while len(loops) > 3 or sum(row[1].nbytes * (1 + len(row[2])) for row in loops.values()) > STARTER_CACHE_LIMIT:
                     loops.pop(next(iter(loops)))
     job.check_cancel()
-    out, click, offset, clipped = rd.preview_mix(song, sr, win)
+    out, click, offset, clipped = rd.preview_mix(song, sr, win, lazy=True)
 
     # Stems play at the output positions of the song samples they came from.
     a = int(round(offset * sr))

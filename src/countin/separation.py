@@ -35,14 +35,19 @@ def pref_bool(key: str, default: bool) -> bool:
 def cloud_key() -> bool:
     from .core import cloud
 
-    return bool(cloud.key())
+    return bool(cloud.known_key())
 
 
 def cloud_on() -> bool:
     """Cloud separation is switched on and a key is stored."""
     from .core import cloud
 
-    return pref_bool(CLOUD_KEY, False) and bool(cloud.key())
+    if not pref_bool(CLOUD_KEY, False):
+        return False
+    if threading.current_thread() is threading.main_thread():
+        # While the initial read is pending, defer the choice to the separation worker.
+        return cloud.key_pending() or bool(cloud.known_key())
+    return bool(cloud.key())
 
 
 def cloud_overlap() -> int:

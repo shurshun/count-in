@@ -13,7 +13,8 @@ class Metrics:
         self.enabled = enabled
         self.events = deque(maxlen=32)
         self.last = self.play = None
-        self.frame = self.gaps = 0
+        self.frame = self.gaps = self.underruns = 0
+        self.frames = deque(maxlen=600)
         self.start = time.monotonic(), time.process_time()
 
     def record(self, name, start=None):
@@ -25,15 +26,24 @@ class Metrics:
         if self.enabled:
             if self.last:
                 gap = now - self.last
+                self.frames.append(gap)
                 self.frame = max(self.frame, gap)
                 self.gaps += gap > .05
             self.last = now
 
-    def report(self):
+    def summary(self, live_dry=0):
         elapsed = max(.001, time.monotonic() - self.start[0])
         cpu = (time.process_time() - self.start[1]) * 100 / elapsed
         return (f"CPU {cpu:.0f}% (1 core=100%), peak RSS {_peak()} MiB, "
-                f"tick max {1000 * self.frame:.0f}ms, >50ms {self.gaps}\n" + ", ".join(tuple(self.events)))
+                f"underruns {self.underruns + live_dry}\n"
+                f"UI p95 {1000 * self._p95():.1f}ms, max {1000 * self.frame:.0f}ms, >50ms {self.gaps}")
+
+    def _p95(self):
+        frames = sorted(self.frames)
+        return frames[(len(frames) * 95 - 1) // 100] if frames else 0.
+
+    def report(self):
+        return self.summary() + "\n" + ", ".join(tuple(self.events))
 
 
 def _peak():

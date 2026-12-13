@@ -3,14 +3,14 @@ from bisect import bisect_right
 from .core.zones import bounds
 
 import numpy as np
-from PySide6.QtCore import QLineF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog, QDial, QLabel, QPushButton, QToolTip, QVBoxLayout, QWidget, QSizePolicy
 
 from .core.practice import chord_label
 from .core.render import meter_shape
 from .i18n import _
-from .theme import accent_color
+from .theme import accent_color, is_dark
 
 
 def art_color(image):
@@ -250,6 +250,75 @@ class Pulse(QWidget):
             p.setBrush(lit if i == beat else QColor(126, 149, 171, 95))
             x = self.width()/2 + (i - (count - 1)/2) * step
             p.drawEllipse(QRectF(x - size/2, (self.height() - size)/2, size, size))
+        p.end()
+
+
+def _transport_ink(before):
+    if is_dark(QApplication.instance()):
+        return QColor("#80c6ff" if before else "#86dcc3")
+    return QColor("#146abc" if before else "#08785e")
+
+
+class TransportTime(QLabel):
+    """Keep plain clock text for the rehearsal window and accessible readers."""
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        whole, _, fraction = text[1:].rstrip().partition(".")
+        size = self.fontInfo().pixelSize()
+        if getattr(self, "_clock_size", None) != size:
+            self._clock_size = size
+            self._main = QApplication.font()
+            self._main.setFeature(QFont.Tag("tnum"), 1)
+            self._main.setPixelSize(round(size * 1.3))
+            self._main.setWeight(QFont.DemiBold)
+            self._small = QFont(self._main)
+            self._small.setPixelSize(round(size * .94))
+            self._small.setWeight(QFont.Medium)
+            metrics = QFontMetricsF(self._main)
+            self._baseline = metrics.capHeight() / 2
+            self._seconds = metrics.horizontalAdvance("0:00")
+            self._cell = metrics.horizontalAdvance("0")
+            self._tail = QFontMetricsF(self._small).horizontalAdvance(".00")
+        p = QPainter(self)
+        y = (self.height() / 2) + self._baseline
+        x = (self.width() + self._cell - self._seconds - self._tail) / 2
+        p.setFont(self._main)
+        if text.startswith("−"):
+            p.setPen(_transport_ink(True))
+            p.drawText(QPointF(x - self._cell * 1.12, y), "−")
+        ink = self.palette().windowText().color()
+        p.setPen(ink)
+        p.drawText(QPointF(x - (len(whole) - 4) * self._cell, y), whole)
+        p.setFont(self._small)
+        ink.setAlpha(183)
+        p.setPen(ink)
+        p.drawText(QPointF(x + self._seconds, y), "." + fraction)
+        p.end()
+
+
+class TransportPulse(Pulse):
+    """One segment per beat, independent of the audible metronome."""
+
+    def __init__(self):
+        super().__init__()
+        self.state = (4, -1, False)
+        self.setFixedHeight(4)
+
+    def paintEvent(self, event):
+        count, beat, before = self.state
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        step = self.width() / max(1, count)
+        gap = min(self.height() * .8, step * .25) if count > 1 else 0
+        width = step - gap + gap / max(1, count)
+        radius = min(width, self.height()) / 2
+        for i in range(count):
+            p.setBrush(_transport_ink(before) if i == beat else QColor(126, 149, 171, 85))
+            p.drawRoundedRect(QRectF(i * (width + gap), 0, width, self.height()), radius, radius)
         p.end()
 
 

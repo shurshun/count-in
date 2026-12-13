@@ -16,7 +16,9 @@ log = logging.getLogger(__name__)
 def entry(source_key, settings, cached, memo, check_cancel):
     # Cloud and local separations of the same file can have different audio.
     identity, digest = memo.get("stem_digest", (None, ""))
-    if cached is not None and identity is not cached:
+    if cached is not None and isinstance(cached[1], stemcache.CachedParts):
+        digest = cached[1].generation
+    elif cached is not None and identity is not cached:
         sha = hashlib.sha256()
         for name, audio in sorted(cached[1].items()):
             sha.update(name.encode())

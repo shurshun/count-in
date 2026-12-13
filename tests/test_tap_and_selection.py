@@ -231,6 +231,60 @@ def test_wave_right_click_keeps_existing_selection_and_pauses_until_an_action(wa
     assert len(wave.zones) == 1
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_remove_whole_guitar_pro_import(wave_window, tmp_path, monkeypatch, legacy):
+    w = wave_window
+    t = w.current
+    t.key = "gp-test"
+    t.proposed = list(t.sections)
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    manual = (3., "My cue")
+    imported = [(1., "Intro"), (12., "Verse")]
+    original = tempo.Section(0., 114., "3/4", .25, fixed=True, meter_known=True)
+    saved = dict(bpm=144., t0=1., bpm_manual=True, fill=False, loop=[2., 8.],
+                 markers=sorted([manual, *imported]), parts={"guitar": -7},
+                 zones=[dict(first=1, last=2, start=3., end=5., manual=True)])
+    if not legacy:
+        saved["guitar_import"] = dict(first=.25, bpm_manual=True, sections=[vars(original)], markers=imported)
+    songs.save(t.key, saved)
+    w._restore_song(t)
+    w._regrid()
+    w.undo_base = before = w._edit_state()
+    assert w.remove_gp_a.isEnabled()
+
+    def respond(dialog):
+        assert not dialog.findChildren(gui.QListWidget)
+        buttons = dialog.findChildren(gui.QPushButton)
+        assert len(buttons) == 2
+        cancel = next(b for b in buttons if b.isDefault())
+        assert cancel.text() == gui._("Отмена")
+        button = cancel if cancelling else next(b for b in buttons if b != cancel)
+        QTimer.singleShot(0, button.click)
+        return dialog.exec()
+
+    monkeypatch.setattr(gui, "run_dialog", respond)
+    cancelling = True
+    w.remove_gp_a.trigger()
+    assert w._edit_state() == before
+    cancelling = False
+    w.remove_gp_b.click()
+    assert t.guitar_import is None and not w.remove_gp_a.isEnabled()
+    assert t.markers == w.wave.markers == ([] if legacy else [manual])
+    assert t.sections == (t.proposed if legacy else [original])
+    assert t.t0 == (t.analysis.first_downbeat if legacy else .25)
+    assert t.bpm_manual == (not legacy)
+    assert w.loop == (2., 8.) and w.parts["guitar"].value() == -7
+    assert [(z.start, z.end) for z in t.zones] == [(3., 5.)]
+    w._undo()
+    assert w._edit_state() == before and w.remove_gp_a.isEnabled()
+    w._undo(redo=True)
+    w._save_song()
+    w._restore_song(t)
+    w._regrid()
+    assert not w.remove_gp_a.isEnabled()
+    assert t.markers == ([] if legacy else [manual])
+
+
 def test_editor_can_undo_loop_removal_and_reset_mix_on_close(wave_window):
     w = wave_window
     w.loop, w.loop_rate, w.loop_on = (4., 8.), .8, False
@@ -808,6 +862,32 @@ def test_transport_clock_reserves_sign_and_fixed_digits(wave_window):
         assert len(set(widths)) == 1
 
 
+def test_transport_pulse_follows_meter_without_metronome(wave_window):
+    w = wave_window
+    w.count_enabled.setChecked(True)
+    w.click_all.setChecked(False)
+    w.current.sections = [tempo.Section(0., 120., "4/4", 0.), tempo.Section(2., 90., "6/8", 2., fixed=True)]
+    w._regrid()
+    for t, expected in [
+        (-4. - .9 / w.sr, (4, 0, True)), (-.1 / w.sr, (4, 3, True)),
+        (-1.99, (4, 0, True)), (-.1, (4, 3, True)), (0., (4, 0, False)),
+        (1.99, (4, 3, False)), (2., (6, 0, False)), (2.25, (6, 1, False)),
+        (3.3, (6, 5, False)), (3.34, (6, 0, False)),
+    ]:
+        w.wave.cursor_t = t
+        w._nav_changed()
+        assert w.lcd_pulse.state == expected
+        assert w.pulse.state[1] == -1
+    w.wave.cursor_t = w.current.duration
+    w._nav_changed()
+    assert w.lcd_pulse.state[1:] == (-1, False)
+    assert w.lcd_bar.text() == "—"
+    w.count_enabled.setChecked(False)
+    w.wave.cursor_t = -.1
+    w._nav_changed()
+    assert w.lcd_pulse.state[1:] == (-1, False)
+
+
 def test_switches_keep_controls_and_wave_in_place(wave_window):
     w = wave_window
     w.setStyleSheet(gui.style_sheet(QApplication.instance()))
@@ -820,7 +900,7 @@ def test_switches_keep_controls_and_wave_in_place(wave_window):
     w._refresh()
 
     def geometry():
-        controls = (w.wave, w.wave.overview, w.play_b, w.lcd_time, w.lcd_bar, w.speed_spin, w.console,
+        controls = (w.wave, w.wave.overview, w.play_b, w.lcd_time, w.lcd_bar, w.lcd_pulse, w.speed_spin, w.console,
                     w.count_strip, w.bpm_spin, w.volume, w.click_voice, w.click_db, w.threshold, *switches)
         return [(widget.mapTo(w, QPoint()), widget.size()) for widget in controls], w.wave.overview._span()
 

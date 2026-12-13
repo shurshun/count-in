@@ -45,6 +45,7 @@ class Track:
     cut_fade_ms: float = 5.0
     saved_loops: tuple[timeline.Loop, ...] = ()
     guitar_import: GuitarProImport | None = None
+    legacy_guitar_import: bool = False  # older song files did not record marker ownership
 
 
 COUNT_VOICE_DEFAULT = "hihat"

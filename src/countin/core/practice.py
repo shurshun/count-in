@@ -111,10 +111,45 @@ def stem_peaks(job, stems):
     return result
 
 
-def analyze(job, kind, source, sr):
+def _decode(kind, value, frames, sr):
+    if kind == "colour":
+        hop = max(1, round(.04 * sr))
+        colours = np.frombuffer(bytes.fromhex(value), dtype=np.uint8)
+        return colours.reshape((frames + hop - 1) // hop, 3)
+    if kind == "tuning":
+        if value is None or type(value) is int and 33 <= value <= 40:
+            return value
+    elif isinstance(value, list):
+        labels = [(float(t), key) for t, key in value]
+        if (all(0 <= t <= frames / sr and (k is None or type(k) is int and 0 <= k < 36) for t, k in labels)
+                and all(a[0] < b[0] for a, b in zip(labels, labels[1:]))):
+            return labels
+    raise ValueError("invalid practice data")
+
+
+def analyze(job, kind, source, sr, key=None):
     if kind == "stems":
         return kind, stem_peaks(job, source)
-    return kind, {"colour": bands, "chords": chords, "tuning": guitar_floor}[kind](job, source, sr)
+    from . import songs
+    import hashlib
+    import json
+
+    if key:
+        token = hashlib.sha256(repr((key, sr, len(source))).encode()).hexdigest()
+        path = songs._analysis_path(f"practice-v1-{kind}-{token}")
+        job.check_cancel()
+        try:
+            return kind, _decode(kind, json.loads(path.read_text("utf-8")), len(source), sr)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            pass
+    result = {"colour": bands, "chords": chords, "tuning": guitar_floor}[kind](job, source, sr)
+    if key:
+        job.check_cancel()
+        try:
+            songs._write(path, result.tobytes().hex() if kind == "colour" else result)
+        except OSError:
+            pass  # Caching is optional on read-only or full volumes.
+    return kind, result
 
 
 def chord_label(key, semis=0):

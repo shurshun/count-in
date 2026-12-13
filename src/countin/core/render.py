@@ -255,10 +255,32 @@ class ClickBus:
         return out
 
 
-def preview_mix(song, sr, clicks):
+class Preroll:
+    """A long playback buffer with implicit leading silence, read in callback-sized slices."""
+
+    def __init__(self, song, pad):
+        self.song, self.pad = song, pad
+        self.shape = (len(song) + pad, song.shape[1])
+
+    def __len__(self):
+        return self.shape[0]
+
+    def block(self, start, end):
+        if start >= self.pad:
+            return self.song[start - self.pad:end - self.pad].copy()
+        out = np.zeros((end - start, self.shape[1]), self.song.dtype)
+        if end > self.pad:
+            out[self.pad - start:] = self.song[:end - self.pad]
+        return out
+
+
+def preview_mix(song, sr, clicks, *, lazy=False):
     """The base stays dry. Only a negative count-in needs a padded copy."""
     pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
-    base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
+    if lazy and pad and song.nbytes >= 16 * 1024**2:
+        base = Preroll(song, pad)
+    else:
+        base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
     bus = ClickBus(((c, round(c.time * sr) + pad) for c in clicks), sr)
     return base, bus, pad / sr, 0
 
@@ -370,6 +392,35 @@ def _stretch_storage(parts, speed, check_cancel, urgent):
     return storage, spans
 
 
+def _dsp_budget(limited, urgent):
+    """Reserve capacity for audio/UI. Constrain the number of live processes on small machines."""
+    import os
+
+    cores = os.cpu_count() or 2
+    workers = min(3 if urgent else 6, max(1, cores - 1))
+    budget = 384
+    if limited:
+        workers = min(workers, 1 if cores <= 4 else 2)
+    try:
+        if sys.platform == "win32":
+            import ctypes as c
+
+            class MemoryStatus(c.Structure):
+                _fields_ = [("length", c.c_uint32), ("load", c.c_uint32), ("total", c.c_uint64),
+                            ("available", c.c_uint64), ("rest", c.c_uint64 * 5)]
+
+            status = MemoryStatus()
+            status.length = c.sizeof(status)
+            if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(status)):
+                budget = min(budget, status.available // (4 * 1024**2))
+                workers = min(workers, max(1, status.available // (768 * 1024**2)))
+        elif os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 8 * 1024**3:
+            workers, budget = min(workers, 2), 192
+    except (OSError, AttributeError, ValueError):
+        pass
+    return workers, max(1, budget) * 1024**2
+
+
 def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0, *,
                  check_cancel=None, urgent=False) -> list[np.ndarray]:
     """stretch() in a pool of processes, several signals in parallel. Signalsmith holds the GIL for about 2 s per
@@ -378,14 +429,14 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
     if (speed == 1.0 and not semis) or not parts:
         return list(parts)
     import multiprocessing as mp
-    import os
     from concurrent.futures import ProcessPoolExecutor, wait
     from concurrent.futures.process import BrokenProcessPool
 
     # Bound simultaneous source, shared and result copies without slicing a continuous DSP stream.
     limited = _limited_dsp.get()
     per_part = max(1, int(parts[0].nbytes * (1 + 1 / speed)))
-    group = min(2 if limited else 6, max(1, (384 * 1024**2) // per_part))
+    workers, budget = _dsp_budget(limited, urgent)
+    group = min(workers, max(1, budget // per_part))
     if len(parts) > group:
         return [y for i in range(0, len(parts), group)
                 for y in stretch_many(parts[i:i + group], sr, speed, semis,
@@ -400,7 +451,6 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
                 import atexit
 
                 # Cursor renders can run while an obsolete full-song DSP call is finishing.
-                workers = min(3 if urgent else 6, os.cpu_count() or 2)
                 pool = _stretch_pools[urgent] = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"))
                 atexit.register(pool.shutdown, wait=False, cancel_futures=True)
         if check_cancel and sys.platform in ("darwin", "win32"):

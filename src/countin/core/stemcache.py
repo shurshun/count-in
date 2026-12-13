@@ -53,6 +53,11 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
     return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
 
 
+class CachedParts(dict):
+    """Immutable-by-convention decoded files, with a generation for derived caches."""
+    generation: str
+
+
 def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
@@ -64,15 +69,25 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
     def decode(path):
         return sf.read(path, dtype="float32", always_2d=True)[0]
 
-    if parallel:
-        with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL
+    def generation():
+        return [(s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino) for s in map(Path.stat, files)]
+
+    before = generation()
+    cores = os.cpu_count() or 1
+    workers = min(len(files), cores if parallel else (2 if cores >= 4 else 1))
+    if workers > 1:
+        with ThreadPoolExecutor(workers) as ex:  # the FLAC decoder releases the GIL
             ys = list(ex.map(decode, files))
     else:
         ys = list(map(decode, files))
     if any(len(y) != length for y in ys):
         return None
     os.utime(d)  # recently used: pruned last
-    return dict(zip(names, ys))
+    if before != generation():
+        return None
+    parts = CachedParts(zip(names, ys))
+    parts.generation = hashlib.sha256(repr((k, names, before)).encode()).hexdigest()
+    return parts
 
 
 def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, bytes] | None = None,
