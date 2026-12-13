@@ -7,6 +7,7 @@ the cache passes LIMIT.
 
 import hashlib
 import os
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -51,6 +52,25 @@ def source_keys(song: Path, check_cancel) -> tuple[str, str]:
     return song_digest.hexdigest()[:32], stem_digest.hexdigest()[:32]
 
 
+def pcm_digest(parts, check_cancel=None):
+    """Same identity before and after a lossless cache round trip."""
+    sha = hashlib.sha256()
+    for name, audio in sorted(parts.items()):
+        sha.update(name.encode())
+        for start in range(0, len(audio), 262144):
+            if check_cancel:
+                check_cancel()
+            # FLAC has no signed zero. Canonicalize it without changing the live mix.
+            block = np.add(audio[start:start + 262144], np.float32(0), order="C")
+            sha.update(memoryview(block).cast("B"))
+    return sha.hexdigest()
+
+
+class CachedParts(dict):
+    """Immutable-by-convention decoded files, with a generation for derived caches."""
+    generation: str
+
+
 def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) -> dict[str, np.ndarray] | None:
     """The cached stems, or None when any is missing or does not match the song's length."""
     from concurrent.futures import ThreadPoolExecutor
@@ -62,15 +82,41 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
     def decode(path):
         return sf.read(path, dtype="float32", always_2d=True)[0]
 
-    if parallel:
-        with ThreadPoolExecutor(len(files)) as ex:  # the FLAC decoder releases the GIL
+    def generation():
+        return [(s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino) for s in map(Path.stat, files)]
+
+    before = generation()
+    cores = os.cpu_count() or 1
+    workers = min(len(files), cores if parallel else (2 if cores >= 4 else 1))
+    if workers > 1:
+        with ThreadPoolExecutor(workers) as ex:  # the FLAC decoder releases the GIL
             ys = list(ex.map(decode, files))
     else:
         ys = list(map(decode, files))
     if any(len(y) != length for y in ys):
         return None
     os.utime(d)  # recently used: pruned last
-    return dict(zip(names, ys))
+    if before != generation():
+        return None
+    parts = CachedParts(zip(names, ys))
+    # The file signature invalidates the memo, while identical PCM shares derived audio.
+    signature = hashlib.sha256(repr((k, names, before)).encode()).hexdigest()
+    manifest = d / "pcm.json"
+    try:
+        digest = json.loads(manifest.read_text("utf-8"))[signature]
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError
+        bytes.fromhex(digest)
+    except (OSError, ValueError, TypeError, KeyError):
+        digest = pcm_digest(parts)
+        try:
+            from . import songs
+            if before == generation():
+                songs._write(manifest, {signature: digest})
+        except OSError:
+            pass
+    parts.generation = digest
+    return parts
 
 
 def save(k: str, stems: dict[str, np.ndarray], sr: int, *, check_cancel=None) -> None:
@@ -84,7 +130,11 @@ def save(k: str, stems: dict[str, np.ndarray], sr: int, *, check_cancel=None) ->
             if check_cancel is not None:
                 check_cancel()
             path = part / f"{name}.flac"
-            sf.write(path, np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
+            with sf.SoundFile(path, "w", sr, y.shape[1], subtype="PCM_16") as stream:
+                for start in range(0, len(y), 262144):
+                    if check_cancel:
+                        check_cancel()
+                    stream.write(np.clip(y[start:start + 262144], -1.0, 1.0))
         shutil.rmtree(d, ignore_errors=True)
         part.rename(d)
     finally:

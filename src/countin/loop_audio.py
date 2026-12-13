@@ -39,6 +39,8 @@ def count_pattern(s: Settings, entry: float, period: float, meter: str) -> list[
 
 def count_clicks(t: Track, s: Settings) -> list[rd.Click]:
     period = 60.0 / t.bpm
+    if not s.count_enabled:
+        return []
     clicks = count_pattern(s, t.t0, period, s.meter)
     pickup = t.sections[0].pickup_start if t.sections else None
     if pickup is None and t.analysis and abs(t.t0 - t.analysis.first_downbeat) < 0.001:
@@ -57,6 +59,8 @@ def pause_count(t: Track, s: Settings, start: float, end: float, clock: timeline
     meter, period = (section.meter, section.period) if section else (s.meter, 60.0 / t.bpm)
     if clock:
         period /= clock.rate_at(entry)
+    if s.fill_bars:
+        s = replace(s, bars=s.fill_bars)
     return [c for c in count_pattern(s, b, period, meter) if a - 1e-8 <= c.time < b]
 
 
@@ -77,17 +81,20 @@ def song_clicks_for(t: Track, s: Settings, clock: timeline.Timeline | None = Non
                                       10 ** (s.click_db / 20))
     song_clicks = [replace(c, lane="metronome") for c in song_clicks]
     spans, fills = [], []
+    fill_gain = 10 ** (s.fill_db / 20)
     for zone in t.zones or []:
-        if not (s.fill or zone.count_in):
+        count_in = zone.count_in if s.fill_bars is None else bool(s.fill_bars) and s.fill
+        if not (s.fill or count_in):
             continue
         a, b = zn.bounds(t.bars, zone)
-        count = pause_count(t, s, a, b, clock) if zone.count_in else []
+        count = pause_count(t, s, a, b, clock) if count_in else []
         if clock:
             a, b = clock.output_at(a), clock.output_at(b)
         start_count = min((c.time for c in count), default=b)
         if s.fill:
             hats = place(zn.zone_clicks(t.bars, [zone], t.t0, t.bar_db, s.fill_build))
-            fills.extend(replace(c, lane="pause") for c in hats if not count or c.time < start_count - 1e-8)
+            fills.extend(replace(c, lane="pause", voice=s.fill_voice, gain=c.gain * fill_gain)
+                         for c in hats if not count or c.time < start_count - 1e-8)
             spans.append((a, b))
         elif count:
             spans.append((start_count, b))

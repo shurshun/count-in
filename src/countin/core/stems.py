@@ -141,13 +141,23 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
     return stems
 
 
-def attenuate(pcm: np.ndarray, stems: dict[str, np.ndarray], levels: dict[str, float]) -> np.ndarray:
+def balanced(gain, pan, channels):
+    """Stereo balance, centre is unity. Keep mono and multichannel files intact."""
+    if not pan or channels != 2:
+        return gain
+    return np.array((gain * (1 - max(0, pan) / 100), gain * (1 + min(0, pan) / 100)), np.float32)
+
+
+def attenuate(pcm: np.ndarray, stems: dict[str, np.ndarray], levels: dict[str, float], pans=None) -> np.ndarray:
     """Original minus the removed share of each stem in levels (name -> dB, -inf removes it).
 
     Subtracting from the original keeps the other instruments as they were, instead of re-summing stems with their artifacts.
     """
     out = pcm.astype(np.float32, copy=True)
-    for name, db in levels.items():
+    pans = pans or {}
+    for name in dict.fromkeys((*levels, *pans)):
+        db = levels.get(name, 0.)
         keep = 0.0 if db == float("-inf") else 10 ** (db / 20)
+        keep = balanced(keep, pans.get(name), out.shape[1])
         out -= (1 - keep) * stems[name]
     return out

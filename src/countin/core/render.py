@@ -15,6 +15,7 @@ import soundfile as sf
 import soxr
 
 from .io import resource
+from .stems import balanced
 
 # Meter -> (beats per bar as the detector counts them, clicks per beat).
 # 6/8 counts six eighths over two dotted-quarter beats.
@@ -235,14 +236,18 @@ class ClickBus:
             events.sort(key=lambda pair: pair[0])
             self.lanes.append((events, [at for at, hit in events], max(len(hit) for at, hit in events)))
 
-    def mix(self, out, start):
+    def mix(self, out, start, gain=1.):
         end = start + len(out)
+        peak = 0.
         for events, offsets, tail in self.lanes:
             for i in range(bisect_left(offsets, start - tail + 1), bisect_left(offsets, end)):
                 at, hit = events[i]
                 lo, hi = max(at, start), min(at + len(hit), end)
                 if lo < hi:
-                    out[lo-start:hi-start] += hit[lo-at:hi-at, None]
+                    samples = hit[lo-at:hi-at]
+                    out[lo-start:hi-start] += samples[:, None] * gain
+                    peak = max(peak, float(samples.max()), -float(samples.min()))
+        return peak
 
     def render(self, frames):
         out = np.zeros((frames, 1), np.float32)
@@ -250,10 +255,32 @@ class ClickBus:
         return out
 
 
-def preview_mix(song, sr, clicks):
+class Preroll:
+    """A long playback buffer with implicit leading silence, read in callback-sized slices."""
+
+    def __init__(self, song, pad):
+        self.song, self.pad = song, pad
+        self.shape = (len(song) + pad, song.shape[1])
+
+    def __len__(self):
+        return self.shape[0]
+
+    def block(self, start, end):
+        if start >= self.pad:
+            return self.song[start - self.pad:end - self.pad].copy()
+        out = np.zeros((end - start, self.shape[1]), self.song.dtype)
+        if end > self.pad:
+            out[self.pad - start:] = self.song[:end - self.pad]
+        return out
+
+
+def preview_mix(song, sr, clicks, *, lazy=False):
     """The base stays dry. Only a negative count-in needs a padded copy."""
     pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
-    base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
+    if lazy and pad and song.nbytes >= 16 * 1024**2:
+        base = Preroll(song, pad)
+    else:
+        base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
     bus = ClickBus(((c, round(c.time * sr) + pad) for c in clicks), sr)
     return base, bus, pad / sr, 0
 
@@ -365,22 +392,90 @@ def _stretch_storage(parts, speed, check_cancel, urgent):
     return storage, spans
 
 
+def _dsp_budget(limited, urgent):
+    """Reserve capacity for audio/UI. Constrain the number of live processes on small machines."""
+    import os
+
+    cores = os.cpu_count() or 2
+    workers = min(3 if urgent else 6, max(1, cores - 1))
+    budget = 384
+    if limited:
+        workers = min(workers, 1 if cores <= 4 else 2)
+    try:
+        if sys.platform == "win32":
+            import ctypes as c
+
+            class MemoryStatus(c.Structure):
+                _fields_ = [("length", c.c_uint32), ("load", c.c_uint32), ("total", c.c_uint64),
+                            ("available", c.c_uint64), ("rest", c.c_uint64 * 5)]
+
+            status = MemoryStatus()
+            status.length = c.sizeof(status)
+            if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(status)):
+                budget = min(budget, status.available // (4 * 1024**2))
+                workers = min(workers, max(1, status.available // (768 * 1024**2)))
+        elif (sys.platform == "darwin" and cores >= 8 and
+              os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >= 16 * 1024**3):
+            budget = 512
+        elif os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 8 * 1024**3:
+            workers, budget = min(workers, 2), 192
+    except (OSError, AttributeError, ValueError):
+        pass
+    return workers, max(1, budget) * 1024**2
+
+
+def _stretch_windows(data, sr, speed, semis, check_cancel, urgent, capacity):
+    """Bound native scratch space when even one signal exceeds the DSP budget."""
+    # The binding pads each call. Discard the padding region and blend the two
+    # valid interiors, using absolute sample positions to avoid cumulative drift.
+    guard = round(.5 * sr)
+    blend = round(.04 * sr / speed)
+    step = max(2 * sr, capacity - 3 * guard)
+    frames = round(len(data) / speed)
+    result = np.empty((frames, data.shape[1]), np.float32)
+    for start in range(0, len(data), step):
+        if check_cancel:
+            check_cancel()
+        end = min(start + step, len(data))
+        left = max(0, start - guard)
+        right = min(len(data), end + guard)
+        first, last = round(start / speed), round(end / speed)
+        n = min(blend, last - first) if start else 0
+        extra = min(blend, frames - last)
+        piece, = stretch_many([data[left:right]], sr, speed, semis, check_cancel=check_cancel,
+                              urgent=urgent, _windowed=True)
+        offset = first - round(left / speed)
+        piece = piece[offset:offset + last - first + extra]
+        if len(piece) < last - first + extra:
+            piece = np.pad(piece, ((0, last - first + extra - len(piece)), (0, 0)))
+        if n:
+            fade = np.linspace(0, 1, n, dtype=np.float32)[:, None]
+            result[first:first + n] *= 1 - fade
+            result[first:first + n] += piece[:n] * fade
+        result[first + n:last + extra] = piece[n:]
+        del piece
+    return result
+
+
 def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0, *,
-                 check_cancel=None, urgent=False) -> list[np.ndarray]:
+                 check_cancel=None, urgent=False, _windowed=False) -> list[np.ndarray]:
     """stretch() in a pool of processes, several signals in parallel. Signalsmith holds the GIL for about 2 s per
     part of a whole song, which froze the window when it ran in the app's process. The pool starts on first use
     and stays."""
     if (speed == 1.0 and not semis) or not parts:
         return list(parts)
     import multiprocessing as mp
-    import os
     from concurrent.futures import ProcessPoolExecutor, wait
     from concurrent.futures.process import BrokenProcessPool
 
-    # Bound simultaneous source, shared and result copies without slicing a continuous DSP stream.
+    # Keep a continuous DSP stream whenever a single channel fits the budget.
     limited = _limited_dsp.get()
     per_part = max(1, int(parts[0].nbytes * (1 + 1 / speed)))
-    group = min(2 if limited else 6, max(1, (384 * 1024**2) // per_part))
+    workers, budget = _dsp_budget(limited, urgent)
+    if limited and per_part > budget and not _windowed:
+        capacity = int(len(parts[0]) * budget / per_part)
+        return [_stretch_windows(x, sr, speed, semis, check_cancel, urgent, capacity) for x in parts]
+    group = min(workers, max(1, budget // per_part))
     if len(parts) > group:
         return [y for i in range(0, len(parts), group)
                 for y in stretch_many(parts[i:i + group], sr, speed, semis,
@@ -395,7 +490,6 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
                 import atexit
 
                 # Cursor renders can run while an obsolete full-song DSP call is finishing.
-                workers = min(3 if urgent else 6, os.cpu_count() or 2)
                 pool = _stretch_pools[urgent] = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"))
                 atexit.register(pool.shutdown, wait=False, cancel_futures=True)
         if check_cancel and sys.platform in ("darwin", "win32"):
@@ -449,7 +543,8 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
 
 def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
            pre_roll: str = "keep", volume_db: float = 0.0,
-           samples: tuple[np.ndarray, np.ndarray] | None = None, speed: float = 1.0, semis: float = 0.0) -> Rendered:
+           samples: tuple[np.ndarray, np.ndarray] | None = None, speed: float = 1.0, semis: float = 0.0,
+           click_pan: int = 0) -> Rendered:
     """Mix clicks into the song. Audio before the downbeat stays and gets the clicks on top.
 
     trim cuts leading silence first, never past the downbeat.
@@ -477,20 +572,24 @@ def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
     g = 10 ** (volume_db / 20)
     clipped = 0
     alone = np.zeros(len(out), dtype=np.float32)
+    balance = balanced(1., click_pan, out.shape[1])
     for c, s in zip(clicks, starts):
         pair = (hi, lo) if c.voice == "stick" else voice_samples(c.voice, sr)
         x = (pair[0] if c.accent else pair[1]) * (g * c.gain)
         end = min(len(out), s + len(x))
-        x = x[: end - s, None]
+        mono = x[:end - s]
+        x = mono[:, None] * balance
         y = out[s:end]
-        over = np.abs(y + x) > CEILING
+        over = (np.abs(y + x) > CEILING) & (x != 0)
+        scale = 1.
         if over.any():
             room = np.where(np.sign(y) == np.sign(x), CEILING - np.abs(y), CEILING + np.abs(y))
             k = np.clip(room[over] / np.abs(np.broadcast_to(x, y.shape)[over]), 0.0, 1.0).min()
-            x = x * max(k, 10 ** (-LIMIT_DB / 20))
+            scale = max(k, 10 ** (-LIMIT_DB / 20))
+            x = x * scale
         before = np.abs(y) > 1.0
         y += x
-        alone[s:end] += x[:, 0]
+        alone[s:end] += mono * scale
         clipped += int(np.sum((np.abs(y) > 1.0) & ~before))
     return Rendered(out, (pad - cut / speed) / sr, starts, clipped, alone)
 

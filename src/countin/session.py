@@ -45,6 +45,7 @@ class Track:
     cut_fade_ms: float = 5.0
     saved_loops: tuple[timeline.Loop, ...] = ()
     guitar_import: GuitarProImport | None = None
+    legacy_guitar_import: bool = False  # older song files did not record marker ownership
 
 
 COUNT_VOICE_DEFAULT = "hihat"
@@ -80,9 +81,17 @@ class Settings:
     training: tuple[float, float, int] | None = None
     suppress_lead: bool = False
     loop_span: tuple[float, float] | None = None
+    fill_voice: str = "hihat"
+    fill_db: float = 0.
+    count_enabled: bool = True
+    fill_bars: int | None = None  # None keeps individual count-in flags from older songs.
+
+    pans: dict[str, int] = field(default_factory=dict)
+    click_bus_db: float = 0.
+    click_pan: int = 0
 
 
 def preview_settings(s: Settings) -> Settings:
     """Remove export settings and live mixer controls from the playback render identity."""
-    return replace(s, levels={}, threshold=0., fmt=None, out_root=None, group=None,
+    return replace(s, levels={}, pans={}, click_bus_db=0., click_pan=0, threshold=0., fmt=None, out_root=None, group=None,
                    pre_roll="keep", split=False, normalize=False, suppress_lead=False)

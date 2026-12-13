@@ -8,6 +8,25 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.7", "2026-12-14", [
+        ("**Practice view.** See the cover, song details and key at a glance. The playback clock pulses with "
+         "the count-in. Use the View menu to choose the practice overlays.",
+         "**Экран репетиции.** Вверху видны обложка, сведения о записи и тональность. Во время отсчёта "
+         "индикатор рядом с таймером показывает доли. Дополнительные подсказки включаются в меню «Вид»."),
+        ("**Mixer.** Pan instruments and the click independently. Double-click a pan control to centre it. "
+         "Quiet tracks are hidden automatically and can be restored in the track selector.",
+         "**Микшер.** Настраивай баланс инструментов и клика по отдельности. Двойной щелчок возвращает "
+         "баланс в центр. Тихие дорожки скрываются автоматически. Их можно вернуть в списке дорожек."),
+        ("**Playback speed.** Choose a preset or enter a percentage. Count-In can start playing from a "
+         "prepared opening while it processes the full song. Previously prepared speeds are cached.",
+         "**Скорость.** Выбери готовое значение или введи процент вручную. Когда это возможно, воспроизведение "
+         "начинается с готового начала песни, пока программа обрабатывает запись целиком. Программа сохраняет "
+         "подготовленный звук для повторного использования."),
+        ("**Song settings.** Set defaults for new songs and keep individual settings for each recording. "
+         "Remove a Guitar Pro import in one step to restore the detected tempo grid.",
+         "**Настройки песни.** Задай значения по умолчанию для новых песен и сохраняй отдельные настройки "
+         "для каждой записи. Импорт Guitar Pro можно удалить целиком и вернуть автоматическую сетку темпа."),
+    ]),
     ("0.12.6", "2026-12-13", [
         ("**Short loops.** When you slow down a loop, Count-In processes the section with a little audio "
          "on either side. Returning to a recent speed can reuse the prepared audio.",

@@ -72,6 +72,7 @@ class AudioInfo:
     bitrate: int = 0  # bits per second as stored, 0 when unknown
     duration: float = 0.0
     tags: dict[str, str] = field(default_factory=dict)  # lowercase keys: artist, album, date, ...
+    cover_stream: int | None = None
 
     @property
     def lossless(self) -> bool:
@@ -84,15 +85,19 @@ class AudioInfo:
 
 
 def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
-    out = _run([tool("ffprobe"), "-v", "error", "-select_streams", "a:0",
-                "-show_entries", "stream=codec_name,sample_rate,channels,bits_per_raw_sample,sample_fmt,bit_rate"
+    out = _run([tool("ffprobe"), "-v", "error",
+                "-show_entries", "stream=index,codec_type,codec_name,sample_rate,channels,bits_per_raw_sample,sample_fmt,bit_rate"
+                ":stream_disposition=attached_pic"
                 ":format=bit_rate,duration:format_tags:stream_tags",
                 "-of", "json", str(Path(path).absolute())], check_cancel=check_cancel)
     data = json.loads(out)
     streams = data.get("streams") or []
-    if not streams:
+    s = next((st for st in streams if st.get("codec_type") == "audio"), None)
+    if s is None:
         raise RuntimeError(_("В файле нет аудиодорожки."))
-    s, f = streams[0], data.get("format", {})
+    f = data.get("format", {})
+    cover = next((st["index"] for st in streams if st.get("disposition", {}).get("attached_pic")
+                  and st.get("codec_name") in ("mjpeg", "png", "webp")), None)
 
     # FLAC and Ogg keep tags on the stream, mp3 and m4a on the container; keys vary in case.
     tags = {k.lower(): v for k, v in {**s.get("tags", {}), **f.get("tags", {})}.items()}
@@ -108,7 +113,18 @@ def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
         bitrate=int(s.get("bit_rate") or f.get("bit_rate") or 0),
         duration=float(f.get("duration") or 0),
         tags=tags,
+        cover_stream=cover,
     )
+
+
+def cover_bytes(path: Path, index: int, check_cancel) -> bytes:
+    """Read only the attached picture. The bundled ffmpeg has no image muxer."""
+    data = _run([tool("ffprobe"), "-v", "error", "-max_alloc", "16777216", "-select_streams", str(index),
+                 "-read_intervals", "%+#1", "-show_entries", "packet=data", "-show_data",
+                 "-of", "default=nw=1", str(path.absolute())], check_cancel=check_cancel)
+    # Each row is an offset, sixteen hexadecimal bytes and an ASCII preview.
+    return bytes.fromhex(b"".join(line[10:49] for line in data.splitlines()
+                                  if line[8:10] == b": ").decode("ascii"))
 
 
 def decode(path: str | Path, *, check_cancel=None) -> tuple[np.ndarray, AudioInfo]:

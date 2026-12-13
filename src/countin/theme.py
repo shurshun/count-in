@@ -4,9 +4,11 @@ from PySide6.QtWidgets import QApplication
 
 
 GREEN = QColor(48, 209, 88)
-
-
 ORANGE = QColor(255, 159, 10)
+ICE = QColor("#a3d9ff")
+GRAPHITE_LANE = QColor("#101e2e")
+MINT = QColor("#42d2a0")
+AMBER = QColor("#f9b858")
 
 
 def is_dark(app: QApplication) -> bool:
@@ -29,21 +31,21 @@ def contrast(a: QColor, b: QColor) -> float:
 
 
 def window_color(dark: bool) -> QColor:
-    return QColor("#1e1e20" if dark else "#f5f5f7")
+    return QColor("#101419" if dark else "#f5f5f7")
 
 
 def accent_color(app: QApplication) -> QColor:
-    """The system accent, as the system's own checkboxes draw it. An accent that blends into the window (white in
-    the light theme, near-black in the dark one) falls back to system blue."""
-    pal, dark = app.palette(), is_dark(app)
-    c = pal.color(QPalette.Accent)
-    if contrast(c, window_color(dark)) < 1.6:
-        c = QColor("#0a84ff" if dark else "#007aff")
+    """Graphite uses a fixed blue. Light mode follows the system accent when visible."""
+    if is_dark(app):
+        return QColor("#3585ff")
+    c = app.palette().color(QPalette.Accent)
+    if contrast(c, window_color(False)) < 1.6:
+        c = QColor("#007aff")
     return c
 
 
 def on_accent(app: QApplication) -> QColor:
-    """Text and icons on the accent: white, as the system draws them, unless the accent is too light for it
-    (a white, light grey or yellow accent), then near-black."""
+    if is_dark(app):
+        return QColor("#090e15")
     acc = accent_color(app)
     return QColor(255, 255, 255) if contrast(acc, QColor(255, 255, 255)) >= 3.0 else QColor(28, 28, 30)
