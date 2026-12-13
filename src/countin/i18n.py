@@ -9,6 +9,26 @@ LANGUAGES = {"system": "Как в системе", "en": "English", "ru": "Ру�
 _lang = "ru"
 
 EN = {
+    'Для анализа темпа нужно скачать {mb:.0f} МБ. Модели разделения понадобятся только при локальной обработке.': 'Tempo analysis requires a {mb:.0f} MB download. Separation models are only needed for local processing.',
+    'Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.': 'Local separation requires a {mb:.0f} MB download.',
+
+    'Подготовка': 'Preparing',
+    'Дорожки': 'Stems',
+
+    'Звук для воспроизведения': 'Playback audio',
+    'Анализ темпа': 'Tempo analysis',
+
+    'Снять M/S': 'Clear M/S',
+    'Скорость…': 'Speed…',
+    'Петля выключена': 'Loop off',
+    'Вырезано': 'Cut',
+    'Диагностика производительности': 'Performance diagnostics',
+    'Замеры за текущий сеанс попадут в отчёт об ошибке.': 'Include this session’s measurements in the bug report.',
+    'Масштаб после перезапуска': 'Scale after restart',
+    'Ввести уровень. Двойной щелчок по ползунку — 0 дБ.': 'Enter a level. Double-click the slider to reset to 0 dB.',
+
+    'Для локального разделения нужны модели.': 'Local separation requires model files.',
+
     'Импортировать темпотрек из Guitar Pro…': 'Import Tempo Track from Guitar Pro…',
     'Импорт Guitar Pro…': 'Import Guitar Pro…',
     'Вторая точка привязки': 'Use a second anchor',

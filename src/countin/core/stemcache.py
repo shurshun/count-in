@@ -73,16 +73,22 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
     return dict(zip(names, ys))
 
 
-def save(k: str, stems: dict[str, np.ndarray], sr: int) -> None:
+def save(k: str, stems: dict[str, np.ndarray], sr: int, *, check_cancel=None) -> None:
     """Writes the stems into a temporary folder and renames it, so a half-written entry never loads."""
     d = folder() / k
     part = d.with_name(d.name + ".part")
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir(parents=True)
-    for name, y in stems.items():
-        sf.write(part / f"{name}.flac", np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
-    shutil.rmtree(d, ignore_errors=True)
-    part.rename(d)
+    try:
+        for name, y in stems.items():
+            if check_cancel is not None:
+                check_cancel()
+            path = part / f"{name}.flac"
+            sf.write(path, np.clip(y, -1.0, 1.0), sr, subtype="PCM_16")
+        shutil.rmtree(d, ignore_errors=True)
+        part.rename(d)
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
     prune()
 
 
@@ -107,7 +113,7 @@ def size() -> tuple[int, int]:
     if not root.is_dir():
         return 0, 0
     songs = [e for e in root.iterdir() if e.is_dir()]
-    return sum(f.stat().st_size for e in songs for f in e.iterdir()), len(songs)
+    return sum(f.stat().st_size for e in songs for f in e.iterdir()), sum(not e.name.startswith("lead-") for e in songs)
 
 
 def clear() -> None:

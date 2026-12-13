@@ -89,7 +89,7 @@ def newer_dev_release(data: dict, current: str) -> Release | None:
         return None
 
     def order(value: str) -> tuple:
-        base, _, build = value.partition(".dev")
+        base, _, build = value.partition("+")[0].partition(".dev")
         return parse(base)[0], int(build) if build.isdecimal() else float("inf")
 
     latest = max(assets, key=order)

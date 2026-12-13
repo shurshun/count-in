@@ -1,0 +1,276 @@
+import logging
+import math
+import numpy as np
+from dataclasses import dataclass, replace
+from .core import render as rd, timeline
+from .i18n import _
+from .jobs import Job
+from .loop_audio import audible_edits, clicks_for, edited_clicks
+from .separation import _covers, _stems
+from .session import Settings, Track
+
+log = logging.getLogger("countin")
+
+
+PREVIEW_AFTER = 10.0  # seconds of song after the downbeat while the excerpt gets separated on its own
+
+
+PREVIEW_FROM = 30.0  # seconds played from a point in that case
+
+
+STARTER_CACHE_LIMIT = 128 * 1024**2
+
+
+STARTER_SECONDS = 12.0
+
+
+@dataclass
+class PreviewState:
+    start: float
+    sound: tuple
+    stem_cache: tuple | None
+    extra: np.ndarray | None
+    clock: timeline.Timeline | None = None
+    origin: float = 0.0
+    input_span: tuple[int, int] = (0, 0)
+    clipped: int = 0
+    starter: bool = False
+    cache_write: tuple | None = None
+    lead: np.ndarray | None = None
+    training: tuple[float, float, int] | None = None
+
+    loop_span: tuple[float, float] | None = None
+    estimate: tuple | None = None
+
+    def seconds_at(self, source: float) -> float:
+        return self.clock.output_at(source) - self.origin if self.clock else (source - self.start) / self.sound[0]
+
+    def source_at(self, seconds: float) -> float:
+        return self.clock.source_at(self.origin + seconds) if self.clock else self.start + seconds * self.sound[0]
+
+    def sample_at(self, source: float, sr: int, frames: int) -> int | None:
+        left, right = self.input_span
+        if self.starter and right > left and (source >= right / sr or (left and source < left / sr)):
+            return None
+        sample = round(self.seconds_at(source) * sr)
+        return sample if 0 <= sample < frames else None
+
+
+def render_live_clicks(job: Job, track: Track, settings: Settings, state: PreviewState, source, sr: int):
+    base, stems = source
+    clicks = clicks_for(track, settings)
+    points = ((c, c.time - state.origin) for c in edited_clicks(track, settings, state.clock)) if state.clock else (
+        (c, state.seconds_at(c.time)) for c in clicks)
+    bus = rd.ClickBus(((c, round(seconds * sr)) for c, seconds in points), sr)
+    job.check_cancel()
+    return (base, {**stems, "click": (bus, 0)}), clicks
+
+
+def _thin_lead(job, pcm, part, sr, prepared=None):
+    from .core.lead_guitar import cached_lead
+
+    if part is None or "guitar" not in part:
+        return pcm, part
+    guitar = part["guitar"]
+    lead = prepared[1] if prepared is not None and prepared[0] is guitar else cached_lead(guitar, sr, job.check_cancel)
+    return pcm - lead, {**part, "guitar": part["guitar"] - lead}
+
+
+def prepare_lead_job(job, guitar, sr, prepared, state, *, urgent=False):
+    from .core.lead_guitar import cached_lead
+
+    lead = prepared if prepared is not None else cached_lead(guitar, sr, job.check_cancel)
+    if state is None:
+        return lead, None
+    start, end = state.input_span
+    first = state.stem_cache[0]
+    segment = lead[start - first:end - first]
+    job.check_cancel()
+    speed, semis = state.sound[:2]
+    if state.clock:
+        segment, = state.clock.audio([segment], sr, start / sr, end / sr, semis, check_cancel=job.check_cancel,
+                                     urgent=urgent)
+    elif speed != 1.0 or semis:
+        segment, = rd.stretch_many([segment], sr, speed, semis, check_cancel=job.check_cancel, urgent=urgent)
+    return lead, segment
+
+
+def cache_playback_job(job, path, song, parts):
+    from .core import playback_cache
+
+    playback_cache.write(path, song, parts, job.check_cancel)
+
+
+def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, cached, separate: bool,
+                at: float | None = None, audio_memo=None, starter_at: float | None = None,
+                starter_from_count: bool = False, prepared_lead=None):
+    """The whole song from the count-in, with stems kept apart so the player can mix them live, rendered at
+    s.speed; the player then jumps anywhere in it at once. Only when the parts have yet to be separated for it,
+    it runs from song time `at` (or the count-in) and stops PREVIEW_FROM seconds after `at` (PREVIEW_AFTER after
+    the downbeat).
+
+    Returns (song with clicks, {stem: (array, output offset)}, sr, original-song time of the first sample, new
+    stem cache, clipped samples, preview state). Output time runs at s.speed.
+    """
+    clicks = clicks_for(track, s)
+    dur = len(pcm) / sr
+    edits = audible_edits(track, s)
+    clock = timeline.Timeline(dur, s.speed, edits, track.cut_fade_ms) if edits else None
+    count_in = min(c.time for c in clicks)
+    if not separate or _covers(cached, int(max(0.0, min(count_in, at or count_in) - 0.5) * sr), len(pcm)):
+        first, end = min(count_in, at if at is not None else count_in), dur
+    else:
+        first = count_in if at is None else at
+        end = (max(track.t0, clock.source_at(0) if clock else 0) + PREVIEW_AFTER
+               if at is None else at + PREVIEW_FROM)
+    bounded = s.loop_span if not separate and (clock or s.speed != 1.0 or s.semis) else None
+    if bounded:
+        first, end = bounded[0] - 5., min(end, bounded[1] + .5)
+    i0 = int(max(0.0, first - 0.5) * sr)
+    i1 = int(min(end, dur) * sr)
+    audio_memo = {} if audio_memo is None else audio_memo
+    stretch = bool(clock or s.speed != 1.0 or s.semis)
+    names = tuple(sorted(cached[1])) if _covers(cached, i0, i1) else ()
+    disk = None
+    full_audio = None
+    full_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
+    loops = audio_memo.setdefault("loops", {}) if bounded else {}
+    memo = loops.get(full_key, audio_memo.get("audio"))
+    if memo is not None and memo[0] == full_key:
+        full_audio = memo[1:3]
+    if stretch and full_audio is None and track.key and track.extra is None and not separate:
+        from .core import playback_cache
+
+        disk = playback_cache.entry(track.key, (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names),
+                                    cached if names else None, audio_memo, job.check_cancel)
+        length = (round(clock.output_at(i1 / sr) * sr) - round(clock.output_at(i0 / sr) * sr)
+                  if clock else round((i1 - i0) / s.speed))
+        if audio_memo.get("miss") != disk:
+            full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
+            audio_memo["miss"] = disk if full_audio is None else None
+    starter = starter_at is not None and stretch and full_audio is None
+    short_audio = None
+    cache_write = None
+    if starter:
+        starter_from_count = starter_from_count or starter_at <= count_in
+        if not starter_from_count:
+            first = max(first, starter_at - 5.0)
+        end = min(end, max(0., starter_at) + STARTER_SECONDS)
+        i0 = int(max(0.0, first - 0.5) * sr)
+        i1 = int(end * sr)
+        minimum_end = min(i1, int((starter_at + STARTER_SECONDS / 2) * sr))
+        recent = audio_memo.setdefault("starters", [])
+        for index, (key, left, right, original_first, bundle, _size) in reversed(list(enumerate(recent))):
+            if key == full_key and left <= i0 and right >= minimum_end:
+                short_audio = bundle[:2]
+                i0, i1 = left, right
+                first, end = original_first, i1 / sr
+                recent.append(recent.pop(index))
+                break
+    part, new_cache = None, None
+    if _covers(cached, i0, i1):
+        c0, st = cached
+        part = {k: st[k][i0 - c0 : i1 - c0] for k in sorted(st)}
+    elif separate:
+        part = _stems(job, pcm[i0:i1], sr, _("Разделяю отрывок"), urgent=True)
+        new_cache = (i0, part)
+
+    job.report(_("Сборка отрывка"))
+    lo_t = i0 / sr
+    origin = round(clock.output_at(lo_t) * sr) / sr if clock else lo_t / s.speed
+    if clock:
+        limit = clock.output_at(min(end, dur))
+        first_out = clock.output_at(first)
+        lower = origin if (bounded and i0) or (starter and not starter_from_count) else first_out - .35 if at is not None else -math.inf
+        all_clicks = edited_clicks(track, s, clock)
+        win = [replace(c, time=c.time - origin) for c in all_clicks
+               if lower <= c.time < limit]
+    else:
+        win = [replace(c, time=(c.time - lo_t) / s.speed) for c in clicks if first - 0.35 <= c.time < end]
+    song, part = pcm[i0:i1], dict(part or {})
+    if track.extra is not None:
+        song = song + track.extra[i0:i1]
+    if stretch:
+        audio_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
+        if full_audio is not None:
+            song, part = full_audio
+        elif short_audio is not None:
+            song, part = short_audio
+        else:
+            song, part = stretch_preview(song, part, clock, sr, lo_t, i1 / sr, s.speed, s.semis,
+                                         job.check_cancel, urgent=starter)
+            job.check_cancel()
+            if starter:
+                size = song.nbytes + sum(v.nbytes for v in part.values())
+                if size <= STARTER_CACHE_LIMIT:
+                    recent.append((full_key, i0, i1, first, (song, part, pcm, cached, track.extra), size))
+                    while len(recent) > 3 or sum(row[-1] for row in recent) > STARTER_CACHE_LIMIT:
+                        recent.pop(0)
+            elif disk is not None:
+                cache_write = disk, song, part
+        # Retain source references so an identity cannot be recycled while the memo is in use.
+        if not starter and new_cache is None:
+            audio_memo["audio"] = (audio_key, song, part, pcm, cached, track.extra)
+            if bounded:
+                loops.pop(audio_key, None)
+                loops[audio_key] = audio_memo["audio"]
+                while len(loops) > 3 or sum(row[1].nbytes * (1 + len(row[2])) for row in loops.values()) > STARTER_CACHE_LIMIT:
+                    loops.pop(next(iter(loops)))
+    job.check_cancel()
+    out, click, offset, clipped = rd.preview_mix(song, sr, win)
+
+    # Stems play at the output positions of the song samples they came from.
+    a = int(round(offset * sr))
+    stems_out = {k: (v, a) for k, v in part.items()}
+    stems_out["click"] = (click, 0)
+    state = PreviewState(lo_t - offset * s.speed, (s.speed, s.semis, clicks, edits, track.cut_fade_ms),
+                         new_cache if new_cache is not None else cached, track.extra, clock, origin - offset, (i0, i1),
+                         clipped, starter, cache_write, training=s.training, loop_span=bounded)
+    if prepared_lead is True:
+        prepared_lead = None
+        if state.stem_cache and "guitar" in stems_out:
+            guitar = state.stem_cache[1]["guitar"]
+            estimate, _unused = prepare_lead_job(job, guitar, sr, None, None)
+            state.estimate = prepared_lead = (guitar, estimate)
+    if (prepared_lead is not None and state.stem_cache is not None and "guitar" in stems_out
+            and state.stem_cache[1]["guitar"] is prepared_lead[0]):
+        lead_key = (id(prepared_lead[1]), state.input_span, s.speed, s.semis, edits, track.cut_fade_ms)
+        recent_lead = audio_memo.setdefault("lead", {})
+        if lead_key not in recent_lead:
+            try:
+                _estimate, segment = prepare_lead_job(job, prepared_lead[0], sr, prepared_lead[1], state, urgent=starter)
+            except (RuntimeError, ValueError, OSError):
+                log.warning("could not prepare lead reduction alongside preview", exc_info=True)
+            else:
+                recent_lead[lead_key] = (prepared_lead[1], segment)
+                while len(recent_lead) > 3 or (len(recent_lead) > 1
+                                               and sum(v[1].nbytes for v in recent_lead.values()) > 64 * 1024**2):
+                    recent_lead.pop(next(iter(recent_lead)))
+        if lead_key in recent_lead:
+            state.lead = recent_lead[lead_key][1]
+    return track, out, stems_out, sr, state.source_at(0.0), new_cache, clipped, state
+
+
+def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cancel=None, *, urgent=False):
+    # Stretch phases separately and rebuild the result so live stem subtraction still cancels.
+    rest = song.copy() if part else song
+    for stem in part.values():
+        rest -= stem
+    tracks = [*part.values(), rest]
+    *slow, rest = (clock.audio(tracks, sr, start, end, semis, check_cancel=check_cancel, urgent=urgent) if clock else
+                   rd.stretch_many(tracks, sr, speed, semis, check_cancel=check_cancel, urgent=urgent))
+    part = dict(zip(part, slow))
+    if part and np.shares_memory(rest, song):
+        rest = rest.copy()
+    for stem in part.values():
+        rest += stem
+    return rest, part
+
+
+def tap_audio_job(job, t, pcm, sr, a, b, clock, speed):
+    job.report(_("Готовлю воспроизведение…"))
+    lo, hi = round(a * sr), round(b * sr)
+    source = [pcm[lo:hi]]
+    prepared, = (clock.audio(source, sr, lo / sr, hi / sr, 0., check_cancel=job.check_cancel) if clock
+                 else rd.stretch_many(source, sr, speed, check_cancel=job.check_cancel))
+    return t, t.sections, a, b, speed, prepared
