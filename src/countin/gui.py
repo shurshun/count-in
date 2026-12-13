@@ -10,7 +10,6 @@ import random
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from html import escape
 from itertools import groupby
@@ -19,12 +18,12 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
+from PySide6.QtCore import QSignalBlocker, QBuffer, QIODevice, QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QFontDatabase, QIcon, QImage, QImageReader, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
-    QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
+    QAbstractButton, QToolButton, QStyle, QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QPlainTextEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
-    QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTextBrowser, QToolTip, QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QWidgetAction, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .export import (
@@ -36,7 +35,7 @@ from .loop_audio import (
     audible_edits, clicks_for, count_clicks, count_pattern, edit_clock, edited_clicks,
     edited_downbeat, pause_count, song_clicks_for, song_grid_beats,
 )
-from .player import Player
+from .player import Player, stereo_peak
 from .preview import (
     PREVIEW_AFTER, PREVIEW_FROM, PreviewState, STARTER_CACHE_LIMIT, STARTER_SECONDS, _thin_lead,
     cache_playback_job, prepare_lead_job, preview_job, render_live_clicks, stretch_preview,
@@ -49,14 +48,17 @@ from .separation import (
 from .session import (
     COUNT_VOICE_DEFAULT, GuitarProImport, METRONOME_VOICE_DEFAULT, Settings, Track, preview_settings,
 )
-from .theme import GREEN, ORANGE, accent_color, contrast, is_dark, luminance, on_accent, window_color
+from .theme import GREEN, MINT, ORANGE, accent_color, contrast, is_dark, luminance, on_accent, window_color
 from .waveform import Overview, PlayheadLayer, Wave, peaks_per_ms
 from . import changes, i18n, update
 from .diagnostics import metrics
-from .editor_controls import EditLane, GainSlider, GainLabel, Meter, fold
+from .editor_controls import EditLane, GainSlider, GainLabel, GainEdit, Meter, Choice, Fader, channel_strip
 from .i18n import _
 from .help import HELP, TIPS
 from .tempo_lane import TempoLane
+from . import practice_view
+from .core import practice
+from .core.stems import balanced
 from .core import analyze as an
 from .core import io
 from .core import render as rd
@@ -112,7 +114,7 @@ QPushButton#update:hover { background: #409cff; }
 #title { font-size: 24px; font-weight: 600; }
 #keyBig { font-size: 30px; font-weight: 600; }
 #headerLabel { font-size: 15px; color: @FIELD@; }
-QPushButton#iconButton { border: 1px solid @BORDER@; border-radius: 7px; background: rgba(127,127,127,0.12); padding: 0; }
+QPushButton#iconButton { border: 1px solid @BORDER@; border-radius: 14px; background: rgba(127,127,127,0.12); padding: 0; }
 QPushButton#iconButton:hover { background: rgba(127,127,127,0.24); }
 #progOverlay { background: transparent; }
 #sepWait { color: @WARN@; font-weight: 600; }
@@ -121,14 +123,22 @@ QPushButton#iconButton:hover { background: rgba(127,127,127,0.24); }
 #progPhrase { font-size: 15px; font-style: italic; color: @FIELD@; }
 #subtitle { color: @FIELD@; }
 #warning { color: @WARN@; }
+QPushButton#beatNote { color:@WARN@; background:rgba(235,155,30,.14); border:none;
+                       border-radius:12px; padding:0 9px; font-size:12px; font-weight:600; }
+QPushButton#beatNote:hover { background:rgba(235,155,30,.24); }
+QPushButton#beatNote::menu-indicator { width:0; }
 #drop { border: 2px dashed @BORDER@; border-radius: 18px; color: @FIELD@; font-size: 18px; }
 QPushButton#recent { border: none; background: transparent; color: @ACCENT@; padding: 2px 0; text-align: left; }
 QPushButton#recent:hover { text-decoration: underline; }
 QFrame#card { background: @CARD@; border: 1px solid @BORDER@; border-radius: 12px; }
 #cardTitle { font-weight: 600; font-size: 16px; }
-QFrame#option { background: @CARD@; border: 1px solid @BORDER@; border-radius: 12px; margin: 1px; }
-QFrame#option:focus { border-color: @ACCENT@; }
-QFrame#option[selected="true"] { border: 2px solid @ACCENT@; margin: 0; }
+QFrame#saveRail { background: rgba(127,127,127,.08); border-radius:12px; }
+QPushButton#saveMode { background:transparent; border:0; border-radius:9px; text-align:left;
+                       min-height:28px; padding:6px 10px; font-size:14px; font-weight:550; }
+QPushButton#saveMode:hover { background: rgba(127,127,127,.12); }
+QPushButton#saveMode:checked { background: rgba(64,133,245,.21); }
+QPushButton#saveMode:focus { border:1px solid @ACCENT@; padding:5px 9px; }
+QFrame#songKey { background:rgba(164,215,241,.11); border-radius:12px; }
 #optionTitle { font-weight: 600; font-size: 16px; }
 #optionNote { font-size: 13px; color: @FIELD@; }
 QFrame#target { background: rgba(127,127,127,0.11); border-radius: 9px; }
@@ -144,6 +154,44 @@ QPushButton#primary { background: @ACCENT@; color: @ACCENT_TEXT@; border: none;
 QPushButton#primary:disabled { background: rgba(127,127,127,0.25); }
 QPushButton#tool { border: 1px solid @BORDER@; border-radius: 9px; padding: 8px 18px; font-size: 15px;
                    background: @CARD@; min-height: 22px; }
+QFrame#editTools { background:@CARD@; border:1px solid @BORDER@; border-radius:11px; }
+QFrame#editGroup { background:rgba(64,133,245,.13); border-radius:19px; }
+QWidget#editTools QPushButton#tool { font-size:13px; font-weight:550; min-height:22px; padding:5px 10px;
+                                     border:none; border-radius:16px; background:transparent; }
+QWidget#editTools QPushButton#tool:hover { background:rgba(127,127,127,.14); }
+QWidget#editTools QPushButton#tool:checked { background:@ACCENT@; color:@ACCENT_TEXT@; }
+QWidget#editTools QPushButton#tool:disabled { color:@FIELD@; }
+QFrame#editTools QPushButton#resetTrack { border:1px solid @BORDER@; border-radius:15px;
+    background:rgba(127,127,127,.10); font-size:13px; font-weight:600; padding:6px 13px; }
+QFrame#editTools QPushButton#resetTrack:hover { background:rgba(127,127,127,.22); }
+QFrame#editTools QPushButton#resetTrack:disabled { color:@FIELD@; }
+QFrame#songCard { background:#202d36; border-radius:10px; border-left:4px solid #5fc9b0; }
+QFrame#songCard QLabel { color:#e6ecf2; }
+QFrame#songCard QLabel#subtitle { color:#c2d1d9; }
+QFrame#songCard QLabel#artist { color:#91e6c9; font-size:12px; font-weight:600; }
+QLabel#fileFormat { background:rgba(127,127,127,.16); border-radius:5px;
+                    padding:3px 7px; font-size:12px; font-weight:600; }
+QToolButton#fileTile { border:1px solid @BORDER@; border-radius:10px; padding:2px; font-size:13px; font-weight:600; }
+QToolButton#fileTile[accent="true"] { background:rgba(64,133,245,.14); }
+QToolButton#fileTile:hover { background:rgba(64,133,245,.23); }
+QToolButton#fileTile[glyph="close"]:enabled:hover { background:rgba(224,84,76,.18); }
+QToolButton#fileTile:disabled { color:@FIELD@; }
+QFrame#presets { background:rgba(127,127,127,.11); border-radius:18px; }
+QPushButton#percent { min-width:48px; padding:0 3px; min-height:30px; border:none; border-radius:15px;
+                      background:transparent; font-size:14px; font-weight:600; }
+QPushButton#percent:hover { background:rgba(127,127,127,.17); }
+QPushButton#percent:checked, QPushButton#tapMain { background:@ACCENT@; color:@ACCENT_TEXT@; }
+QPushButton#tapMain { border:none; font-size:18px; font-weight:600; border-radius:22px; min-height:44px; }
+QPushButton#tapMain:hover { background:#317dce; color:white; }
+QFrame#console QPushButton#ratio { padding:0; border:1px solid @BORDER@; border-radius:21px; font-size:17px; font-weight:600; }
+QFrame#console QPushButton#ratio:hover { background:rgba(127,127,127,.16); }
+QFrame#console Segmented { background:rgba(127,127,127,.14); border-radius:14px; }
+QFrame#console QPushButton[seg] { min-height:24px; padding:0 8px; font-size:12px;
+                                 border:0; border-radius:12px; }
+QFrame#console QPushButton[seg]:!checked { background:transparent; }
+QFrame#console QPushButton[seg]:!checked:enabled:hover { background:rgba(127,127,127,.14); }
+QFrame#console QPushButton#solo { border:1px solid @BORDER@; border-radius:14px; padding:0; }
+QFrame#console QPushButton#solo:checked { background:@ACCENT@; color:@ACCENT_TEXT@; }
 QPushButton#tool:disabled { color: gray; }
 QPushButton#headBtn { border: 1px solid @BORDER@; border-radius: 9px; background: rgba(127,127,127,0.10);
                       font-size: 14px; font-weight: 600; min-height: 28px; padding: 0 12px; }
@@ -153,7 +201,46 @@ QPushButton#headBtn[accent="true"] { background: @ACCENT@; color: @ACCENT_TEXT@;
 QPushButton#headBtn[accent="true"]:disabled { background: rgba(127,127,127,0.10); color: rgba(127,127,127,0.6);
                                               border-color: @BORDER@; }
 QPushButton#solo { border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; padding: 0; font-weight: 600; }
-QPushButton#solo:checked { background: @ACCENT@; border-color: @ACCENT@; color: white; }
+QPushButton#small:checked, QPushButton#solo:checked { background: @ACCENT@; border-color: @ACCENT@; color: white; }
+QFrame#console { background: @CARD@; border: 1px solid @BORDER@; border-radius: 9px; }
+QFrame#console QCheckBox { font-size: 12px; }
+QFrame#console QLabel#cardTitle { font-size: 14px; font-weight: 600; }
+QFrame#console QPushButton#small { min-width: 20px; padding: 2px 6px; min-height: 19px; }
+QFrame#console QComboBox { font-size: 12px; }
+QFrame#channel { background: transparent; border:none; border-bottom: 1px solid @BORDER@; }
+QFrame#channel:hover { background:rgba(127,127,127,.055); }
+QPushButton#small:hover:!checked, QPushButton#solo:hover:!checked, QPushButton#clearMix:hover {
+    background:rgba(105,175,224,.19);
+}
+QPushButton#tracks { background:rgba(72,136,245,0.13); color:@LINK@; border:none;
+                     border-radius:7px; padding:5px 12px; font-weight:600; }
+QPushButton#tracks::menu-indicator { width:0; }
+QFrame#stemTile { background:rgba(127,127,127,.12); border-radius:10px; }
+QFrame#stemTile:hover { background:rgba(127,127,127,.2); }
+QFrame#stemTile QLabel { background:transparent; }
+QFrame#channel QSlider::sub-page:horizontal { background: rgba(127,127,135,0.32); }
+QFrame#channel QSlider::handle:horizontal { width: 11px; margin: -7px 0; border: 1px solid #8993a1;
+  border-radius: 3px; background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ffffff,stop:0.4 #e3eaf2,stop:0.43 #354457,stop:0.57 #354457,stop:0.6 #ffffff,stop:1 #c2cbd6); }
+QFrame#channel QSlider::handle:horizontal:focus { border-color: @ACCENT@; }
+QPushButton#outputMute { border:1px solid transparent; border-radius:16px; padding:0; background:transparent; }
+QPushButton#outputMute:hover, QPushButton#outputMute:focus { border-color:@LINK@; background:rgba(127,127,127,.14); }
+QPushButton#outputMute:checked { background:rgba(220,60,72,.16); }
+QLabel#channelTitle { font-weight: 600; font-size: 13px; }
+QFrame#channel QPushButton { border: 1px solid @BORDER@; border-radius: 14px; background: rgba(127,127,135,0.09);
+                             padding: 0; font-size: 13px; font-weight: 600; }
+QFrame#channel QPushButton:hover, QFrame#channel QPushButton:focus { border-color: @ACCENT@; }
+QFrame#channel QPushButton#mute:checked { background: #ce3f4a; border-color: #ce3f4a; color: white; }
+QFrame#channel QPushButton#solo:checked { background: #ffc34d; border-color: #efae38; color: #382403; }
+QLabel#mixGain { font-size: 12px; font-weight: 600; border-radius: 6px; background: rgba(127,127,135,0.10); }
+QLabel#mixGain:hover, QLabel#mixGain:focus { color: @LINK@; background: @WINDOW@; }
+QLineEdit#gainEdit { background: @WINDOW@; border: 1px solid @LINK@; border-radius: 5px;
+                      font-size: 13px; font-weight: 600; padding: 0; }
+QLabel#leadTitle { font-weight: 600; font-size: 14px; }
+QLabel#leadStatus { font-size: 12px; color: @WARN@; }
+QPushButton#clearMix { border: 1px solid @BORDER@; border-radius: 13px; padding: 0 10px;
+                       background: rgba(127,127,135,.10); font-size: 13px; font-weight: 500; min-height: 26px; }
+QPushButton#clearMix:hover, QPushButton#clearMix:focus { border-color: @LINK@; }
+QPushButton#clearMix:pressed { background: @ACCENT@; color: @ACCENT_TEXT@; }
 QPushButton#small { border: 1px solid rgba(127,127,127,0.3); border-radius: 6px; padding: 2px 8px;
                     background: rgba(127,127,127,0.06); min-width: 26px; }
 QSlider::groove:horizontal { height: 4px; background: rgba(127,127,127,0.3); border-radius: 2px; }
@@ -161,6 +248,11 @@ QCheckBox#rowCheck { margin-left: 2px; }  /* the box lines up with the row icons
 QSlider::sub-page:horizontal { background: @ACCENT@; border-radius: 2px; }
 QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px;
                              background: white; border: 1px solid rgba(0,0,0,0.25); }
+QFrame#console QPushButton[seg]:disabled:checked { background:rgba(127,127,127,.24); border-color:@BORDER@; color:@FIELD@; }
+QFrame#console QLabel:disabled, QFrame#console QPushButton:disabled,
+QFrame#console QCheckBox:disabled, QFrame#console QComboBox:disabled { color:rgba(127,127,127,.8); }
+QFrame#console QSlider::sub-page:horizontal:disabled { background:rgba(127,127,127,.42); }
+QFrame#console QSlider::handle:horizontal:disabled { background:rgba(127,127,127,.85); }
 QStatusBar, QStatusBar QLabel { color: @FIELD@; }
 QFrame#busyCard { background: @SEP_CARD@; border: 1px solid @BORDER@; border-radius: 20px; }
 #busyTitle { font-size: 24px; font-weight: 700; }
@@ -175,10 +267,12 @@ QFrame#busyPill { background: @SEP_CARD@; border: 1px solid @BORDER@; border-rad
 #pillText { font-size: 14px; font-weight: 600; }
 #pillNote { font-size: 14px; font-weight: 600; color: @WARN@; }
 QFrame#transport { background: @CARD@; border: 1px solid @BORDER@; border-radius: 12px; }
-QPushButton#tbtn { border: none; border-radius: 8px; background: transparent; min-width: 32px; min-height: 30px; padding: 0; }
+QPushButton#tbtn { border: none; border-radius: 17px; background: rgba(127,127,127,0.10);
+                    min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; padding: 0; }
+QPushButton#tbtn:checked { background: rgba(64,133,245,.24); }
 QPushButton#tbtn:hover { background: rgba(127,127,127,0.18); }
-QPushButton#tplay { border: none; border-radius: 17px; background: @ACCENT@; padding: 0;
-                    min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; }
+QPushButton#tplay { border:none; border-radius:22px; background:@ACCENT@; padding:0;
+                     min-width:44px; max-width:44px; min-height:44px; max-height:44px; }
 QPushButton#tplay:disabled { background: rgba(127,127,127,0.35); }
 QFrame#lcd { background: rgba(127,127,127,0.11); border-radius: 9px; }
 #lcdTime { font-size: 19px; font-weight: 600; }
@@ -258,22 +352,47 @@ def zones_key(s: Settings) -> tuple:
     return tuple(sorted(s.levels.items())), s.threshold
 
 
-def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, search, memo=None):
+def quiet_stems(stems, sr):
+    """Conservatively hide residual noise. Check the loudest 100 ms as well as the whole stem."""
+    power = {}
+    block = max(1, sr // 10)
+    for name, data in stems.items():
+        if not len(data):
+            continue
+        # Reduce directly over both channels. Avoid copying a full song or cancelling opposite phases.
+        n = len(data) // block * block
+        samples = data[:n].reshape(-1, block, data.shape[1])
+        energy = np.einsum("ijk,ijk->i", samples, samples, dtype=np.float64)
+        tail = data[n:]
+        end = np.einsum("ij,ij->", tail, tail, dtype=np.float64)
+        power[name] = ((energy.sum() + end) / data.size,
+                       max(energy.max(initial=0) / (block * data.shape[1]), end / max(1, tail.size)))
+    if not power or not np.isfinite(list(power.values())).all():
+        return set()
+    mean, peak = np.max(list(power.values()), axis=0)
+    # Below the strongest channel by 40 dB overall AND 26 dB at the loudest point.
+    return {k for k, (avg, high) in power.items() if avg < mean * 1e-4 and high < peak * 10 ** -2.6}
+
+
+def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, search, memo=None, pans=None):
     """The backing (the song minus the turned-down stems), its waveform peaks and, when search holds
     (bars, threshold, search levels, fit the threshold), the pauses. They are searched in the mix without the
     search levels' parts, which may differ from what plays; with fit set the threshold first gets fitted to that
     mix (zones.auto_threshold). Runs off the UI thread: on a six-minute song this is about 0.4 s.
-    Returns (seq, frames, peaks, found pauses or None, (threshold, fitted) or None)."""
+    Returns the waveform, pause results and quiet channels for the current sequence."""
     from .core import stems
 
     memo = {} if memo is None else memo
-    wave_key = (st is not None, tuple(sorted(levels.items())))
+    if st is not None and memo.get("analyzed_stems") is not st:
+        memo["quiet"] = quiet_stems(st, sr)
+        memo["analyzed_stems"] = st
+    wave_key = (st is not None, tuple(sorted(levels.items())), tuple(sorted((pans or {}).items())))
     old_wave = memo.get("wave")
     backing = None
     if old_wave is not None and old_wave[0] is st and old_wave[1] == wave_key:
         env = old_wave[2]
     else:
-        backing = stems.attenuate(pcm, st, levels) if st and levels else pcm
+        backing = stems.attenuate(pcm, st, levels, pans) if st and (levels or pans) else pcm
         env = peaks_per_ms(backing, sr)
         memo["wave"] = (st, wave_key, env)
     found, used = None, None
@@ -284,7 +403,7 @@ def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, se
         if old is not None and old[0] is st and old[1] is bars and old[2] == key:
             heads, tails = old[3]
         else:
-            mix = backing if sl == levels and backing is not None else stems.attenuate(pcm, st, sl) if st and sl else pcm
+            mix = backing if not pans and sl == levels and backing is not None else stems.attenuate(pcm, st, sl) if st and sl else pcm
             heads, tails = zn.pause_levels(mix, sr, bars, ref)
             memo["pauses"] = (st, bars, key, (heads, tails))
         fitted = zn.threshold_from_levels(heads) if fit else None
@@ -292,7 +411,7 @@ def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, se
             threshold = float(round(fitted))
         found = zn.zones_from(zn.quiet_from_levels(heads, tails, threshold))
         used = (threshold, fit)
-    return seq, len(pcm), env, found, used
+    return seq, len(pcm), env, found, used, memo.get("quiet", set()) if st is not None else set()
 
 
 def fmt_short(t: float) -> str:
@@ -350,6 +469,30 @@ def setup_log() -> None:
 # --- background work ---
 
 
+def _album_art(track, check_cancel):
+    """Read a small thumbnail in the analysis worker, never a full image on the GUI thread."""
+    index = track.info.cover_stream
+    if index is None:
+        return None
+    try:
+        buf = QBuffer()
+        buf.setData(io.cover_bytes(track.path, index, check_cancel))
+        buf.open(QIODevice.ReadOnly)
+        reader = QImageReader(buf)
+        size = reader.size()
+        if size.isEmpty() or size.width() * size.height() > 25_000_000:
+            return None
+        reader.setScaledSize(size.scaled(120, 120, Qt.KeepAspectRatio))
+        image = reader.read()
+        if not image.isNull():
+            return image
+    except Cancelled:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        log.debug("Cannot read embedded artwork", exc_info=True)
+    return None
+
+
 def analyze_job(job: Job, track: Track, default_meter="4/4"):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
@@ -369,6 +512,9 @@ def analyze_job(job: Job, track: Track, default_meter="4/4"):
         track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
         job.signals.decoded.emit((track, pcm, sr))
+        art = _album_art(track, job.check_cancel)
+        if art is not None:
+            job.signals.artwork.emit(track, art)
         cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
@@ -439,15 +585,100 @@ def keep(slider_value: int) -> float:
 
 # --- widgets ---
 
+class BeatStrip(QWidget):
+    """Preview the timing and relative strength of count-in hits."""
+
+    def __init__(self):
+        super().__init__()
+        self.levels = self.positions = ()
+        self.setFixedHeight(32)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def show_beats(self, levels, positions=()):
+        if self.levels != levels or self.positions != positions:
+            self.levels, self.positions = levels, positions
+            self.update()
+
+    def paintEvent(self, event):
+        if not self.levels:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        step = self.width() / len(self.levels)
+        width = min(7, step * .62)
+        painter.setBrush(accent_color(QApplication.instance()) if self.isEnabled() else self.palette().mid())
+        for i, level in enumerate(self.levels):
+            height = max(3., level * (self.height() - 3))
+            radius = min(3., width / 2)
+            x = self.positions[i] * (self.width() - 16) + 8 if self.positions else step * (i + .5)
+            painter.drawRoundedRect(QRectF(x - width / 2, (self.height() - height) / 2,
+                                           width, height), radius, radius)
+        painter.end()
+
+
+class Switch(QCheckBox):
+    """A checkable, keyboard-accessible switch."""
+
+    def __init__(self, title, checked=False):
+        super().__init__(checked=checked, accessibleName=title, toolTip=title)
+        from PySide6.QtCore import QVariantAnimation
+        self.progress = float(checked)
+        self.motion = QVariantAnimation(self, duration=115)
+        self.motion.valueChanged.connect(self._slide)
+        self.toggled.connect(self._animate)
+        self.setFixedSize(38, 24)
+        # macOS discounts native checkbox margins, but the switch paints its full rect.
+        self.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def _slide(self, x):
+        self.progress = x
+        self.update()
+
+    def _animate(self, on):
+        self.motion.stop()
+        if self.isVisible():
+            self.motion.setStartValue(self.progress)
+            self.motion.setEndValue(float(on))
+            self.motion.start()
+        else:
+            self._slide(float(on))
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(.45)
+        accent = accent_color(QApplication.instance())
+        p.setPen(QPen(accent, 1) if self.hasFocus() else Qt.NoPen)
+        if self.hasFocus():
+            p.drawRoundedRect(QRectF(1, 1, 36, 22), 11, 11)
+        p.setPen(Qt.NoPen)
+        p.setBrush(accent if self.isChecked() else QColor(130, 134, 145, 160))
+        p.drawRoundedRect(QRectF(2, 2, 34, 20), 10, 10)
+        p.setBrush(on_accent(QApplication.instance()) if self.isChecked() else Qt.white)
+        fraction = self.progress if self.motion.state() == self.motion.State.Running else float(self.isChecked())
+        p.drawEllipse(QRectF(4 + 14 * fraction, 4, 16, 16))
+        p.end()
+
+
 class Segmented(QWidget):
     """macOS-like segmented control."""
 
     changed = Signal(object)
 
-    def __init__(self, options: list[tuple[str, object]], value=None):
+    def __init__(self, options: list[tuple[str, object]], value=None, *, stretch=False, rounded=False):
         super().__init__()
         h = QHBoxLayout(self)
-        h.setContentsMargins(0, 0, 0, 0)
+        inset = 2 if rounded else 0
+        h.setContentsMargins(inset, inset, inset, inset)
+        self.setAttribute(Qt.WA_StyledBackground, rounded)
+        if rounded:
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         h.setSpacing(0)
         self.values = [v for _label, v in options]
         self.group = QButtonGroup(self)
@@ -456,8 +687,11 @@ class Segmented(QWidget):
             b.setProperty("seg", "first" if i == 0 else "last" if i == len(options) - 1 else "mid")
             b.setFocusPolicy(Qt.TabFocus)
             self.group.addButton(b, i)
+            if stretch:
+                b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             h.addWidget(b)
-        h.addStretch()
+        if not stretch:
+            h.addStretch()
         self.group.idClicked.connect(lambda i: self.changed.emit(self.values[i]))
         self.set_value(self.values[0] if value is None else value)
 
@@ -466,6 +700,36 @@ class Segmented(QWidget):
 
     def set_value(self, v):
         self.group.button(self.values.index(v)).setChecked(True)
+
+
+class MetronomeVoice(Segmented):
+    """Keep less common voices accessible and preserve them in saved songs."""
+
+    def __init__(self):
+        super().__init__([(_(rd.VOICES[key]), key) for key in ("hihat", "stick", "ping")],
+                         METRONOME_VOICE_DEFAULT, stretch=True, rounded=True)
+        self.setToolTip(_("Все звуки доступны по правому щелчку"))
+        for button in self.group.buttons():
+            button.setToolTip(self.toolTip())
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._pick)
+
+    def set_value(self, voice):
+        if voice not in rd.VOICES:
+            voice = METRONOME_VOICE_DEFAULT
+        # Always keep the two common sounds. Show a restored alternative in the third slot.
+        third = "ping" if voice in self.values[:2] else voice
+        self.values[2] = third
+        self.group.button(2).setText(_(rd.VOICES[third]))
+        super().set_value(voice)
+
+    def _pick(self, pos):
+        menu = QMenu()
+        voices = {menu.addAction(_(title)): key for key, title in rd.VOICES.items()}
+        voice = voices.get(menu.exec(self.mapToGlobal(pos)))
+        if voice and voice != self.value():
+            self.set_value(voice)
+            self.changed.emit(voice)
 
 
 def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
@@ -511,6 +775,10 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
         lines((4, 9, 14, 9))
     elif kind == "close":
         lines((5, 5, 13, 13), (13, 5, 5, 13))
+    elif kind == "clock":
+        p.setBrush(Qt.NoBrush)
+        lines((9, 5, 9, 9), (9, 9, 12, 10.5))
+        p.drawEllipse(QRectF(2, 2, 14, 14))
     elif kind == "loop":  # two arrows chasing each other round
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap))
@@ -520,6 +788,20 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
         p.setBrush(color)
         p.drawPolygon(QPolygonF([QPointF(1.2, 6.2), QPointF(5.4, 6.2), QPointF(3.3, 9.6)]))
         p.drawPolygon(QPolygonF([QPointF(16.8, 11.8), QPointF(12.6, 11.8), QPointF(14.7, 8.4)]))
+    elif kind == "folder":
+        lines((2, 5, 2, 15), (2, 15, 16, 15), (16, 15, 16, 5), (16, 5, 9, 5),
+              (9, 5, 7, 3), (7, 3, 2, 3), (2, 3, 2, 5), (2, 8, 16, 8))
+    elif kind == "downloads":
+        lines((9, 2, 9, 11), (5, 7, 9, 11), (9, 11, 13, 7), (2, 12, 2, 15),
+              (2, 15, 16, 15), (16, 15, 16, 12))
+    elif kind == "save":
+        lines((2, 2, 13, 2), (13, 2, 16, 5), (16, 5, 16, 16), (16, 16, 2, 16),
+              (2, 16, 2, 2), (5, 2, 5, 7), (5, 7, 12, 7), (12, 7, 12, 2),
+              (5, 16, 5, 11), (5, 11, 13, 11), (13, 11, 13, 16))
+    elif kind == "trainer":
+        lines((2, 14, 7, 9), (7, 9, 10, 12), (10, 12, 16, 4), (16, 4, 11, 4), (16, 4, 16, 9))
+    elif kind == "flag":
+        lines((3, 16, 3, 2), (3, 2, 15, 2), (15, 2, 12, 6), (12, 6, 15, 10), (15, 10, 3, 10))
     elif kind == "fit":
         lines((2.5, 9, 15.5, 9), (2.5, 9, 5.5, 6), (2.5, 9, 5.5, 12), (15.5, 9, 12.5, 6), (15.5, 9, 12.5, 12))
     p.end()
@@ -532,6 +814,26 @@ class ClickLabel(QLabel):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
             self.clicked.emit()
+
+
+class LeadStatus(ClickLabel):
+    """Keep the preferred width independent of which caption currently fits."""
+
+    def __init__(self):
+        super().__init__(_("(эксперимент)"), objectName="leadStatus")
+        self.full = self.text()
+        self.short = _("(эксп.)")
+        self.setAccessibleName(self.full)
+
+    def sizeHint(self):
+        return self.fontMetrics().size(Qt.TextSingleLine, self.full)
+
+    def minimumSizeHint(self):
+        return self.fontMetrics().size(Qt.TextSingleLine, self.short)
+
+    def resizeEvent(self, event):
+        self.setText(self.full if event.size().width() >= self.sizeHint().width() else self.short)
+        super().resizeEvent(event)
 
 
 def add_buttons(h: QHBoxLayout, cancel: QPushButton, ok: QPushButton) -> None:
@@ -549,8 +851,28 @@ def keys(text: str) -> str:
     return text
 
 
+class GlyphButton(QPushButton):
+    """Centre on the actual button rect, independent of native push-button label offsets."""
+
+    def paintEvent(self, event):
+        icon = self.icon()
+        if icon.isNull():
+            super().paintEvent(event)
+            return
+        from PySide6.QtWidgets import QStyleOptionButton
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.icon = QIcon()
+        p = QPainter(self)
+        self.style().drawControl(QStyle.CE_PushButton, option, p, self)
+        rect = QRect(QPoint(), self.iconSize())
+        rect.moveCenter(self.rect().center())
+        icon.paint(p, rect, Qt.AlignCenter, QIcon.Normal if self.isEnabled() else QIcon.Disabled)
+        p.end()
+
+
 def glyph_button(kind: str, tip: str, slot, name: str = "tbtn", color: QColor | None = None, size: int = 18) -> QPushButton:
-    b = QPushButton(objectName=name, clicked=slot, toolTip=tip, accessibleName=tip)
+    b = GlyphButton(objectName=name, clicked=slot, toolTip=tip, accessibleName=tip)
     b.setIcon(glyph(kind, color or QApplication.palette().text().color(), size))
     if color is None:
         b.setProperty("glyph", kind)  # redrawn in the new text colour when the appearance changes
@@ -743,44 +1065,27 @@ def card(title: str, *buttons: QWidget) -> tuple[QFrame, QGridLayout]:
 
 
 class MuteButton(QPushButton):
-    """Speaker toggle beside a level slider. On moves the slider to MUTE, off brings the last level back."""
+    """Mute the channel and restore its last gain when unmuted."""
 
     def __init__(self, slider: QSlider, tip: str):
-        super().__init__(objectName="small", checkable=True, toolTip=tip, accessibleName=tip, focusPolicy=Qt.TabFocus)
+        super().__init__("M", objectName="mute", checkable=True, toolTip=tip, accessibleName=tip, focusPolicy=Qt.TabFocus)
         self.setFixedSize(32, 32)
-        self.slider, self.level = slider, slider.value() if slider.value() != MUTE else 0
+        self.slider = slider
+        self.level = slider.value() if slider.value() != slider.minimum() else (80 if slider.minimum() == 0 else 0)
+        self.setChecked(slider.value() == slider.minimum())
         self.toggled.connect(self._toggle)
         slider.valueChanged.connect(self._sync)
 
     def _toggle(self, on: bool):
-        if on and self.slider.value() != MUTE:
-            self.slider.setValue(MUTE)
-        elif not on and self.slider.value() == MUTE:
+        if on:
+            self.slider.setValue(self.slider.minimum())
+        elif self.slider.value() == self.slider.minimum():
             self.slider.setValue(self.level)
 
     def _sync(self, v: int):
-        if v != MUTE:
+        if v != self.slider.minimum():
             self.level = v
-        self.setChecked(v == MUTE)
-
-    def paintEvent(self, e):
-        super().paintEvent(e)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        c = ORANGE if self.isChecked() else self.palette().color(QPalette.WindowText)
-        x, y = self.width() / 2 - 7, self.height() / 2
-        p.setPen(Qt.NoPen)
-        p.setBrush(c)
-        p.drawPolygon(QPolygonF([QPointF(x, y - 3), QPointF(x + 3, y - 3), QPointF(x + 7, y - 6.5),
-                                 QPointF(x + 7, y + 6.5), QPointF(x + 3, y + 3), QPointF(x, y + 3)]))
-        p.setPen(QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap))
-        p.setBrush(Qt.NoBrush)
-        if self.isChecked():
-            p.drawLine(QPointF(x + 10, y - 3), QPointF(x + 15, y + 3))
-            p.drawLine(QPointF(x + 15, y - 3), QPointF(x + 10, y + 3))
-        else:
-            for r in (4, 7):
-                p.drawArc(QRectF(x + 7 - r, y - r, 2 * r, 2 * r), -50 * 16, 100 * 16)
+        self.setChecked(v == self.slider.minimum())
 
 
 def part_icon(kind: str, color: QColor, size: int = 16) -> QPixmap:
@@ -794,7 +1099,14 @@ def part_icon(kind: str, color: QColor, size: int = 16) -> QPixmap:
     p.setPen(Qt.NoPen)
     p.setBrush(color)
     s = size / 16
-    if kind == "save":  # floppy disk
+    if kind == "click":
+        p.scale(s, s)
+        p.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in ((10, 5), (9, 2), (7, 2), (3, 14), (13, 14), (12, 10))]))
+        p.drawLine(8, 11, 14, 3)
+        p.drawLine(11, 5, 13, 7)
+    elif kind == "save":  # floppy disk
         p.drawRoundedRect(QRectF(2 * s, 2 * s, 12 * s, 12 * s), 1.6 * s, 1.6 * s)
         p.setCompositionMode(QPainter.CompositionMode_Clear)
         p.drawRect(QRectF(4.5 * s, 2 * s, 6.5 * s, 4 * s))  # shutter opening
@@ -934,7 +1246,7 @@ UPDATE_CHANNEL_KEY = "updates/channel"
 FILL_BUILD_KEY = "fill/buildup"
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
-EDITOR_SPLIT_KEY = "window/editorSplit"
+EDITOR_SPLIT_KEY = "window/compactWaveSplit"
 RESOURCE_MODE_KEY = "playback/conserveResources"
 RECENT_KEY = "recent/files"
 BOOST = 6  # dB a part slider goes above the mix
@@ -1276,104 +1588,42 @@ def export_format() -> str | None:
     return v if v in FORMAT_NAMES else None
 
 
-def option_pix(kind: str | None, on: bool) -> QPixmap:
-    """The icon tile of an option card, or its radio mark when kind is None. A chosen one sits on the accent."""
-    app = QApplication.instance()
-    size = 40 if kind else 20
-    pix = QPixmap(size * 2, size * 2)
-    pix.setDevicePixelRatio(2)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(Qt.NoPen)
-    ink = on_accent(app) if on else QColor(127, 127, 127)
-    if kind:
-        p.setBrush(accent_color(app) if on else QColor(127, 127, 127, 40))
-        p.drawRoundedRect(QRectF(0, 0, size, size), 10, 10)
-        p.drawPixmap(QPointF(9, 9), part_icon(kind, ink, 22))
-    elif on:
-        p.setBrush(accent_color(app))
-        p.drawEllipse(QRectF(0, 0, size, size))
-        p.setPen(QPen(ink, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline(QPolygonF([QPointF(5.5, 10.5), QPointF(8.8, 13.6), QPointF(14.5, 6.8)]))
-    else:
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(127, 127, 127, 150), 1.5))
-        p.drawEllipse(QRectF(1, 1, size - 2, size - 2))
-    p.end()
-    return pix
-
-
-class OptionCard(QFrame):
-    """A selectable card: icon, title, one-line note, and the options of the choice, shown while it is chosen."""
-
-    picked = Signal()
-
-    def __init__(self, kind: str, title: str, note: str, body: QLayout):
-        super().__init__(objectName="option")
-        self.kind = kind
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.PointingHandCursor)
-        self.icon, self.mark = QLabel(), QLabel()
-        text = QVBoxLayout()
-        text.setSpacing(2)
-        text.addWidget(QLabel(title, objectName="optionTitle"))
-        text.addWidget(QLabel(note, objectName="optionNote"))
-        head = QHBoxLayout()
-        head.setSpacing(12)
-        head.addWidget(self.icon)
-        head.addLayout(text, 1)
-        head.addWidget(self.mark)
-        self.body = QWidget()
-        self.body.setCursor(Qt.ArrowCursor)
-        body.setContentsMargins(52, 2, 0, 2)  # under the title, past the icon
-        self.body.setLayout(body)
-        v = QVBoxLayout(self)
-        v.setContentsMargins(14, 12, 14, 12)
-        v.setSpacing(10)
-        v.addLayout(head)
-        v.addWidget(self.body)
-        self.set_on(False)
-
-    def set_on(self, on: bool):
-        self.on = on
-        self.setProperty("selected", on)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.icon.setPixmap(option_pix(self.kind, on))
-        self.mark.setPixmap(option_pix(None, on))
-        self.body.setVisible(on)
-
-    def mousePressEvent(self, e):
-        self.setFocus()
-        self.picked.emit()
-
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Space:
-            self.picked.emit()
-        else:
-            super().keyPressEvent(e)
-
-
 class ExportDialog(QDialog):
-    """What Save writes: one backing track in a chosen format, or a multitrack for a DAW. The choice is
-    remembered. target(fmt, multi) names the file or folder a choice would write."""
+    """Choose an audio mix or a DAW folder. Persist preferences only on acceptance."""
 
     def __init__(self, parent, target):
         super().__init__(parent)
         self.setWindowTitle(_("Сохранить"))
         self.target = target
-
-        self.fmt = Segmented([(_(name), key) for key, name in FORMAT_NAMES.items()], export_format())
+        self.modes = QButtonGroup(self)
+        rail = QFrame(objectName="saveRail")
+        sidebar = QVBoxLayout(rail)
+        sidebar.setContentsMargins(7, 9, 7, 9)
+        sidebar.setSpacing(5)
+        for i, (kind, title) in enumerate((("file", _("Бэктрек")), ("vocals", _("Для сцены")),
+                                           ("tracks", _("Мультитрек")))):
+            b = QPushButton(title, objectName="saveMode", checkable=True, autoDefault=False)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setIcon(QIcon(part_icon(kind, self.palette().text().color(), 18)))
+            b.setIconSize(QSize(18, 18))
+            self.modes.addButton(b, i)
+            sidebar.addWidget(b)
+        sidebar.addStretch()
+        self.modes.idClicked.connect(self._pick)
+        self.heading = QLabel(objectName="optionTitle")
+        self.pages = QStackedWidget()
+        backing = QWidget()
+        fmt = QVBoxLayout(backing)
+        fmt.setContentsMargins(0, 0, 0, 0)
+        fmt.setSpacing(10)
+        self.fmt = Segmented([(_(name), key) for key, name in FORMAT_NAMES.items()], export_format(), stretch=True)
         self.fmt.changed.connect(self._update)
-        fmt = QVBoxLayout()
-        fmt.setSpacing(6)
+        for b in self.fmt.group.buttons():
+            b.setAutoDefault(False)
         fmt.addWidget(QLabel(_("Формат"), objectName="field"))
         fmt.addWidget(self.fmt)
-        self.split = QCheckBox(_("Микс для сцены с кликом слева и музыкой справа"), checked=pref_bool(EXPORT_SPLIT, False))
-        self.split.setToolTip(_("Клик уходит в наушники барабанщика или в ваши, музыка в зал. Музыка сводится в моно."))
-        self.split.toggled.connect(self._update)
-        fmt.addWidget(self.split)
+        self.routing = QLabel(_("L   Клик в наушники      ·      R   Музыка в зал (моно)"), objectName="optionNote")
+        fmt.addWidget(self.routing)
         self.norm = QCheckBox(_("Ровная громкость −14 LUFS, как в стримингах"), checked=pref_bool(EXPORT_NORM, False))
         self.norm.setToolTip(_("Бэктреки из разных альбомов звучат одинаково громко. Пики не поднимаются выше −1 дБ, "
                                "поэтому динамичная песня может остаться чуть тише."))
@@ -1399,25 +1649,28 @@ class ExportDialog(QDialog):
             box.toggled.connect(self._update)
             files.addWidget(box)
 
-        self.backing = OptionCard("file", _("Бэктрек одним файлом"), _("Песня с отсчётом в одном аудиофайле"), fmt)
-        self.multi = OptionCard("tracks", _("Мультитрек для DAW"),
-                                _("Папка с WAV 32 бит float и MIDI, все файлы с первого такта"), files)
-        self.multi.setToolTip(_("Отдельная папка. Все файлы начинаются с первого такта, их можно положить в начало "
-                                "проекта Cubase, Logic или Reaper."))
-        self.cards = (self.backing, self.multi)
-        for c in self.cards:
-            c.picked.connect(lambda c=c: self._pick(c))
+        fmt.addStretch()
+        self.pages.addWidget(backing)
+        multi = QWidget()
+        files.setContentsMargins(0, 0, 0, 0)
+        files.insertWidget(0, QLabel(_("WAV 32 бит float и MIDI с первого такта"), objectName="optionNote"))
+        files.addStretch()
+        multi.setLayout(files)
+        self.pages.addWidget(multi)
 
         # What gets written and where
         self.kind_l = QLabel(objectName="field")
         self.name_l = QLabel(objectName="targetName")
         self.dir_l = QLabel(objectName="optionNote")
-        box = QFrame(objectName="target", minimumWidth=544)
+        box = QFrame(objectName="target")
         g = QGridLayout(box)
         g.setContentsMargins(14, 9, 14, 9)
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(2)
         g.addWidget(self.kind_l, 0, 0)
+        for label in (self.name_l, self.dir_l):
+            label.setTextFormat(Qt.PlainText)
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         g.addWidget(self.name_l, 0, 1)
         g.addWidget(self.dir_l, 1, 1)
         g.setColumnStretch(1, 1)
@@ -1430,38 +1683,61 @@ class ExportDialog(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 18, 18, 16)
         v.setSpacing(10)
-        v.addWidget(self.backing)
-        v.addWidget(self.multi)
-        v.addWidget(box)
-        v.addSpacing(6)
+        content = QVBoxLayout()
+        content.setSpacing(12)
+        content.addWidget(self.heading)
+        content.addWidget(self.pages)
+        content.addWidget(box)
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        body.addWidget(rail)
+        body.addLayout(content, 1)
+        v.addLayout(body)
+        v.addWidget(QFrame(objectName="hline"))
         v.addLayout(h)
-        v.setSizeConstraint(QLayout.SetFixedSize)  # the window follows the options of the chosen card
-        self._pick(self.multi if QSettings().value(EXPORT_MODE, "backing") == "multi" else self.backing)
+        self._pick(2 if QSettings().value(EXPORT_MODE, "backing") == "multi" else int(pref_bool(EXPORT_SPLIT, False)))
+        self.setMinimumWidth(650)
+        self.adjustSize()
 
-    def _pick(self, card: OptionCard):
-        for c in self.cards:
-            c.set_on(c is card)
-        card.setFocus()
+    def _pick(self, mode):
+        button = self.modes.button(mode)
+        button.setChecked(True)
+        button.setFocus()
+        self.heading.setText(button.text())
+        self.pages.setCurrentIndex(int(mode == 2))
+        self.routing.setVisible(mode == 1)
         self._update()
 
     def _update(self, *_args):
-        multi = self.multi.on
+        mode = self.modes.checkedId()
+        multi = mode == 2
         self.ok.setEnabled(not multi or any(b.isChecked() for b in self.boxes.values()))
-        out = self.target(self.fmt.value(), multi)
-        folder = str(out.parent)
-        home = str(Path.home())
-        if folder.startswith(home):
-            folder = "~" + folder[len(home):]
+        out = self.target(self.fmt.value(), multi, mode == 1)
         self.kind_l.setText(_("Папка") if multi else _("Файл"))
-        width = 440  # fits the target box at its narrowest
-        self.name_l.setText(self.name_l.fontMetrics().elidedText(out.name, Qt.ElideMiddle, width))
-        self.dir_l.setText(self.dir_l.fontMetrics().elidedText(folder, Qt.ElideLeft, width))
+        folder = str(out.parent)
+        if out.parent.is_relative_to(Path.home()):
+            folder = str(Path("~") / out.parent.relative_to(Path.home()))
         self.name_l.setToolTip(str(out))
+        self.dir_l.setToolTip(folder)
+        self._file_name, self._folder = out.name, folder
+        self._elide_target()
+
+    def _elide_target(self):
+        for label, text, elide in ((self.name_l, self._file_name, Qt.ElideMiddle),
+                                    (self.dir_l, self._folder, Qt.ElideLeft)):
+            label.setText(label.fontMetrics().elidedText(text, elide, label.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide_target()
 
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key_Up, Qt.Key_Down) and isinstance(self.focusWidget(), OptionCard):
-            self._pick(self.multi if e.key() == Qt.Key_Down else self.backing)
-        elif e.key() in (Qt.Key_Left, Qt.Key_Right) and self.focusWidget() is self.backing and self.backing.on:
+        if self.modes.checkedButton().hasFocus() and e.key() in (Qt.Key_Up, Qt.Key_Down):
+            index = (self.modes.checkedId() + (1 if e.key() == Qt.Key_Down else -1)) % 3
+            self._pick(index)
+            self.modes.button(index).setFocus()
+        elif (self.modes.checkedId() != 2 and self.modes.checkedButton().hasFocus()
+              and e.key() in (Qt.Key_Left, Qt.Key_Right)):
             i = self.fmt.values.index(self.fmt.value()) + (1 if e.key() == Qt.Key_Right else -1)
             self.fmt.set_value(self.fmt.values[min(max(i, 0), len(self.fmt.values) - 1)])
             self._update()
@@ -1470,9 +1746,10 @@ class ExportDialog(QDialog):
 
     def _accept(self):
         st = QSettings()
-        st.setValue(EXPORT_MODE, "multi" if self.multi.on else "backing")
+        mode = self.modes.checkedId()
+        st.setValue(EXPORT_MODE, "multi" if mode == 2 else "backing")
         st.setValue(EXPORT_FORMAT, self.fmt.value() or "")
-        st.setValue(EXPORT_SPLIT, self.split.isChecked())
+        st.setValue(EXPORT_SPLIT, mode == 1)
         st.setValue(EXPORT_NORM, self.norm.isChecked())
         for key, box in self.boxes.items():
             st.setValue(key, box.isChecked())
@@ -1480,7 +1757,7 @@ class ExportDialog(QDialog):
 
     def choice(self) -> dict | None:
         """None for the backing track, else which multitrack files to write."""
-        if not self.multi.on:
+        if self.modes.checkedId() != 2:
             return None
         return {"parts": self.boxes[EXPORT_PARTS].isChecked(), "click": self.boxes[EXPORT_CLICK].isChecked(),
                 "tempo": self.boxes[EXPORT_TEMPO].isChecked(), "clickwav": self.boxes[EXPORT_CLICKWAV].isChecked()}
@@ -1728,13 +2005,133 @@ class ProxyLinkDialog(QDialog):
             self.accept()
 
 
+class SongPreferences(QWidget):
+    """Edit the open song through its controls or store defaults for new songs."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window_ui = window
+        self.scope = Segmented([(_("Новые песни"), False), (_("Эта песня"), True)], stretch=True, rounded=True)
+        self.scope.setObjectName("console")
+        ready = bool(window.current and window.current.analysis and not window.job)
+        self.scope.group.button(1).setEnabled(ready)
+        self.scope.changed.connect(self._load)
+        self.copy = QPushButton(objectName="small", autoDefault=False, clicked=self._copy)
+        self.copy.setEnabled(ready)
+        self.note = QLabel(objectName="field", wordWrap=True)
+        self.speed = QSpinBox(minimum=50, maximum=100, suffix="%", keyboardTracking=False)
+        self.speed.setAccessibleName(_("Скорость"))
+        playback, grid = card(_("Воспроизведение"))
+        self.presets = {}
+        for pct in (75, 85, 90, 100):
+            b = QPushButton(f"{pct}%", checkable=True, objectName="percent", autoDefault=False)
+            b.clicked.connect(lambda checked, n=pct: self._set_speed(n))
+            self.presets[pct] = b
+        row(grid, _("Скорость"), *self.presets.values(), self.speed)
+        self.switches = {}
+        for key, label in (("count_enabled", _("Отсчёт")), ("click_all", _("Метроном")), ("fill", _("Заполнение пауз"))):
+            switch = self.switches[key] = Switch(label)
+            r = grid.rowCount()
+            grid.addWidget(QLabel(label), r, 0, 1, 2)
+            grid.addWidget(switch, r, 1, Qt.AlignRight)
+            switch.toggled.connect(lambda on, k=key: self._change(k, on))
+
+        click, levels = card(_("Дорожка клика"))
+        self.gain = Fader(_("Дорожка клика"), MUTE, BOOST)
+        self.pan = QSlider(Qt.Horizontal, minimum=-100, maximum=100, tickInterval=25,
+                           tickPosition=QSlider.TicksBelow, accessibleName=_("Панорама"))
+        self.gain_text = QLabel(minimumWidth=60, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        self.pan_text = QLabel(minimumWidth=60, alignment=Qt.AlignRight | Qt.AlignVCenter)
+        for i, (text, slider, value) in enumerate(((_("Громкость"), self.gain, self.gain_text),
+                                                   (_("Панорама"), self.pan, self.pan_text))):
+            levels.addWidget(QLabel(text), i, 0)
+            levels.addWidget(slider, i, 1)
+            levels.addWidget(value, i, 2)
+            levels.addWidget(window._icon_button("reset", _("Сбросить"), lambda checked=False, s=slider: s.setValue(0)), i, 3)
+        levels.setColumnStretch(1, 1)
+        levels.addWidget(QLabel(_("Общий канал отсчёта, метронома и заполнения пауз."), objectName="field",
+                                wordWrap=True), 2, 0, 1, 4)
+        self.speed.valueChanged.connect(lambda n: self._change("speed", n))
+        self.gain.valueChanged.connect(lambda n: self._change("part/click", n))
+        self.pan.valueChanged.connect(lambda n: self._change("pan/click", n))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        for widget in (self.scope, playback, click):
+            layout.addWidget(widget)
+        footer = QHBoxLayout()
+        footer.addWidget(self.note, 1)
+        footer.addWidget(self.copy)
+        layout.addLayout(footer)
+        self._load()
+
+    def _set_speed(self, n):
+        self.speed.setValue(n)
+        self._labels()
+
+    def _labels(self):
+        for n, button in self.presets.items():
+            button.setChecked(n == self.speed.value())
+        db, pan = self.gain.value(), self.pan.value()
+        self.gain_text.setText("−∞" if db == MUTE else _("{v:+d} дБ", v=db))
+        self.pan_text.setText(("L " if pan < 0 else "R ") + str(abs(pan)) + "%" if pan else "C")
+
+    def _load(self, *_args):
+        song = self.scope.value()
+        w = self.window_ui
+        self.note.setTextFormat(Qt.PlainText)
+        self.note.setText(w.current.path.stem if song else _("Для песен, открытых впервые"))
+        self.copy.setText(_("Как для новых песен") if song else _("Взять из песни"))
+        self.pan.setEnabled(not song or (w.pcm is not None and w.pcm.shape[1] == 2))
+        values = w.song_options() if song else song_defaults()
+        for key, control in self._controls().items():
+            with QSignalBlocker(control):
+                if key in self.switches:
+                    control.setChecked(values[key])
+                else:
+                    control.setValue(values[key])
+        self._labels()
+
+    def _controls(self):
+        return {**self.switches, "speed": self.speed, "part/click": self.gain, "pan/click": self.pan}
+
+    def _change(self, key, value):
+        self._labels()
+        if self.scope.value():
+            self.window_ui.apply_song_option(key, value)
+        else:
+            QSettings().setValue(FILL_KEY if key == "fill" else DEFAULTS + key, value)
+
+    def _copy(self):
+        values = song_defaults() if self.scope.value() else self.window_ui.song_options()
+        for key, value in values.items():
+            self._change(key, value)
+        self._load()
+
+
+def song_defaults():
+    return {"speed": default_int("speed", 100, 50, 100),
+            "count_enabled": pref_bool(DEFAULTS + "count_enabled", True),
+            "click_all": pref_bool(DEFAULTS + "click_all", False), "fill": pref_bool(FILL_KEY, True),
+            "part/click": default_int("part/click", 0, MUTE, BOOST),
+            "pan/click": default_int("pan/click", 0, -100, 100)}
+
+
+def default_int(key, fallback, low, high):
+    try:
+        value = int(QSettings().value(DEFAULTS + key, fallback))
+    except (ValueError, TypeError):
+        return fallback
+    return value if low <= value <= high else fallback
+
+
 class PrefsDialog(QDialog):
     """Application preferences."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(_("Настройки"))
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(660)
         st = QSettings()
 
         out, g = card(_("Сохранение"))
@@ -1816,12 +2213,34 @@ class PrefsDialog(QDialog):
         self._count_cache()
 
         close = QPushButton(_("Готово"), objectName="primary", clicked=self.accept)
-        contents = QWidget()
-        v = QVBoxLayout(contents)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.addWidget(out)
-        v.addWidget(look)
-        v.addWidget(updates)
+        self.pages = QStackedWidget()
+        self.menu = QButtonGroup(self)
+        rail = QFrame(objectName="saveRail")
+        sidebar = QVBoxLayout(rail)
+        sidebar.setContentsMargins(7, 9, 7, 9)
+        sidebar.setSpacing(5)
+
+        def page(name, icon, *cards):
+            button = QPushButton(name, objectName="saveMode", checkable=True, autoDefault=False)
+            button.setIcon(QIcon(part_icon(icon, self.palette().text().color(), 18)))
+            button.setIconSize(QSize(18, 18))
+            button.setCursor(Qt.PointingHandCursor)
+            sidebar.addWidget(button)
+            contents = QWidget()
+            layout = QVBoxLayout(contents)
+            layout.setContentsMargins(1, 1, 1, 1)
+            for widget in cards:
+                layout.addWidget(widget)
+            layout.addStretch()
+            scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+            scroll.setWidget(contents)
+            self.menu.addButton(button, self.pages.addWidget(scroll))
+            return button
+
+        self.song_options = SongPreferences(parent)
+        page(_("Песни"), "click", self.song_options).setChecked(True)
+        page(_("Интерфейс"), "tracks", look)
+        page(_("Сохранение"), "save", out)
         performance, performance_grid = card(_("Производительность"))
         conserve = QCheckBox(_("Щадящий режим воспроизведения"), checked=pref_bool(RESOURCE_MODE_KEY, True))
         conserve.setToolTip(_("Тяжёлая подготовка звука выполняется, пока воспроизведение остановлено."))
@@ -1837,9 +2256,10 @@ class PrefsDialog(QDialog):
             scale.addItem(f"{pct}%", str(pct))
         scale.setCurrentIndex(max(0, scale.findData(str(QSettings().value("editor/scale", "100")))))
         scale.currentIndexChanged.connect(lambda _i: QSettings().setValue("editor/scale", scale.currentData()))
-        row(performance_grid, _("Масштаб после перезапуска"), scale)
-        v.addWidget(performance)
-        v.addWidget(cache)
+        row(g2, _("Масштаб после перезапуска"), scale)
+        page(_("Система"), "threshold", performance)
+        page(_("Кэш"), "file", cache)
+        page(_("Обновления"), "reset", updates)
         from .core import cloud
 
         if cloud_key():
@@ -1855,7 +2275,6 @@ class PrefsDialog(QDialog):
             proxy_save = QPushButton(_("Сохранить"), objectName="small", clicked=self._save_proxy)
             row(proxy_grid, "SOCKS5", self.proxy_edit, proxy_save)
             proxy_grid.addWidget(self.proxy_note, proxy_grid.rowCount(), 0, 1, 2)
-            v.addWidget(self.proxy_box)
             box, g4 = card(_("Ключ Count-In"))
             self.cloud = QCheckBox(_("Разделять песни на сервере Count-In"), checked=pref_bool(CLOUD_KEY, False))
             self.cloud.toggled.connect(self._cloud_toggled)
@@ -1882,18 +2301,22 @@ class PrefsDialog(QDialog):
             policy.currentIndexChanged.connect(lambda _i: QSettings().setValue("cloud/fallback", policy.currentData()))
             row(g4, _("При ошибке облака"), policy)
             self.key_box = box
-            v.addWidget(box)
+            self.cloud_page = page(_("Облако"), "speaker", box, self.proxy_box)
             self.cloud_job = Job(lambda _job: cloud.me())
             self.cloud_job.signals.done.connect(self._cloud_info)
             self.cloud_job.signals.failed.connect(self._cloud_refused)
             self.pool.start(self.cloud_job)
+        sidebar.addStretch()
+        self.menu.idClicked.connect(self.pages.setCurrentIndex)
         dialog = QVBoxLayout(self)
-        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-        scroll.setWidget(contents)
-        dialog.addWidget(scroll)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addWidget(rail)
+        body.addWidget(self.pages, 1)
+        dialog.addLayout(body, 1)
         if sys.platform != "darwin":  # Mac settings windows save at once and close by the title bar
             dialog.addWidget(close, 0, Qt.AlignRight)
-        self.resize(550, min(contents.sizeHint().height() + 65, self.screen().availableGeometry().height() - 64))
+        self.resize(730, min(555, self.screen().availableGeometry().height() - 64))
         self._update()
 
     def _save_proxy(self):
@@ -1946,6 +2369,8 @@ class PrefsDialog(QDialog):
         QSettings().setValue(CLOUD_KEY, False)
         self.key_box.hide()
         self.proxy_box.hide()
+        self.menu.button(0).click()
+        self.cloud_page.hide()
         self.proxy_edit.clear()
         self.parent().check_music_access()
 
@@ -2126,6 +2551,9 @@ class Window(QMainWindow):
         self.updateFound.connect(self._update_found)
         self.updateProgress.connect(self._update_progress)
         self.updateReady.connect(self._update_ready)
+        self.practice_data = {}
+        self.practice_task = self.stage_view = None
+        self.practice_timer = QTimer(self, singleShot=True, interval=850, timeout=self._practice_next)
         self._build_menu()
         self._build_body()
         self._show_recent()
@@ -2148,6 +2576,7 @@ class Window(QMainWindow):
             self._nudge_selection(bool(e.modifiers() & Qt.AltModifier), 1 if e.key() == Qt.Key_Right else -1)
             return True
         if (e.type() == QEvent.KeyPress and e.key() == Qt.Key_Escape and not e.modifiers()
+                and not isinstance(obj, GainEdit)
                 and isinstance(obj, QWidget) and obj.window() is self
                 and QApplication.activeModalWidget() is None and QApplication.activePopupWidget() is None
                 and self.wave.clear_selection()):
@@ -2233,6 +2662,8 @@ class Window(QMainWindow):
         play.addAction(_("Предыдущая пауза") + "\t←", lambda: self._jump_pause(-1))
         play.addAction(_("Следующая пауза") + "\t→", lambda: self._jump_pause(1))
         play.addAction(_("Петля") + "\tL", self._toggle_loop)
+        self.trim = play.addAction(_("Обрезать тишину в начале"))
+        self.trim.setCheckable(True)
         self.loop_count_a = play.addAction(_("Отсчёт перед каждым кругом"))
         self.loop_count_a.setCheckable(True)
         self.loop_count_a.toggled.connect(self._apply_loop)
@@ -2252,6 +2683,16 @@ class Window(QMainWindow):
         view.addAction(_("Весь трек"), QKeySequence("Ctrl+0"), self._zoom_fit)
         self.zoom_selection_a = view.addAction(_("Масштаб по выделению"), self._zoom_selection)
         self.zoom_selection_a.setEnabled(False)
+        view.addSeparator()
+        self.stage_a = view.addAction(_("Режим репетиции"), QKeySequence("F11"), self._rehearse)
+        self.views = {}
+        for key, text in (("colour", _("Волна по частотам")), ("chords", _("Аккорды")),
+                          ("stems", _("Волны инструментов")), ("tuning", _("Подсказка строя гитары"))):
+            option = view.addAction(text)
+            option.setCheckable(True)
+            option.setChecked(pref_bool("view/" + key, key == "tuning"))
+            option.toggled.connect(lambda on, k=key: self._practice_toggle(k, on))
+            self.views[key] = option
 
         if sys.platform == "darwin":
             win = mb.addMenu(_("Окно"))
@@ -2277,69 +2718,133 @@ class Window(QMainWindow):
         self.addAction(key_a)
 
     def _header(self) -> QWidget:
-        """Three cards like the ones under the waveform: the song and what the detector found, its key and
-        file, then the speaker level over the file buttons."""
         head = QWidget(objectName="header")
         h = QHBoxLayout(head)
-        h.setContentsMargins(22, 12, 22, 4)
-        h.setSpacing(12)
-
-        song = QFrame(objectName="card")
-        sv = QVBoxLayout(song)
-        sv.setContentsMargins(14, 12, 14, 12)
-        sv.setSpacing(2)
+        h.setContentsMargins(16, 4, 16, 3)
+        h.setSpacing(8)
+        self.song_card = song_card = QFrame(objectName="songCard")
+        row = QHBoxLayout(song_card)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(10)
+        self.cover = QLabel(alignment=Qt.AlignCenter, visible=False)
+        self.cover.setFixedSize(60, 60)
+        row.addWidget(self.cover)
+        song = QVBoxLayout()
+        song.setSpacing(1)
         self.title = QLabel("Count-In", objectName="title")
-        self.subtitle = QLabel(objectName="subtitle")
-        for w in (self.title, self.subtitle, self.detector, self.warning):
-            w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            sv.addWidget(w)
-        sv.addStretch()
-        h.addWidget(song, 1)
+        self.title.setStyleSheet("font-size:18px;font-weight:600")
+        self.subtitle = QLabel(objectName="artist", visible=False)
+        self.album_l = QLabel(objectName="subtitle", visible=False)
+        for label in (self.title, self.subtitle, self.album_l, self.warning):
+            label.setTextFormat(Qt.PlainText)
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        song.addWidget(self.subtitle)
+        song.addWidget(self.title)
+        song.addWidget(self.album_l)
+        song.addWidget(self.warning)
+        self.warning.hide()
+        row.addLayout(song, 1)
 
-        self.info_card, g = card(_("Тональность"))
-        self.key_l = QLabel("—", objectName="keyBig")
+        recording = QFrame(objectName="console")
+        info = QHBoxLayout(recording)
+        info.setContentsMargins(14, 4, 8, 4)
+        info.setSpacing(12)
+        details = QVBoxLayout()
+        details.setSpacing(4)
+        details.setAlignment(Qt.AlignVCenter)
+        clock = QLabel()
+        clock.setPixmap(glyph("clock", QColor("#8995a6"), 16).pixmap(16, 16))
+        self.length_l = QLabel("—", objectName="cardTitle")
+        self.format_l = QLabel(objectName="fileFormat", textFormat=Qt.PlainText, visible=False)
+        self._line(details, clock, self.length_l, self.format_l, None)
+        self.file_l = QLabel("—", objectName="subtitle", textFormat=Qt.PlainText)
+        details.addWidget(self.file_l)
+        info.addLayout(details, 1)
+        key = QFrame(objectName="songKey")
+        key.setMinimumSize(76, 58)
+        key_box = QVBoxLayout(key)
+        key_box.setContentsMargins(10, 2, 10, 2)
+        key_box.setSpacing(0)
+        self.key_l = QLabel("—", alignment=Qt.AlignCenter)
+        self.key_l.setStyleSheet("font-size:26px;font-weight:650")
         self.key_l.setToolTip(_("Тональность оценена по спектру всей песни, проверьте её на слух"))
-        self.length_l = QLabel(objectName="subtitle")
-        self.file_l = QLabel(objectName="subtitle")
-        g.addWidget(self.key_l, 0, 0, 1, 2)
-        g.addWidget(self.length_l, 1, 0, 1, 2)
-        g.addWidget(self.file_l, 2, 0, 1, 2)
-        self.info_card.setFixedWidth(250)  # a long file line never widens the card and shifts its neighbours
-        self.length_l.setText("—")  # placeholders keep the header the same height with or without a song
-        self.file_l.setText("—")
-        h.addWidget(self.info_card, 0)
-
-        # Speaker level of the playback; never part of the saved file
-        self.meters["master"] = Meter()
+        key_box.addWidget(self.key_l)
+        self.tuning = QLabel(_("Тональность"), objectName="subtitle", alignment=Qt.AlignCenter)
+        self.tuning.setToolTip(_("Возможный строй по низким нотам гитары. Проверьте на слух."))
+        key_box.addWidget(self.tuning)
+        info.addWidget(key, 0, Qt.AlignVCenter)
+        output_card, output = self._panel()
         self.out_pct = QLabel(objectName="unit")
-        acts, g = card(_("Громкость вывода"), self.meters["master"], self.out_pct)
-        self.speaker = QLabel(toolTip=_("Громкость прослушивания"))
-        self.out_volume = QSlider(Qt.Horizontal, minimum=0, maximum=100, minimumWidth=120,
+        self.out_pct.setToolTip(_("Громкость прослушивания"))
+        self.out_volume = QSlider(Qt.Horizontal, minimum=0, maximum=100, minimumWidth=68,
                                   toolTip=_("Громкость прослушивания"), accessibleName=_("Громкость прослушивания"))
-        self.out_volume.setValue(int(output_volume() * 100))
+        self.out_volume.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+        self.out_volume.setValue(round(output_volume() * 100))
+        self.out_pct.setText(f"{self.out_volume.value()}%")
         self.out_volume.setFocusPolicy(Qt.TabFocus)
+        self.speaker = MuteButton(self.out_volume, _("Выключить выход"))
+        self.speaker.setObjectName("outputMute")
+        self.speaker.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+        self.speaker.setText("")
+        self.speaker.setCursor(Qt.PointingHandCursor)
+        self.speaker.setIconSize(QSize(20, 20))
+        self.speaker.toggled.connect(self._speaker_icon)
         self.out_volume.valueChanged.connect(self._output_volume)
         self._speaker_icon()
-        g.addWidget(self.speaker, 0, 0, Qt.AlignVCenter)
-        g.addWidget(self.out_volume, 0, 1, Qt.AlignVCenter)
+        self.out_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.out_pct.setFixedWidth(max(48, self.out_pct.fontMetrics().horizontalAdvance("100%") + 4))
+        output.addStretch()
+        self._line(output, self.speaker, self.out_volume, self.out_pct)
+        self.output_meter = Meter()
+        self._tint_channels()
+        output.addWidget(self.output_meter)
+        output.addStretch()
+        output_card.setMinimumWidth(190)
 
-        # File buttons along the card's bottom edge, under the same rule the tempo card uses
-        self.open_b = QPushButton(_("Открыть…"), objectName="headBtn", clicked=self._open_dialog)
-        self.downloads_b = QPushButton(_("Скачанные песни…"), objectName="headBtn", clicked=self._open_downloads)
-        self.save_b = QPushButton(_("Сохранить"), objectName="headBtn", clicked=self._save,
-                                  toolTip=QKeySequence(QKeySequence.Save).toString(QKeySequence.NativeText))
-        self.save_b.setProperty("accent", True)
-        self.music_b = QPushButton(_("Поиск музыки…"), objectName="headBtn", clicked=self._open_music, visible=False)
-        self.close_b = QPushButton(_("Закрыть"), objectName="headBtn", clicked=self._close_track,
-                                   toolTip=QKeySequence(QKeySequence.Close).toString(QKeySequence.NativeText))
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        for b in (self.open_b, self.downloads_b, self.music_b, self.close_b, self.save_b):
+        def tile(text, icon, action):
+            b = QToolButton(objectName="fileTile", text=text, clicked=action)
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            b.setProperty("glyph", icon)
+            b.setIcon(glyph(icon, self.palette().text().color(), 22))
+            b.setIconSize(QSize(22, 22))
+            b.setFixedHeight(60)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             b.setFocusPolicy(Qt.TabFocus)
-            buttons.addWidget(b, 1)
-        acts.layout().addWidget(QFrame(objectName="hline"))
-        acts.layout().addLayout(buttons)
-        h.addWidget(acts, 0)
+            b.setCursor(Qt.PointingHandCursor)
+            return b
+
+        self.open_b = tile(_("Открыть"), "folder", self._open_dialog)
+        self.open_b.setToolTip(_("Открыть аудиофайл или несколько песен для сет-листа."))
+        self.open_b.setProperty("accent", True)
+        self.downloads_b = tile(_("Загрузки"), "downloads", self._open_downloads)
+        self.downloads_b.setToolTip(_("Скачанные песни…"))
+        self.save_b = tile(_("Сохранить"), "save", self._save)
+        self.save_b.setToolTip(_("Сохранить песню с текущими настройками") + " · " + QKeySequence(QKeySequence.Save).toString(QKeySequence.NativeText))
+        self.music_b = tile(_("Поиск музыки…"), "play", self._open_music)
+        self.music_b.setToolTip(_("Поиск музыки…"))
+        self.music_b.hide()
+        self.close_b = tile(_("Закрыть"), "close", self._close_track)
+        self.close_b.setAccessibleName(_("Закрыть трек"))
+        self.close_b.setToolTip(_("Закрыть трек") + " · " + QKeySequence(QKeySequence.Close).toString(QKeySequence.NativeText))
+        files = QFrame(objectName="console")
+        buttons = QGridLayout(files)
+        buttons.setContentsMargins(8, 4, 8, 4)
+        buttons.setSpacing(4)
+        for i, button in enumerate((self.open_b, self.downloads_b, self.save_b, self.close_b)):
+            buttons.setColumnStretch(i, 1)
+            buttons.addWidget(button, 0, i)
+        buttons.addWidget(self.music_b, 0, 4)
+        for widget in (files, song_card, recording, output_card):
+            widget.setFixedHeight(72)
+        files.setMaximumWidth(492)
+        # Reserve the format and time even on the drop page, so Close stays put.
+        recording.setMinimumWidth(244)
+        recording.setMaximumWidth(316)
+        output_card.setMaximumWidth(320)
+        h.addWidget(files, 29)
+        h.addWidget(song_card, 32)
+        h.addWidget(recording, 20)
+        h.addWidget(output_card, 19)
         return head
 
     def _build_body(self):
@@ -2350,6 +2855,7 @@ class Window(QMainWindow):
         drop = ClickLabel(_("Перетащите сюда трек или щёлкните, чтобы выбрать\n\nmp3, FLAC, ALAC, WAV, AIFF, OGG, M4A"),
                           objectName="drop", alignment=Qt.AlignCenter, cursor=Qt.PointingHandCursor)
         drop.clicked.connect(self._open_dialog)
+        drop.setToolTip(_("Открыть аудиофайл или несколько песен для сет-листа."))
         dv.addWidget(drop, 1)
         self.recent_box = QWidget()
         self.recent_v = QVBoxLayout(self.recent_box)
@@ -2363,7 +2869,8 @@ class Window(QMainWindow):
         v = QVBoxLayout(body)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        v.addWidget(self._header())
+        self.header = self._header()
+        v.addWidget(self.header)
         v.addWidget(self.stack, 1)
         self.setCentralWidget(body)
 
@@ -2389,6 +2896,7 @@ class Window(QMainWindow):
         self.prog_phrase = QLabel(objectName="progPhrase", alignment=Qt.AlignCenter, wordWrap=True)
         self.prog_phrase.setFixedWidth(540)
         self.cancel_b = QPushButton(_("Отмена"), objectName="tool", clicked=self._cancel)
+        self.cancel_b.setToolTip(_("Остановить текущую операцию"))
         self.cancel_b.setFocusPolicy(Qt.TabFocus)
         for w in (self.prog_label, self.prog_why):
             v.addWidget(w, 0, Qt.AlignHCenter)
@@ -2450,7 +2958,10 @@ class Window(QMainWindow):
 
     def changeEvent(self, e):
         if e.type() == QEvent.PaletteChange:  # light or dark appearance: redraw the glyphs in the new text colour
-            for b in self.findChildren(QPushButton):
+            if hasattr(self, "speaker"):
+                self._speaker_icon()
+                self._tint_channels()
+            for b in self.findChildren(QAbstractButton):
                 if b.property("glyph"):
                     b.setIcon(glyph(b.property("glyph"), self.palette().text().color(), b.iconSize().width()))
         super().changeEvent(e)
@@ -2486,11 +2997,10 @@ class Window(QMainWindow):
     # --- transport and navigation ---
 
     def _transport(self) -> QWidget:
-        """Transport bar under the mini-map: to the count-in, previous pause, play, next pause, the position,
-        pause tools, zoom and help."""
+        """Playback, speed and pitch controls under the overview."""
         bar = QFrame(objectName="transport")
         h = QHBoxLayout(bar)
-        h.setContentsMargins(10, 6, 10, 6)
+        h.setContentsMargins(10, 3, 10, 3)
         h.setSpacing(4)
         self.play_b = glyph_button("play", _("Пробел"), self._play, "tplay", on_accent(QApplication.instance()))
         for b in (glyph_button("start", _("К отсчёту (Home)"), self._to_start),
@@ -2508,83 +3018,105 @@ class Window(QMainWindow):
         lh = QHBoxLayout(lcd)
         lh.setContentsMargins(12, 3, 12, 3)
         lh.setSpacing(8)
-        self.lcd_time = QLabel(objectName="lcdTime", minimumWidth=96)  # room for "−0:03.36" in the count-in
-        self.lcd_bar = QLabel(objectName="lcdSub", minimumWidth=52)
+        self.lcd_time = QLabel(objectName="lcdTime", alignment=Qt.AlignCenter)
+        # Qt's macOS "monospace" alias can resolve to the proportional system font.
+        clock_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        if sys.platform == "darwin":
+            clock_font.setFamily("Menlo")
+        self.lcd_time.setStyleSheet(f'font-family:"{clock_font.family()}"')
+        self.lcd_time.setTextFormat(Qt.PlainText)
+        lcd.setToolTip(_("Время воспроизведения. Отрицательное значение показывает, сколько осталось до начала песни."))
+        self.lcd_bar = QLabel(objectName="lcdSub", alignment=Qt.AlignCenter)
         lh.addWidget(self.lcd_time)
         lh.addWidget(self.lcd_bar)
         h.addWidget(lcd)
-
-        # Pause fill: title, the count in a chip like the clock, and buttons like the tempo card's
-        def vsep() -> QFrame:
-            line = QFrame(objectName="vsep", fixedWidth=1, fixedHeight=24)  # short of the bar's edges
-            return line
-
-        h.addSpacing(6)
-        h.addWidget(vsep())
-        h.addSpacing(6)
-        h.addWidget(QLabel(_("Паузы"), objectName="groupTitle", toolTip=_("Заполнение пауз")))
-        h.addSpacing(4)
-
-        # − count + as in the tempo card: minus removes the current pause, plus makes one at the play position
-        h.addWidget(glyph_button("minus", _("Убрать текущую паузу"), self._remove_pause, "round"))
-        chip = QFrame(objectName="lcd")
-        ch = QHBoxLayout(chip)
-        ch.setContentsMargins(10, 3, 10, 3)
-        self.pause_l = QLabel(objectName="chipText", alignment=Qt.AlignCenter, minimumWidth=56)
-        ch.addWidget(self.pause_l)
-        h.addWidget(chip)
-        h.addWidget(glyph_button("plus", keys(_("Сделать паузой такт под плейхедом. Чтобы взять несколько тактов, протяните по волне.")),
-                                 self._add_pause, "round"))
+        h.addStretch()
+        presets = QFrame(objectName="presets")
+        speeds = QHBoxLayout(presets)
+        speeds.setContentsMargins(3, 3, 3, 3)
+        speeds.setSpacing(2)
+        self.speed_presets = {}
+        for pct in (75, 85, 90, 100):
+            button = QPushButton(f"{pct}%", objectName="percent", checkable=True,
+                                 checked=self.speed == pct, focusPolicy=Qt.TabFocus)
+            button.clicked.connect(lambda _on, value=pct: self._set_speed(value))
+            self.speed_presets[pct] = button
+            button.setToolTip(f"{_('Скорость')} · {pct}%")
+            speeds.addWidget(button)
+        h.addWidget(presets)
+        h.addSpacing(10)
+        h.addWidget(glyph_button("minus", _("Медленнее на 1%"), lambda: self._set_speed(self.speed - 1), "round"))
+        self.speed_spin = QSpinBox(minimum=50, maximum=100, value=self.speed, suffix="%",
+                                   keyboardTracking=False, accessibleName=_("Скорость"))
+        self.speed_spin.setAlignment(Qt.AlignCenter)
+        self.speed_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.speed_spin.setFrame(False)
+        self.speed_spin.lineEdit().setMinimumWidth(76)
+        self.speed_spin.lineEdit().setStyleSheet("background:transparent;border:none;padding:0;")
+        self.speed_spin.setToolTip(_("Скорость прослушивания и сохранения. Тон не меняется, отсчёт и хай-хэт встают на замедленную сетку. Ниже 80% звук размывается, но разбирать ноты это не мешает."))
+        self.speed_spin.valueChanged.connect(self._set_speed)
+        self.speed_spin.editingFinished.connect(self.speed_spin.clearFocus)
+        h.addWidget(self.speed_spin)
+        h.addWidget(glyph_button("plus", _("Быстрее на 1%"), lambda: self._set_speed(self.speed + 1), "round"))
+        self.speed_bpm_l = QLabel(objectName="lcdSub", toolTip=_("Темп с учётом скорости"))
+        h.addWidget(self.speed_bpm_l)
+        h.addStretch()
         help_b = QPushButton("?", objectName="tbtn", clicked=self._help, toolTip=_("Справка Count-In"))
         help_b.setFocusPolicy(Qt.TabFocus)
 
-        # Speed: − percent +, slower with the pitch kept; steps of 5% from 50% to 100%; below 80% the stretch smears the sound
-        h.addSpacing(6)
-        h.addWidget(vsep())
-        h.addSpacing(6)
-        h.addWidget(QLabel(_("Скорость"), objectName="groupTitle"))
-        h.addSpacing(4)
-        h.addWidget(glyph_button("minus", _("Медленнее на 5%, тон не меняется"), lambda: self._set_speed(self.speed - 5), "round"))
-        schip = QFrame(objectName="lcd")
-        sh = QHBoxLayout(schip)
-        sh.setContentsMargins(10, 3, 10, 3)
-        self.speed_l = QLabel("100%", objectName="chipText", alignment=Qt.AlignCenter, minimumWidth=48)
-        self.speed_l.setToolTip(_("Скорость прослушивания и сохранения. Тон не меняется, отсчёт и хай-хэт встают на замедленную сетку. Ниже 80% звук размывается, но разбирать ноты это не мешает."))
-        sh.addWidget(self.speed_l)
-        h.addWidget(schip)
-        h.addWidget(glyph_button("plus", _("Быстрее на 5%"), lambda: self._set_speed(self.speed + 5), "round"))
-        self.speed_bpm_l = QLabel(objectName="lcdSub")  # the tempo it plays at
-        self.speed_bpm_l.setToolTip(_("Темп с учётом скорости"))
-        h.addSpacing(6)
-        h.addWidget(self.speed_bpm_l)
-
-        # Key: semitones up or down, tempo kept
-        h.addSpacing(6)
-        h.addWidget(vsep())
-        h.addSpacing(6)
         h.addWidget(QLabel(_("Тон"), objectName="groupTitle"))
         h.addSpacing(4)
         h.addWidget(glyph_button("minus", _("На полтона ниже"), lambda: self._set_semis(self.semis - 1), "round"))
-        tchip = QFrame(objectName="lcd")
-        th = QHBoxLayout(tchip)
-        th.setContentsMargins(10, 3, 10, 3)
         self.semis_l = QLabel("0", objectName="chipText", alignment=Qt.AlignCenter, minimumWidth=32)
         self.semis_l.setToolTip(_("Сдвиг тона в полутонах, темп не меняется. −1 подходит для строя Eb, −2 для строя D. Сохранённый файл тоже сдвигается."))
-        th.addWidget(self.semis_l)
-        h.addWidget(tchip)
+        h.addWidget(self.semis_l)
         h.addWidget(glyph_button("plus", _("На полтона выше"), lambda: self._set_semis(self.semis + 1), "round"))
-        h.addStretch()
-        h.addWidget(vsep())
-        h.addSpacing(6)
-        for b in (glyph_button("minus", _("Отдалить"), lambda: self._zoom(2.0)),
-                  glyph_button("plus", _("Приблизить"), lambda: self._zoom(0.5)),
-                  glyph_button("fit", _("Весь трек"), self._zoom_fit)):
-            h.addWidget(b)
-        h.addSpacing(6)
-        h.addWidget(vsep())
-        h.addSpacing(6)
+        h.addSpacing(12)
         h.addWidget(help_b)
         return bar
+
+    def _size_transport(self, large):
+        if getattr(self, "_large_transport", None) == large:
+            return
+        self._large_transport = large
+        row = self.transport.layout()
+        row.setContentsMargins(12, 8 if large else 4, 12, 8 if large else 4)
+        row.setSpacing(8 if large else 2)
+        self.transport.setStyleSheet("""
+            QPushButton#tbtn, QPushButton#round {
+                min-width:50px; max-width:50px; min-height:50px; max-height:50px; border-radius:25px; font-size:19px; }
+            QPushButton#tplay { min-width:68px; max-width:68px; min-height:68px; max-height:68px; border-radius:34px; }
+            QFrame#presets { border-radius:25px; }
+            QPushButton#percent { min-width:66px; min-height:44px; border-radius:22px; font-size:18px; }
+            #lcdTime { font-size:25px; }
+            #groupTitle, #lcdSub { font-size:16px; }
+            #chipText { font-size:21px; }
+        """ if large else "")
+        for b in self.transport.findChildren(GlyphButton):
+            size = (32 if b is self.play_b else 24) if large else 18
+            b.setIconSize(QSize(size, size))
+            if kind := b.property("glyph"):
+                b.setIcon(glyph(kind, self.palette().text().color(), size))
+        self.play_b.setIcon(glyph(self.play_b.property("playState") or "play", on_accent(QApplication.instance()),
+                                  self.play_b.iconSize().width()))
+        width, height = (100, 50) if large else (76, 36)
+        self.speed_spin.setFixedSize(width, height)
+        self.speed_spin.lineEdit().setMinimumWidth(width)
+        self.speed_spin.setStyleSheet(
+            f"QSpinBox {{border:1px solid #658edd;border-radius:{height // 2}px;font-size:{21 if large else 17}px;"
+            "font-weight:600;padding:0;background:rgba(64,133,245,.08)}")
+        self.transport.ensurePolished()
+        # Reserve the longest readouts before sizing the scroll area. Crossing its
+        # scrollbar threshold would change the height available to the waveform.
+        for label, samples in (
+            (self.lcd_time, ("−00:00.00\u2007",)),
+            (self.lcd_bar, (_("отсчёт"), _("такт {n}", n=888))),
+            (self.speed_bpm_l, (_("→ {bpm} BPM", bpm="888.8"),)),
+        ):
+            label.ensurePolished()
+            label.setFixedWidth(max(label.fontMetrics().horizontalAdvance(s) for s in samples) + 4)
+        self.transport.layout().activate()
+        self.transport_strip.setFixedHeight(self.transport.sizeHint().height() + 2)
 
     def _step_setlist(self, d: int):
         t = self.current
@@ -2666,19 +3198,15 @@ class Window(QMainWindow):
         if self.play_start is not None or self.want_play:
             self._play_at(at, preroll=True)
 
-    def _click_mute(self, on: bool):
-        self.click_mute.setIcon(QIcon(part_icon("muted" if on else "speaker", QColor(127, 127, 127), 16)))
-        if hasattr(self, "parts"):  # the part sliders come later in the build
-            self._gains()
-
-    def _solo(self, name: str, on: bool):
-        self.player.solo = {n for n, b in self.solo_b.items() if b.isChecked()} | (
-            {"click"} if self.solo_b_click.isChecked() else set())
-        if on and name != "click" and self._request_parts():
+    def _solo(self, on: bool):
+        self.player.solo = {n for n, b in self.solo_b.items() if b.isChecked()}
+        if self.sender() is self.solo_b.get("click"):
             return
-        if on and name != "click" and not self.player.src[1].keys() - {"click"} and self.play_start is not None:
+        if on and self._request_parts():
+            return
+        if on and not self.player.src[1].keys() - {"click"} and self.play_start is not None:
             self._restart_preview(separate=True)  # the playing preview has no parts yet
-        elif on and name != "click" and self._full_stems() is None and not self.sep_job:
+        elif on and self._full_stems() is None and not self.sep_job:
             self.status.setText(_("Соло заработает, когда песня разделится на дорожки"))
 
     def _set_semis(self, n: int):
@@ -2687,6 +3215,7 @@ class Window(QMainWindow):
         if n == self.semis:
             return
         self.semis = n
+        self._practice_display()
         self._song_changed()
         self.semis_l.setText(f"{n:+d}".replace("-", "−") if n else "0")
         self._show_detector()
@@ -2695,13 +3224,17 @@ class Window(QMainWindow):
     def _set_speed(self, pct: int):
         """Playback and export speed in percent, 50..100; a playing preview carries on at the new speed."""
         pct = int(np.clip(pct, 50, 100))
+        with QSignalBlocker(self.speed_spin):
+            self.speed_spin.setValue(pct)
+        for speed, button in self.speed_presets.items():
+            button.setChecked(speed == pct)
         if pct == self.speed:
             return
         self.speed = pct
         self._song_changed()
-        self.speed_l.setText(f"{pct}%")
-        self._refresh()
-        self._restart_preview()
+        if self.current and not self.restoring:
+            self._refresh()
+            self._restart_preview()
 
     def _speed_bpm(self, at=None):
         t = self.current
@@ -2712,31 +3245,37 @@ class Window(QMainWindow):
         if self.loop_on and self.loop and (at is None or not self.loop[0] <= at < self.loop[1]):
             at = self.loop[0]
         at = t.t0 if at is None else at
-        bpm = t.sections[tempo.index(t.sections, at)].bpm if t.sections else t.bpm
+        section = t.sections[tempo.index(t.sections, at)] if t.sections else None
+        bpm = section.bpm if section else t.bpm
         if self.play_start is not None and self.ready_preview:
             state = self.ready_preview
             rate = state.clock.rate_at(at) if state.clock else state.sound[0]
         else:
             rate = edit_clock(t, self._playback_settings()).rate_at(at)
-        self.speed_bpm_l.setText(_("→ {bpm} BPM", bpm=QLocale().toString(bpm * rate, "f", 1)))
+        stamp = (bpm, rate)
+        if stamp != getattr(self, "_speed_stamp", None):
+            self._speed_stamp = stamp
+            text = QLocale().toString(bpm * rate, "f", 1)
+            self.speed_bpm_l.setText(_("→ {bpm} BPM", bpm=text))
 
     def _nav_changed(self):
-        """Shows the play position and the current pause in the transport bar."""
+        """Update the position and effective tempo on the transport clock."""
         w = self.wave
         t = w.cursor_t if w.cursor_t is not None else w.play_t
         if t is None:
-            t = w.first_click()
-        if self.play_start is not None:
+            t = w.first_click() if self.count_enabled.isChecked() else 0.
+        if self.current and self.current.analysis:
             self._speed_bpm(t)
         bar = w._bar_at(t)
-        self.lcd_time.setText(fmt_time(t)[:-1])
-        self.lcd_bar.setText(_("такт {n}", n=bar + 1) if bar is not None else _("отсчёт"))
+        # Reserve the sign cell even at zero so crossing the downbeat never shifts the digits.
+        self.lcd_time.setText(("−" if t < 0 else "\u2007") + fmt_time(abs(t))[:-1] + "\u2007")
+        before = _("отсчёт") if self.count_enabled.isChecked() else "—"
+        self.lcd_bar.setText(_("такт {n}", n=bar + 1) if bar is not None else before)
+        self._practice_clock(t, bar)
         icon = "stop" if self.play_start is not None else "play"
-        if icon != self.play_b.property("icon"):  # this runs on every playback tick
-            self.play_b.setProperty("icon", icon)
-            self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance())))
-        self.pause_l.setText(_("{i} из {n}", i=w.current_zone + 1, n=len(w.zones)) if w.current_zone is not None
-                             else str(len(w.zones)))  # the group title already says what it counts
+        if icon != self.play_b.property("playState"):  # this runs on every playback tick
+            self.play_b.setProperty("playState", icon)
+            self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance()), self.play_b.iconSize().width()))
         cursor = round(w.overview.x_of(t) * w.overview.devicePixelRatioF())
         if cursor != getattr(w.overview, "last_pixel", None):
             w.overview.last_pixel = cursor
@@ -2777,25 +3316,10 @@ class Window(QMainWindow):
                 self._reset_trainer()
                 self._apply_loop()
                 self._refresh()
-            lead = min((c.time for c in w.clicks), default=t.t0)
+            lead = min((c.time for c in w.clicks), default=t.t0) if self.count_enabled.isChecked() else 0.
             w.play_t = lead
             w.show_range(lead - 1.0, lead - 1.0 + (w.v1 - w.v0))
         self._nav_changed()
-
-    def _add_pause(self):
-        w = self.wave
-        bar = w._bar_at(w.play_t if w.play_t is not None else (w.v0 + w.v1) / 2)
-        if bar is not None:
-            w.add_zone(bar)
-            w.current_zone = w._zone_at(bar)
-            self._nav_changed()
-
-    def _remove_pause(self):
-        w = self.wave
-        if w.current_zone is not None:
-            i, w.current_zone = w.current_zone, None
-            w._set_zones(w.zones[:i] + w.zones[i + 1:])
-            self._nav_changed()
 
     def _zoom(self, k: float):
         w = self.wave
@@ -2813,82 +3337,111 @@ class Window(QMainWindow):
     # --- tempo card ---
 
     def _tempo_card(self) -> QWidget:
-        """Large tempo readout with steppers and a tap pad; under it the first downbeat with one-beat shifts
-        and the detector's other candidate."""
+        """Keep tempo controls together regardless of the width of the panel."""
         self.bpm_spin = QDoubleSpinBox(decimals=2, minimum=30, maximum=320, singleStep=0.1)
         self.bpm_spin.setKeyboardTracking(False)
         self.bpm_spin.valueChanged.connect(self._bpm_edited)
-        self.t0_spin = QDoubleSpinBox(decimals=3, maximum=36000, singleStep=0.001, suffix=_(" с"))
-        self.t0_spin.valueChanged.connect(self._t0_edited)
-        for spin, size, width in ((self.bpm_spin, 40, 170), (self.t0_spin, 24, 150)):
-            spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-            spin.setAlignment(Qt.AlignCenter)
+        spin, size, width = self.bpm_spin, 36, 150
+        spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        spin.setAlignment(Qt.AlignCenter)
 
-            # Plain numbers until clicked: no focus by tab or on start, so no blinking cursor while working
-            # elsewhere; Enter or a click elsewhere drops the focus again.
-            spin.setFocusPolicy(Qt.ClickFocus)
-            spin.editingFinished.connect(spin.clearFocus)
+        # Plain numbers until clicked: no focus by tab or on start, so no blinking cursor while working
+        # elsewhere; Enter or a click elsewhere drops the focus again.
+        spin.setFocusPolicy(Qt.ClickFocus)
+        spin.editingFinished.connect(spin.clearFocus)
 
-            # A frameless field with its font set in code: a style sheet border on a spin box without buttons
-            # leaves its text field a few pixels wide.
-            spin.setFrame(False)
+        # A frameless field with its font set in code: a style sheet border on a spin box without buttons
+        # leaves its text field a few pixels wide.
+        spin.setFrame(False)
 
-            # The native macOS field still draws its own box and focus ring around the text; a transparent inner
-            # field drops both, and a soft fill shows where the typing goes.
-            spin.setAttribute(Qt.WA_MacShowFocusRect, False)
-            spin.lineEdit().setAttribute(Qt.WA_MacShowFocusRect, False)
-            spin.setStyleSheet("QDoubleSpinBox { background: transparent; border: none; padding: 0; margin: 0; }"
-                               "QDoubleSpinBox QLineEdit { background: transparent; border: none; border-radius: 8px; }"
-                               "QDoubleSpinBox QLineEdit:hover, QDoubleSpinBox QLineEdit:focus "
-                               "{ background: rgba(127,127,127,0.13); }")
-            spin.lineEdit().setMinimumWidth(width - 4)  # a styled spin box would squeeze its text field
-            font = QFont(self.font())
-            font.setPixelSize(size)
-            font.setWeight(QFont.Bold if size == 40 else QFont.DemiBold)
-            spin.setFont(font)
-            spin.setFixedSize(width, int(size * 1.35))
-            spin.lineEdit().setStyleSheet("background: transparent;")
+        # The native macOS field still draws its own box and focus ring around the text; a transparent inner
+        # field drops both, and a soft fill shows where the typing goes.
+        spin.setAttribute(Qt.WA_MacShowFocusRect, False)
+        spin.lineEdit().setAttribute(Qt.WA_MacShowFocusRect, False)
+        spin.setStyleSheet("QDoubleSpinBox { background: transparent; border: none; padding: 0; margin: 0; }"
+                           "QDoubleSpinBox QLineEdit { background: transparent; border: none; border-radius: 8px; }"
+                           "QDoubleSpinBox QLineEdit:hover, QDoubleSpinBox QLineEdit:focus "
+                           "{ background: rgba(127,127,127,0.13); }")
+        spin.lineEdit().setMinimumWidth(width - 4)  # a styled spin box would squeeze its text field
+        font = QFont(self.font())
+        font.setPixelSize(size)
+        font.setWeight(QFont.DemiBold)
+        spin.setFont(font)
+        spin.setFixedSize(width, max(24, int(size * 1.35)))
+        spin.lineEdit().setStyleSheet("background: transparent;")
 
-        def pad(text: str, slot, tip: str = "") -> QPushButton:
-            b = QPushButton(text, objectName="tapPad", clicked=slot, toolTip=tip)
-            b.setFocusPolicy(Qt.TabFocus)
-            return b
+        panel, v = self._panel()
+        self.meter_seg = Choice([(m, m) for m in rd.METERS], "4/4")
+        self.meter_seg.setAccessibleName(_("Размер участка"))
+        self.meter_seg.setToolTip(_("Размер участка"))
+        self.bpm_spin.setToolTip(_("Ввести темп участка в ударах в минуту."))
+        self.meter_seg.changed.connect(self._meter_changed)
+        self.imported_meter_l = QLabel(objectName="field", visible=False)
+        self.beat_note = QPushButton("⚠ " + _("Доля 1"), objectName="beatNote", visible=False)
+        self.beat_note.setFixedHeight(24)
+        self.beat_note.setAccessibleName(_("Первая доля и темп"))
+        note_menu = QMenu(self.beat_note)
+        self.beat_note.setMenu(note_menu)
+        self.note_text = QLabel(wordWrap=True, textFormat=Qt.PlainText)
+        self.note_text.setFixedWidth(308)
+        self.note_text.setMargin(12)
+        detail = QWidgetAction(note_menu)
+        detail.setDefaultWidget(self.note_text)
+        note_menu.addAction(detail)
+        self._line(v, QLabel(_("Темп"), objectName="cardTitle"), self.beat_note, None, self.meter_seg, self.imported_meter_l,
+                   self._icon_button("reset", _("Вернуть темп, найденный детектором"), self._reset_tempo))
+        v.addStretch(1)
+        value = QWidget()
+        digits = QVBoxLayout(value)
+        digits.setContentsMargins(0, 0, 0, 0)
+        digits.setSpacing(0)
+        digits.addWidget(self.bpm_spin)
+        digits.addWidget(QLabel("BPM", objectName="unit", alignment=Qt.AlignCenter))
+        self._line(v, None, glyph_button("minus", _("Уменьшить темп участка"), self.bpm_spin.stepDown, "round"),
+                   value, glyph_button("plus", _("Увеличить темп участка"), self.bpm_spin.stepUp, "round"), None)
+        half = QPushButton("÷2", objectName="ratio", clicked=lambda: self._scale_bpm(.5))
+        twice = QPushButton("×2", objectName="ratio", clicked=lambda: self._scale_bpm(2.))
+        half.setToolTip(_("Уменьшить темп вдвое"))
+        twice.setToolTip(_("Удвоить темп"))
+        for b in (half, twice):
+            b.setFixedSize(44, 44)
+        v.addStretch(1)
+        tap = QPushButton("Tap Tempo", objectName="tapMain", clicked=self._tap,
+                          toolTip=_("Настучать темп пробелом под играющую песню"))
+        tap.setFixedSize(144, 51)
+        self._line(v, None, half, tap, twice, None)
+        v.addStretch(1)
+        return panel
 
-        def line(*widgets) -> QHBoxLayout:
-            h = QHBoxLayout()
-            h.setSpacing(8)
-            for w in widgets:
-                h.addStretch() if w is None else h.addWidget(w, 0, Qt.AlignVCenter)
-            return h
+    @staticmethod
+    def _panel():
+        panel = QFrame(objectName="console")
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(10, 4, 10, 4)
+        v.setSpacing(2)
+        return panel, v
 
-        tempo, g = card(_("Темп"), self._icon_button("reset", _("Вернуть темп, найденный детектором"), self._reset_tempo))
-        tempo.setMinimumWidth(310)
-        read = QVBoxLayout()
-        read.setSpacing(0)
-        read.addWidget(self.bpm_spin, 0, Qt.AlignHCenter)
-        read.addWidget(QLabel("BPM", objectName="unit", alignment=Qt.AlignCenter))
-        top = line(glyph_button("minus", "−0,1 BPM", lambda: self.bpm_spin.stepBy(-1), "round"), None)
-        top.addLayout(read)
-        top.addStretch()
-        top.addWidget(glyph_button("plus", "+0,1 BPM", lambda: self.bpm_spin.stepBy(1), "round"), 0, Qt.AlignVCenter)
-        g.addLayout(top, 0, 0, 1, 2)
-        pads = line(pad("÷2", lambda: self._scale_bpm(0.5)), pad("×2", lambda: self._scale_bpm(2.0)))
-        pads.addWidget(pad(_("Tap  ·  настучать"), self._tap, _("Настучать темп пробелом под играющую песню")), 1)
-        g.addLayout(pads, 1, 0, 1, 2)
-        g.addWidget(QFrame(objectName="hline"), 2, 0, 1, 2)
-        g.addLayout(line(QLabel("1", objectName="badge", alignment=Qt.AlignCenter),
-                         QLabel(_("Первая доля"), objectName="cardTitle"), None,
-                         self._icon_button("reset", _("Вернуть «1», найденную детектором"), self._reset_t0)), 3, 0, 1, 2)
-        g.addLayout(line(glyph_button("left", _("«1» на долю раньше"), lambda: self._shift_beat(-1), "round"), None,
-                         self.t0_spin, None,
-                         glyph_button("right", _("«1» на долю позже"), lambda: self._shift_beat(1), "round")), 4, 0, 1, 2)
-        self.alt_b = QPushButton(_("Детектор нашёл другую «1»  ·  взять"), objectName="candidate", clicked=self._use_alt)
-        sp = self.alt_b.sizePolicy()
-        sp.setRetainSizeWhenHidden(True)  # the card keeps its height when the button comes and goes
-        self.alt_b.setSizePolicy(sp)
-        self.alt_b.setFocusPolicy(Qt.TabFocus)
-        g.addWidget(self.alt_b, 5, 0, 1, 2)
-        return tempo
+    @staticmethod
+    def _line(v, *widgets):
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        for w in widgets:
+            if w is None:
+                row.addStretch()
+            else:
+                row.addWidget(w)
+        v.addLayout(row)
+        return row
+
+    def _level_line(self, layout, slider, value, title=None):
+        text = QLabel(title or _("Громкость"), objectName="field")
+        text.setFixedWidth(max(100, text.fontMetrics().horizontalAdvance(_("Порог тишины")) + 6))
+        value.setFixedWidth(62)
+        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        if isinstance(slider, GainSlider):
+            slider.setToolTip(slider.accessibleName() + ". " + _("Двойной щелчок возвращает 0 дБ."))
+        text.setToolTip(slider.toolTip())
+        self._line(layout, text, slider, value)
 
     def _tool_strip(self, content):
         strip = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
@@ -2902,57 +3455,138 @@ class Window(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "transport"):
-            compact = event.size().width() < 1380
+        if hasattr(self, "header"):
+            compact = event.size().width() < 1260
+            if compact != getattr(self, "_compact_footer", False):
+                self._compact_footer = compact
+                self.mix_footer.setSpacing(3 if compact else 5)
+                self.mixer.setStyleSheet("""
+                    QLabel#leadTitle { font-size:13px; }
+                    QLabel#leadStatus { font-size:11px; }
+                    QPushButton#clearMix { font-size:12px; padding:0 3px; }
+                """ if compact else "")
             for title in self.transport.findChildren(QLabel, "groupTitle"):
                 title.setVisible(not compact)
-            self.transport.layout().setSpacing(1 if compact else 4)
-            self.info_card.setVisible(event.size().width() >= 1100)
+            large = event.size().width() >= 1500 and event.size().height() >= 850
+            if getattr(self, "_large_transport", None) != large:
+                self._size_transport(large)
+                for panel in self.click_panels:
+                    panel.setStyleSheet("""
+                        QLabel#cardTitle {font-size:17px;}
+                        QLabel#field, QCheckBox#rowCheck {font-size:14px;}
+                        QComboBox {min-height:30px; font-size:14px;}
+                        QFrame#console Segmented {border-radius:18px;}
+                        QFrame#console QPushButton[seg] {min-height:32px; border-radius:16px; font-size:14px;}
+                    """ if large else "")
+                self.tempo_card.setStyleSheet("""
+                    QLabel#cardTitle {font-size:17px;}
+                    QPushButton#round {min-width:42px; max-width:42px; min-height:42px;
+                                       max-height:42px; border-radius:21px;}
+                """ if large else "")
+            short = event.size().height() < 830
+            for panel in self.click_panels:
+                panel.layout().setContentsMargins(10, 1 if short else 6, 10, 1 if short else 6)
+                panel.layout().setSpacing(0 if short else 4)
+            self.count_strip.setFixedHeight(20 if short else 34)
+            self.wave.setMinimumHeight(46 if short else 110)
+            self.wave.overview.setFixedHeight(29 if short else 46)
+            self.editor_split.widget(0).layout().setSpacing(4 if short else 8)
+            self.editor_split.parentWidget().layout().setSpacing(4 if short else 8)
+            self.console.setMaximumHeight(372 if short else max(510, int(event.size().height() * .60)))
+            self.tempo_card.layout().setSpacing(0 if short else 3)
+            self.fit_timer.start()
+
+    def _fit_warning(self):
+        if not self.warning.isHidden() and self.warning.toolTip():
+            self.warning.setText(self.warning.fontMetrics().elidedText(
+                self.warning.toolTip(), Qt.ElideRight, self.warning.width()))
+
+    def _split_moved(self):
+        self.manual_split = True
+        self._fit_console()
+
+    def _fit_console(self):
+        self._fit_warning()
+        # Clamp after layout. QSplitter can reserve the old mixer height beyond the new panel.
+        top, bottom = self.editor_split.sizes()
+        limit = self.console.maximumHeight()
+        needed = self.console.widget().minimumSizeHint().height() + 2
+        preferred = bottom
+        if not self.manual_split:
+            # Reserve space for the overview and transport. Keep the wave close to a quarter of the window.
+            top_controls = top - self.wave.height()
+            preferred = top + bottom - top_controls - round(self.height() * .24)
+        target = min(max(preferred, needed), limit)
+        if target != bottom:
+            self.editor_split.setSizes([max(0, top + bottom - target), target])
 
     def _editor(self) -> QWidget:
-        self.detector = QLabel(objectName="subtitle")
-        # One reserved line, so notes appearing or going away never move the waveform
         self.warning = QLabel(objectName="warning")
-        self.warning.setFixedHeight(self.warning.fontMetrics().height() + 4)
+        self.warning.setFixedHeight(self.warning.fontMetrics().height() + 2)
         self.wave = Wave()
-        self.selection_b = QPushButton(_("Выделение"), objectName="tool", checkable=True, toggled=self._selection_mode)
+        self.selection_b = QPushButton(_("Выделить"), objectName="tool", checkable=True, toggled=self._selection_mode)
         self.selection_b.setToolTip(_("Потяните по волне, чтобы выделить участок по долям. Option/Alt — без привязки. "
                                       "Esc или щелчок вне выделения снимает его."))
-        self.selection_actions = QPushButton(_("Действия с выделением…"), objectName="tool", enabled=False,
+        self.selection_actions = QPushButton(_("Действия…"), objectName="tool", enabled=False,
                                              clicked=self._selection_menu)
         self.saved_loops_b = QPushButton(_("Петли…"), objectName="tool")
+        self.selection_actions.setToolTip(_("Изменить темп, скорость или границы выделенного участка."))
+        self.saved_loops_b.setToolTip(_("Перейти к сохранённой петле или удалить её."))
         self.saved_loops_menu = QMenu(self.saved_loops_b)
         self.saved_loops_menu.aboutToShow.connect(self._show_saved_loops)
         self.saved_loops_b.setMenu(self.saved_loops_menu)
-        self.import_gp_b = QPushButton(_("Импорт Guitar Pro…"), objectName="tool", enabled=False, clicked=self._import_guitar_pro)
+        self.import_gp_b = QPushButton("Guitar Pro…", objectName="tool", enabled=False, clicked=self._import_guitar_pro)
         self.remove_gp_b = QPushButton(_("Удалить импорт…"), objectName="tool", enabled=False, clicked=self._remove_guitar_pro)
+        self.remove_gp_b.setToolTip(_("Убрать привязку Guitar Pro и импортированные метки."))
         self.reset_tempo_map_b = QPushButton(_("Сбросить темпотрек"), objectName="tool", enabled=False,
                                              clicked=self._reset_tempo_map)
         self.reset_tempo_map_b.setToolTip(_("Вернуть автоматические темп, размеры, границы и первую долю."))
+        self.import_gp_b.setToolTip(_("Импорт Guitar Pro…"))
         self.add_marker_b = QPushButton(_("+ Метка"), objectName="tool", enabled=False, clicked=self._add_marker)
         self.add_marker_b.setToolTip(_("Добавить метку части в позиции плейхеда (M)"))
         self.selection_time = QLabel(objectName="field")
         edit_tools = QHBoxLayout()
-        for button in (self.selection_b, self.selection_actions, self.saved_loops_b):
-            edit_tools.addWidget(button)
+        group = QFrame(objectName="editGroup")
+        primary = QHBoxLayout(group)
+        primary.setContentsMargins(4, 3, 4, 3)
+        primary.setSpacing(2)
+        trainer = QPushButton(_("Тренажёр"), objectName="tool", checkable=True, toolTip=self.trainer_a.text())
+        trainer.clicked.connect(lambda on: self.trainer_a.setChecked(on))
+        self.trainer_a.toggled.connect(trainer.setChecked)
+        self.add_marker_b.setText(_("Метка"))
+        for button, kind in ((self.saved_loops_b, "loop"), (trainer, "trainer"), (self.add_marker_b, "flag")):
+            button.setProperty("glyph", kind)
+            button.setIconSize(QSize(16, 16))
+            button.setIcon(glyph(kind, self.palette().text().color(), 16))
+        for button in (self.selection_b, self.selection_actions, self.saved_loops_b, trainer):
+            primary.addWidget(button)
+        edit_tools.addWidget(group)
+        annotations = QFrame(objectName="editGroup")
+        tools_row = QHBoxLayout(annotations)
+        tools_row.setContentsMargins(4, 3, 4, 3)
+        tools_row.setSpacing(2)
+        for button in (self.import_gp_b, self.remove_gp_b, self.add_marker_b):
+            tools_row.addWidget(button)
+        edit_tools.addWidget(annotations)
         self.quick_actions = QWidget()
         quick = QHBoxLayout(self.quick_actions)
         quick.setContentsMargins(0, 0, 0, 0)
-        for title, fn in ((_("Петля"), lambda: self._activate_loop(self.wave.sel)),
-                          ("Tap Tempo", lambda: self._tap_span(self.current, self.wave.sel)),
-                          (_("Скорость…"), self._selection_speed), ("×", self.wave.clear_selection)):
-            action = QPushButton(title, objectName="tool", clicked=fn)
-            if title == "×":
-                action.setToolTip(_("Снять выделение"))
+        for title, fn, tip in ((_("Петля"), lambda: self._activate_loop(self.wave.sel), _("Повторять выделенный участок.")),
+                               ("Tap Tempo", lambda: self._tap_span(self.current, self.wave.sel), _("Настучать темп выделенного участка пробелом.")),
+                               (_("Скорость…"), self._selection_speed, _("Изменить скорость только выделенного участка.")),
+                               ("×", self.wave.clear_selection, _("Снять выделение"))):
+            action = QPushButton(title, objectName="tool", clicked=fn, toolTip=tip)
             quick.addWidget(action)
         self.quick_actions.hide()
         edit_tools.addWidget(self.quick_actions)
         edit_tools.addWidget(self.selection_time)
         edit_tools.addStretch()
+        for b in (glyph_button("minus", _("Отдалить"), lambda: self._zoom(2.0)),
+                  glyph_button("plus", _("Приблизить"), lambda: self._zoom(0.5)),
+                  glyph_button("fit", _("Весь трек"), self._zoom_fit)):
+            edit_tools.addWidget(b)
+        self.reset_tempo_map_b.setObjectName("resetTrack")
         edit_tools.addWidget(self.reset_tempo_map_b)
-        edit_tools.addWidget(self.import_gp_b)
-        edit_tools.addWidget(self.remove_gp_b)
-        edit_tools.addWidget(self.add_marker_b)
         self.lane = self.wave.lane = TempoLane(self.wave)
         self.lane.selected.connect(self._select_section)
         self.lane.splitAt.connect(self._split_section)
@@ -2971,109 +3605,208 @@ class Window(QMainWindow):
         for w in (self.wave.busy, self.wave.pill, self.wave.tips):
             w.setParent(self.wave)
         self.wave.pill.clicked.connect(self._undock_busy)
+        self.wave.pill.setToolTip(_("Показать ход обработки"))
         self.wave.tip_lines = [self.wave.busy.phrase, self.prog_phrase]
         self.wave.navChanged.connect(self._nav_changed)
 
-        tempo = self._tempo_card()
+        self.tempo_card = self._tempo_card()
 
-        count, g = card(_("Отсчёт"), self._icon_button("reset", _("Вернуть отсчёт по умолчанию"), self._reset_count))
-        count_grid = g
-        g = fold(count_grid, _("Отсчёт"), "count", count.layout().itemAt(0).layout())
-        self.style_seg = Segmented([(_("Ровный"), "even"), (_("Нарастание"), "buildup"), ("MIDI…", "midi")], "buildup")
+        count, v = self._panel()
+        self.style_seg = Segmented([(_("Ровный"), "even"), (_("Нарастание"), "buildup"), ("MIDI…", "midi")], "buildup", stretch=True, rounded=True)
+        self.style_seg.setAccessibleName(_("Рисунок"))
+        self.style_seg.group.button(0).setToolTip(_("Ровные удары без нарастания."))
+        self.style_seg.group.button(1).setToolTip(_("Учащать удары перед вступлением."))
+        self.style_seg.group.button(2).setToolTip(_("Выбрать MIDI-файл для отсчёта."))
         self.style_seg.changed.connect(self._style_changed)
-        row(g, _("Рисунок"), self.style_seg)
-        self.bars_seg = Segmented([(_("1 такт"), 1), (_("2 такта"), 2)], 2)
+        self.bars_seg = Choice([(_("1 такт"), 1), (_("2 такта"), 2)], 2)
+        self.bars_seg.setAccessibleName(_("Длина"))
+        self.bars_seg.setToolTip(_("Сколько тактов отсчитать перед песней."))
         self.bars_seg.changed.connect(self._refresh)
-        row(g, _("Длина"), self.bars_seg)
-        self.meter_seg = Segmented([(m, m) for m in rd.METERS], "4/4")
-        self.meter_seg.changed.connect(self._meter_changed)
-        self.imported_meter_l = QLabel(objectName="field")
-        self.imported_meter_l.hide()
-        self.meter_seg.layout().insertWidget(len(self.meter_seg.values), self.imported_meter_l)
-        row(g, _("Размер участка"), self.meter_seg)
+        self.count_enabled = Switch(_("Отсчёт"), True)
+        self.count_enabled.setToolTip(_("Включить отсчёт перед началом песни."))
+        self.count_enabled.toggled.connect(self._count_toggled)
+        self.preroll_cb = QCheckBox(_("При старте с середины"), objectName="rowCheck", checked=pref_bool(PREROLL_KEY, True))
+        self.preroll_cb.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+        self._line(v, QLabel(_("Отсчёт"), objectName="cardTitle"), None, self.count_enabled,
+                   self._icon_button("reset", _("Вернуть отсчёт по умолчанию"), self._reset_count))
         self.count_voice = click_voice_picker(COUNT_VOICE_DEFAULT)
-        row(g, _("Звук отсчёта"), self.count_voice)
+        self.count_voice.setAccessibleName(_("Звук отсчёта"))
+        self.count_voice.setToolTip(_("Звук отсчёта"))
+        self.count_strip = BeatStrip()
+        self.count_strip.setAccessibleName(_("Рисунок отсчёта"))
+        self.count_strip.setToolTip(_("Высота столбика показывает громкость удара."))
+        v.addWidget(self.count_strip)
+        v.addWidget(self.style_seg)
+        self._line(v, self.bars_seg, self.count_voice)
         self.volume = GainSlider(Qt.Horizontal, minimum=-24, maximum=6, value=0, minimumWidth=90, tracking=False)
         self.volume_l = GainLabel(self.volume, 60)
-        row(g, _("Громкость"), self.volume, self.volume_l)
-        self.preroll_cb = QCheckBox(_("Такт отсчёта при старте с середины"), objectName="rowCheck",
-                                    checked=pref_bool(PREROLL_KEY, True))
+        self.volume.setAccessibleName(_("Громкость"))
+        self._level_line(v, self.volume, self.volume_l)
+        v.addWidget(self.preroll_cb, 0, Qt.AlignLeft)
         self.preroll_cb.setToolTip(_("Когда песня играет с плейхеда или петля начинается заново, перед этим местом звучит такт клика в его темпе."))
         self.preroll_cb.toggled.connect(lambda on: QSettings().setValue(PREROLL_KEY, on))
-        g.addWidget(self.preroll_cb, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
 
-        g.addWidget(QFrame(objectName="hline"), g.rowCount(), 0, 1, 2)
-        g = fold(count_grid, _("Метроном"), "metronome")
-        self.click_all = QCheckBox(_("Клик на всю песню"), objectName="rowCheck")
+        self.metro_card, v = self._panel()
+        self.click_all = Switch(_("На всю песню"))
         self.click_all.setToolTip(_("Клик на каждую долю после отсчёта, до конца песни. Заполнение пауз при этом не нужно."))
-        g.addWidget(self.click_all, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
-        self.click_voice = click_voice_picker(METRONOME_VOICE_DEFAULT)
-        row(g, _("Звук клика"), self.click_voice)
+        self.pulse = practice_view.Pulse()
+        self._line(v, QLabel(_("Метроном"), objectName="cardTitle"), self.pulse, self.click_all,
+                   self._icon_button("reset", _("Сбросить метроном"), self._reset_metro))
+        self.click_voice = MetronomeVoice()
+        v.addStretch(1)
+        v.addWidget(QLabel(_("Звук клика"), objectName="field"))
+        v.addWidget(self.click_voice)
+        self.click_voice.setAccessibleName(_("Звук клика"))
         self.click_db = GainSlider(Qt.Horizontal, minimum=-12, maximum=12, minimumWidth=90, tracking=False)
         self.click_db_l = GainLabel(self.click_db, 60)
-        self.click_mute = QPushButton(objectName="small", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
-                                      toolTip=_("Выключить клик в прослушивании: отсчёт, паузы и клик песни"),
-                                      accessibleName=_("Выключить клик"))
-        self.click_mute.toggled.connect(self._click_mute)
-        self._click_mute(False)
-        click_solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
-                                 toolTip=_("Соло: в прослушивании звучит только клик"), accessibleName=_("Соло: клик"))
-        click_solo.toggled.connect(lambda on: self._solo("click", on))
-        self.solo_b_click = click_solo
-        row(g, _("Громкость клика"), self.click_mute, click_solo, self.click_db, self.click_db_l)
+        self.click_db.setAccessibleName(_("Громкость клика"))
+        v.addStretch(1)
+        self._level_line(v, self.click_db, self.click_db_l)
+        v.addStretch(1)
         self.pattern: Path | None = None
 
         save_b = self._icon_button("save", _("Сохранить эти настройки как настройки по умолчанию"), self._save_defaults)
         reset_b = self._icon_button("reset", _("Вернуть настройки по умолчанию"), self._reset_settings)
-        unmute = QPushButton(_("Снять M/S"), objectName="small", clicked=self._clear_mixer)
-        mix, g = card(_("Бэктрек"), unmute, reset_b, save_b)
+        unmute = QPushButton(_("Сбросить Mute и Solo"), objectName="clearMix", clicked=self._clear_mixer,
+                             toolTip=_("Снять Mute и Solo со всех инструментов. Прежние уровни громкости сохранятся."))
+        unmute.setCursor(Qt.PointingHandCursor)
         self.mutes = []
+        self.pans, self.minis = {}, {}
         self.meters = {}
         self.parts: dict[str, QSlider] = {}
         self.solo_b: dict[str, QPushButton] = {}
         self.part_l: dict[str, QLabel] = {}
-        for name, label, icon, tip in PARTS:
-            s = self.parts[name] = GainSlider(Qt.Horizontal, minimum=MUTE, maximum=BOOST, value=0, minimumWidth=110)
-            self.part_l[name] = GainLabel(s, 80)
-            solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus, fixedSize=QSize(32, 32),
+        self.mix_rows = {}
+        self.mix_visibility = {}
+        self.hidden_parts = set()
+        self.channel_overrides = {}
+        self.mixer, mixer_layout = self._panel()
+        self.tracks = QPushButton(objectName="tracks")
+        self.tracks.setToolTip(_("Показать или скрыть дорожки в микшере. Звук не изменится."))
+        menu = QMenu(self.tracks)
+        self.tracks.setMenu(menu)
+        picker = QWidget()
+        picker.setMinimumWidth(432)
+        choices = QVBoxLayout(picker)
+        self.stem_count = QLabel(objectName="field")
+        self._line(choices, QLabel(_("Дорожки"), objectName="cardTitle"), self.stem_count, None,
+                   QPushButton(_("Авто"), objectName="small", clicked=self._auto_channels, toolTip=_("Скрыть пустые дорожки автоматически.")),
+                   QPushButton("×", objectName="small", clicked=menu.close, accessibleName=_("Закрыть"), toolTip=_("Закрыть")))
+        tiles = QGridLayout()
+        tiles.setSpacing(8)
+        tiles.setColumnStretch(0, 1)
+        tiles.setColumnStretch(1, 1)
+        choices.addLayout(tiles)
+        popup = QWidgetAction(menu)
+        popup.setDefaultWidget(picker)
+        menu.addAction(popup)
+        self.channel_status = {}
+        strips = QVBoxLayout()
+        strips.setContentsMargins(0, 0, 0, 0)
+        strips.setSpacing(1)
+        self.channel_icons = {}
+        for i, (name, label, icon, tip) in enumerate((*PARTS, ("click", "Клик", "click", "Выключить клик"))):
+            s = self.parts[name] = Fader(_(label), MUTE, BOOST)
+            s.setValue(0)
+            gain = self.part_l[name] = GainLabel(s, 66)
+            solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus,
                                toolTip=_("Соло оставляет в прослушивании только эту дорожку"),
                                accessibleName=_("Соло: {part}", part=_(label)))
-            solo.toggled.connect(lambda on, n=name: self._solo(n, on))
+            solo.toggled.connect(self._solo)
             self.solo_b[name] = solo
             self.mutes.append(MuteButton(s, _(tip)))
-            self.meters[name] = Meter()
-            row(g, icon_label(icon, _(label)), self.mutes[-1], solo, s, self.meters[name], self.part_l[name])
+            meter = self.meters[name] = Meter()
+            meter.setAccessibleName(_(label))
+            symbol = QLabel(alignment=Qt.AlignCenter)
+            pan = self.pans[name] = practice_view.Pan(_(label))
+            pan.valueChanged.connect(self._pan_changed)
+            mini = self.minis[name] = practice_view.StemWave()
+            mini.seek.connect(self._seek_mini)
+            strip = channel_strip(_(label), s, meter, gain, self.mutes[-1], solo, symbol, pan, mini)
+            strips.addWidget(strip, 1)
+            self.mix_rows[name] = strip
+            if name == "click":
+                self.channel_icons[name] = (icon, symbol, None)
+                strip.setToolTip(_("Общий канал отсчёта, метронома и заполнения пауз."))
+                mini.hide()
+                continue
+            tile = QFrame(objectName="stemTile")
+            tile.setMinimumHeight(60)
+            line = QHBoxLayout(tile)
+            line.setContentsMargins(12, 6, 12, 6)
+            line.setSpacing(9)
+            badge = QLabel(alignment=Qt.AlignCenter)
+            badge.setFixedSize(30, 30)
+            self.channel_icons[name] = (icon, symbol, badge)
+            line.addWidget(badge)
+            caption = QVBoxLayout()
+            caption.setSpacing(0)
+            caption.setAlignment(Qt.AlignVCenter)
+            caption.addWidget(QLabel(_(label)))
+            self.channel_status[name] = QLabel(_("Нет сигнала"), objectName="field")
+            caption.addWidget(self.channel_status[name])
+            line.addLayout(caption, 1)
+            switch = Switch(_(label), checked=True)
+            switch.setToolTip(_("Показать или скрыть дорожку «{part}» без изменения звука.", part=_(label)))
+            tile.setToolTip(switch.toolTip())
+            switch.clicked.connect(lambda shown, key=name: self._set_channel_visible(key, shown))
+            self.mix_visibility[name] = switch
+            line.addWidget(switch)
+            span = 2 if i == len(PARTS) - 1 and i % 2 == 0 else 1
+            tiles.addWidget(tile, i // 2, i % 2, 1, span)
+        self._sync_channels()
         self.guitar, self.vocals = self.parts["guitar"], self.parts["vocals"]
-        self.suppress_lead = QCheckBox(_("Приглушить соло-гитару (эксперимент)"))
+        self.suppress_lead = Switch(_("Приглушить соло-гитару (эксперимент)"))
         self.suppress_lead.setToolTip(_("Использует готовую гитарную дорожку. Результат зависит от сведения записи."))
         self.suppress_lead.toggled.connect(self._lead_toggled)
-        g.addWidget(self.suppress_lead, g.rowCount(), 0, 1, 2)
-        self.match_b = QPushButton(_("Подогнать мою гитару…"), clicked=self._guitar_match)
+        self.match_b = QPushButton(_("Подогнать мою гитару…"), objectName="tool", clicked=self._guitar_match)
         self.match_b.setToolTip(_("Сравнить запись своей гитары с гитарой из песни и получить настройки эквалайзера"))
-        g.addWidget(self.match_b, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
-        g.addWidget(QFrame(objectName="hline"), g.rowCount(), 0, 1, 2)
-        g = fold(g, _("Паузы"), "pauses")
-        self.fill = QCheckBox(_("Заполнять паузы хай-хэтом"), checked=pref_bool(FILL_KEY, True))
-        self.fill.setToolTip(_("Такты, где без убранных дорожек тихо, получают хай-хэт на каждую долю. "
-                               "Правый щелчок открывает меню, края паузы можно двигать мышью."))
-        self.fill.setObjectName("rowCheck")
-        g.addWidget(self.fill, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
-        self.fill_build = QCheckBox(_("Нарастание к концу паузы"), checked=pref_bool(FILL_BUILD_KEY, False), objectName="rowCheck")
+        pauses, v = self._panel()
+        self.fill = Switch(_("Заполнение пауз"), pref_bool(FILL_KEY, True))
+        self.fill.setToolTip(_("Заполнять тихие такты выбранным звуком"))
+        self.fill_build = Segmented([(_("Ровный"), False), (_("Нарастание"), True)],
+                                    pref_bool(FILL_BUILD_KEY, False), stretch=True, rounded=True)
+        self.fill_build.setAccessibleName(_("Рисунок"))
+        self._line(v, QLabel(_("Паузы"), objectName="cardTitle"), None, self.fill,
+                   self._icon_button("reset", _("Сбросить настройки пауз"), self._reset_pauses))
+        self.fill_voice = click_voice_picker("hihat")
+        self.fill_voice.setAccessibleName(_("Звук пауз"))
+        self.fill_voice.setToolTip(_("Звук пауз"))
+        self.fill_bars = Choice([(_("По каждой паузе"), None), (_("Без отсчёта"), 0),
+                                 (_("1 такт"), 1), (_("2 такта"), 2)], None)
+        self.fill_bars.setAccessibleName(_("Отсчёт в конце паузы"))
+        self.fill_bars.setToolTip(_("Отсчёт в конце паузы"))
+        v.addWidget(self.fill_build)
+        pair = QGridLayout()
+        pair.setHorizontalSpacing(10)
+        pair.setVerticalSpacing(1)
+        for col, (name, picker) in enumerate(((_("Звук пауз"), self.fill_voice),
+                                               (_("Отсчёт перед вступлением"), self.fill_bars))):
+            pair.addWidget(QLabel(name, objectName="field"), 0, col)
+            pair.addWidget(picker, 1, col)
+            pair.setColumnStretch(col, 1)
+        v.addLayout(pair)
+        self.fill_db = GainSlider(Qt.Horizontal, minimum=-24, maximum=6, minimumWidth=90, tracking=False)
+        self.fill_db.setAccessibleName(_("Громкость пауз"))
+        self.fill_db_l = GainLabel(self.fill_db, 60)
+        self._level_line(v, self.fill_db, self.fill_db_l)
+        self.fill_db.valueChanged.connect(self._labels)
+        self.fill_db.valueChanged.connect(self._click_sound)
+        self.fill_voice.currentIndexChanged.connect(self._click_sound)
+        self.fill_bars.changed.connect(self._click_sound)
         self.fill_build.setToolTip(_("Последний такт паузы ведёт к вступлению. Его вторая половина звучит восьмыми, последние три удара громче, как в отсчёте «Нарастание»."))
-        self.fill_build.toggled.connect(self._song_changed)
-        self.fill_build.toggled.connect(self._refresh)
-        self.fill_build.toggled.connect(lambda _on: self._swap_clicks())
-        g.addWidget(self.fill_build, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        self.fill_build.changed.connect(self._click_sound)
+        self.fill_build.group.button(0).setToolTip(_("Ровные удары без нарастания."))
+        self.fill_build.group.button(1).setToolTip(self.fill_build.toolTip())
 
         # How quiet a bar must be to count as a pause; the waveform shows the level as a dashed line
         self.threshold = QSlider(Qt.Horizontal, minimum=-36, maximum=-6, minimumWidth=110)
         self.threshold.setValue(int(zn.QUIET_DB))
         self.threshold.setToolTip(_("Насколько тише среднего уровня песни должен быть такт, чтобы считаться паузой. "
                                     "На волне этот уровень показан оранжевыми полосами у правого края."))
-        self.threshold_l = QLabel(minimumWidth=80)
-        row(g, icon_label("threshold", _("Порог тишины")), self.threshold, self.threshold_l)
-        self.trim = QCheckBox(_("Обрезать тишину в начале"), objectName="rowCheck")
-        g.addWidget(self.trim, g.rowCount(), 0, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        self.threshold.setAccessibleName(_("Порог тишины"))
+        self.threshold_l = QLabel(minimumWidth=55)
+        self._level_line(v, self.threshold, self.threshold_l, _("Порог тишины"))
 
         for w in (self.volume, *self.parts.values()):
             w.valueChanged.connect(self._labels)
@@ -3083,7 +3816,7 @@ class Window(QMainWindow):
         self.fill.toggled.connect(self._fill_toggled)
         self.click_all.toggled.connect(self._click_all_toggled)
         self.count_voice.currentIndexChanged.connect(self._click_sound)
-        self.click_voice.currentIndexChanged.connect(self._click_sound)
+        self.click_voice.changed.connect(self._click_sound)
         self.volume.valueChanged.connect(self._click_sound)
         self.click_db.valueChanged.connect(self._labels)
         self.click_db.valueChanged.connect(self._click_sound)
@@ -3099,6 +3832,8 @@ class Window(QMainWindow):
         # Pauses get searched again shortly after the levels or the threshold stop moving.
         self.zone_timer = QTimer(self, singleShot=True, interval=500, timeout=self._levels_settled)
         for w in (*self.parts.values(), self.threshold):
+            if w is self.parts["click"]:
+                continue
             w.valueChanged.connect(lambda _v: self.zone_timer.start())  # start(int) would take the value as msec
         self.threshold.valueChanged.connect(self._labels)
         self.threshold_timer = QTimer(self, singleShot=True, interval=1200)
@@ -3107,21 +3842,43 @@ class Window(QMainWindow):
         self.threshold.sliderReleased.connect(self.threshold_timer.start)
         self.threshold.valueChanged.connect(self._song_changed)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(12)
-        cards.addWidget(tempo, 0)
-        cards.addWidget(count, 0)
-        cards.addWidget(mix, 1)  # the backing card takes the room the other two leave
+        self.ab = QPushButton(_("B · Микс"), objectName="small", checkable=True,
+                              toolTip=_("A — исходное звучание, B — ваш микс. На экспорт сравнение не влияет."))
+        self.ab.setFixedWidth(100)
+        self.ab.toggled.connect(self._compare)
+        presets = QPushButton(_("Пресеты"), objectName="small", toolTip=_("Выбрать микс для репетиции"))
+        self.presets = QMenu(presets)
+        presets.setMenu(self.presets)
+        for target, text in ((None, _("Исходный микс")), ("guitar", _("Без гитары")),
+                             ("drums", _("Без ударных")), ("vocals", _("Без вокала"))):
+            self.presets.addAction(text, lambda checked=False, part=target: self._preset(part))
+        self.presets.addSeparator()
+        self.presets.addAction(self.views["stems"])
+        self._line(mixer_layout, QLabel(_("Микшер"), objectName="cardTitle"), None, self.ab, presets, self.tracks)
+        mixer_layout.addLayout(strips, 1)
+        lead = ClickLabel(_("Приглушить соло-гитару"), objectName="leadTitle")
+        status = LeadStatus()
+        for label in (lead, status):
+            label.setToolTip(self.suppress_lead.toolTip())
+            label.setCursor(Qt.PointingHandCursor)
+            label.clicked.connect(self.suppress_lead.click)
+        self.mix_footer = self._line(mixer_layout, self.suppress_lead, lead, status, None, unmute, reset_b, save_b)
+        self.click_panels = (count, self.metro_card, pauses)
+        edit_tools.addWidget(self.match_b)
 
         page = QWidget()
         v = QVBoxLayout(page)
-        v.setContentsMargins(22, 4, 22, 12)
+        v.setContentsMargins(16, 3, 16, 5)
         v.setSpacing(8)
-        tools = QWidget()
-        edit_tools.setContentsMargins(0, 0, 0, 0)
+        tools = QFrame(objectName="editTools")
+        edit_tools.setSpacing(5)
+        edit_tools.setContentsMargins(6, 4, 6, 4)
         tools.setLayout(edit_tools)
         v.addWidget(self._tool_strip(tools))
         v.addWidget(self.lane)
+        self.wave.chords = practice_view.Chords(self.wave)
+        self.wave.chords.setVisible(self.views["chords"].isChecked())
+        v.addWidget(self.wave.chords)
         self.wave.edit_lanes = [EditLane(self.wave, loops) for loops in (True, False)]
         for lane in self.wave.edit_lanes:
             lane.menuRequested.connect(self._lane_menu)
@@ -3132,27 +3889,39 @@ class Window(QMainWindow):
         top.setSpacing(8)
         top.addWidget(self.wave, 1)
         overview = Overview(self.wave, 46)
+        overview.setToolTip(_("Щёлкните для перехода или перетащите рамку, чтобы прокрутить волну."))
         overview.markerClicked.connect(self._goto_marker)
         top.addWidget(overview)
-        bottom = QWidget()
-        controls = QVBoxLayout(bottom)
-        controls.setContentsMargins(0, 0, 0, 2)
         self.transport = self._transport()
-        top.addWidget(self._tool_strip(self.transport))
-        controls.addLayout(cards)
-        controls.addStretch()
-        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
-        scroll.setWidget(bottom)
-        scroll.setMinimumHeight(90)
+        self.transport_strip = self._tool_strip(self.transport)
+        top.addWidget(self.transport_strip)
+        bottom = QWidget()
+        controls = QGridLayout(bottom)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setHorizontalSpacing(8)
+        controls.setVerticalSpacing(5)
+        controls.addWidget(self.tempo_card, 0, 0)
+        controls.addWidget(self.metro_card, 1, 0)
+        controls.addWidget(count, 0, 1)
+        controls.addWidget(pauses, 1, 1)
+        controls.addWidget(self.mixer, 0, 2, 2, 1)
+        for col, stretch in enumerate((26, 32, 42)):
+            controls.setColumnStretch(col, stretch)
+        controls.setRowStretch(0, 6)
+        controls.setRowStretch(1, 5)
+        self.console = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self.console.setWidget(bottom)
         self.editor_split = QSplitter(Qt.Vertical, childrenCollapsible=False, handleWidth=9)
         self.editor_split.addWidget(waveform)
-        self.editor_split.addWidget(scroll)
+        self.editor_split.addWidget(self.console)
+        self.fit_timer = QTimer(self, singleShot=True, interval=0, timeout=self._fit_console)
+        self.editor_split.splitterMoved.connect(self._split_moved)
         self.editor_split.setStretchFactor(0, 1)
         self.editor_split.setStretchFactor(1, 0)
-        self.editor_split.setSizes([400, bottom.minimumSizeHint().height()])
+        self.editor_split.setSizes([260, 400])
         saved_split = QSettings().value(EDITOR_SPLIT_KEY)
-        if saved_split:
-            self.editor_split.restoreState(saved_split)
+        self.manual_split = bool(saved_split and self.editor_split.restoreState(saved_split))
+        self.console.setMinimumHeight(210)
         v.addWidget(self.editor_split, 1)
         return page
 
@@ -3186,7 +3955,9 @@ class Window(QMainWindow):
         self.reveal_b = QPushButton(_("Показать в Finder") if sys.platform == "darwin" else _("Показать в папке"),
                                     objectName="small", clicked=self._reveal)
         self.reveal_b.setFocusPolicy(Qt.TabFocus)
+        self.reveal_b.setToolTip(_("Показать сохранённый файл"))
         self.version_l = QLabel(f"v{update.current_version()}")
+        self.version_l.setToolTip(_("Версия приложения"))
 
         # Round blue badge left of the version, shown only when a newer release exists.
         self.update_b = QPushButton("↓", objectName="update", clicked=self._update_action)
@@ -3559,28 +4330,52 @@ class Window(QMainWindow):
             self.restoring = False
         t = self.current = Track(path)
         self.stack.setCurrentIndex(1)
+        self.fit_timer.start()
+        self.cover.hide()
         self.title.setText(path.stem)
+        self.title.setToolTip(path.stem)
         self._remember(path)
         self.setWindowTitle(path.name)
         self.setWindowFilePath(str(path))  # the file's icon in the macOS title bar
         self.subtitle.setText("")
-        self.detector.setText(_("Открываю трек…"))
+        self.bpm_spin.setToolTip(_("Открываю трек…"))
         self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
         self.analysis_job = Job(analyze_job, t, self.meter_seg.value())
         self.analysis_job.signals.decoded.connect(self._decoded)
+        self.analysis_job.signals.artwork.connect(self._set_artwork)
         self.analysis_job.signals.done.connect(self._analyzed)
         self.analysis_pool.start(self.analysis_job)
         self._enable()
 
+    def _set_artwork(self, track, image):
+        if track is self.current:
+            pix = QPixmap.fromImage(image)
+            pix.setDevicePixelRatio(2.)
+            self.song_card.setStyleSheet(practice_view.art_color(image))
+            self.cover.setPixmap(pix)
+            self.cover.show()
+
     def _show_file(self):
         i = self.info
         tags = i.tags
-        who = " — ".join(x for x in (tags.get("artist"), tags.get("album")) if x)
+        if tags.get("title"):
+            self.title.setText(tags["title"])
+        artist = tags.get("artist", "")
         year = (tags.get("date") or "")[:4]
-        self.subtitle.setText(who + (f" ({year})" if year and who else year))
+        album = " · ".join(x for x in (tags.get("album"), year) if x)
+        self.subtitle.setText(artist)
+        self.subtitle.setVisible(bool(artist))
+        self.subtitle.setToolTip(artist)
+        self.album_l.setText(album)
+        self.album_l.setToolTip(album)
+        self.album_l.setVisible(bool(album))
         line = io.describe(i)
-        self.file_l.setText(self.file_l.fontMetrics().elidedText(line, Qt.ElideRight, 250 - 28))
+        codec, *quality = line.split(" · ")
+        self.format_l.setText(codec)
+        self.format_l.show()
+        self.file_l.setText(" · ".join(quality[:2]))
         self.file_l.setToolTip(line)
+        self.length_l.setToolTip("")
         self.length_l.setText(fmt_time(i.duration)[:-4])
 
     def _decoded(self, result):
@@ -3595,8 +4390,10 @@ class Window(QMainWindow):
         self.analysis_job = None
         self.hide_busy()
         if t.error:
-            self.detector.setText("")
+            self.bpm_spin.setToolTip("")
+            self.warning.setToolTip(t.error)
             self.warning.setText(t.error)
+            self.warning.show()
 
             self._enable()
             return
@@ -3615,11 +4412,16 @@ class Window(QMainWindow):
             notes.append(_("Ритм не определён. Выставь BPM и маркер «1» вручную."))
         elif a.confidence < 0.4:
             notes.insert(0, _("детектор не уверен, проверьте маркер «1» на слух"))
-        self.warning.setText("; ".join(notes))
-        self.warning.setToolTip("; ".join(notes))
+        message = "; ".join(notes)
+        self.note_text.setText(message)
+        self.beat_note.setToolTip(message)
+        self.beat_note.setVisible(bool(message))
 
-        self.alt_b.setVisible(a.alt_downbeat is not None)
         self._restore_song(t)
+        for pan in self.pans.values():
+            pan.setEnabled(pcm.shape[1] == 2)
+        self.player.pans = self._active_pans()
+        self.practice_timer.start()
         self.player.suppress_lead = self.suppress_lead.isChecked()
         self._regrid()
         self._show_detector()
@@ -3652,15 +4454,15 @@ class Window(QMainWindow):
             origin = _("Вручную") if sec.fixed or sec.meter_manual else _("Авто") if sec.certain else _("Темп приблизительный")
             text = _("{origin} · {bpm:.1f} BPM · {meter}", origin=origin, bpm=sec.bpm,
                      meter=sec.meter if sec.meter_known else sec.meter + "?")
-        self.detector.setText(text if t.sections or not a.manual else "")
+        self.bpm_spin.setToolTip(text if t.sections or not a.manual else _("Ввести темп участка в ударах в минуту."))
         key = "—"
         if t.tonal:
             key = an.key_name(*t.tonal[:2])
             if self.semis:
                 key += "  →  " + an.key_name(*t.tonal[:2], self.semis)
-        self.key_l.setText(key)
+        self.key_l.setText(key.replace("b", "♭").replace("#", "♯"))
         if t.bars:
-            self.length_l.setText(_("{time} · тактов: {n}", time=fmt_time(t.duration)[:-4], n=len(t.bars)))
+            self.length_l.setToolTip(_("{time} · тактов: {n}", time=fmt_time(t.duration)[:-4], n=len(t.bars)))
 
     def _song_changed(self, *_args):
         if self.current and self.current.analysis and not self.restoring:
@@ -3728,16 +4530,20 @@ class Window(QMainWindow):
             return
         kept = [z for z in t.zones or [] if z.kept]
         state = {
+            "channel_visibility": self.channel_overrides.copy(),
             "rhythm_version": 1, "sections": [vars(s) for s in t.sections],
             "dismissed_times": t.dismissed_times,
             "bpm": t.bpm, "bpm_manual": t.bpm_manual, "t0": t.t0,
             "style": self.style_seg.value() if self.style_seg.value() != "midi" else "buildup",
+            "count_enabled": self.count_enabled.isChecked(),
             "bars": self.bars_seg.value(), "meter": self.settings().meter, "volume": self.volume.value(),
             COUNT_VOLUME_KEY: self.volume.value(), "count_voice": self.count_voice.currentData(),
+            "pans": {k: pan.value() for k, pan in self.pans.items()},
             "parts": {k: s.value() for k, s in self.parts.items()}, "speed": self.speed, "semis": self.semis,
-            "click_all": self.click_all.isChecked(), "click_voice": self.click_voice.currentData(),
+            "click_all": self.click_all.isChecked(), "click_voice": self.click_voice.value(),
             "click_db": self.click_db.value(), "fill": self.fill.isChecked(),
-            "fill_build": self.fill_build.isChecked(), "threshold": self.threshold.value(),
+            "fill_voice": self.fill_voice.currentData(), "fill_db": self.fill_db.value(), "fill_bars": self.fill_bars.value(),
+            "fill_build": self.fill_build.value(), "threshold": self.threshold.value(),
             "zones": [{k: v for k, v in vars(z).items() if k != "count_in"} for z in kept],
             "pause_count_ins": [i for i, z in enumerate(kept) if z.count_in], "dismissed": sorted(t.dismissed),
             "loop": list(self.loop) if self.loop else None, "loop_rate": self.loop_rate,
@@ -3776,15 +4582,24 @@ class Window(QMainWindow):
             for k, v in (d.get("parts") or {}).items():
                 if k in self.parts:
                     self.parts[k].setValue(int(v))
-            self._set_speed(int(d.get("speed", 100)))
+            if isinstance(d.get("pans"), dict):
+                for name, pan in self.pans.items():
+                    value = d["pans"].get(name, 0)
+                    pan.setValue(value if isinstance(value, int) and -100 <= value <= 100 else 0)
+            visibility = d.get("channel_visibility")
+            if isinstance(visibility, dict):
+                self.channel_overrides = {k: v for k, v in visibility.items() if k in self.mix_visibility and isinstance(v, bool)}
+                self._sync_channels()
+            self._set_speed(int(d.get("speed", self.speed)))
             self._set_semis(int(d.get("semis", 0)))
-            self.click_all.setChecked(bool(d.get("click_all")))
-            i = self.click_voice.findData(d.get("click_voice"))
-            if i >= 0:
-                self.click_voice.setCurrentIndex(i)
+            self.count_enabled.setChecked(bool(d.get("count_enabled", self.count_enabled.isChecked())))
+            self.click_all.setChecked(bool(d.get("click_all", self.click_all.isChecked())))
+            if d.get("click_voice") in rd.VOICES:
+                self.click_voice.set_value(d["click_voice"])
             self.click_db.setValue(int(d.get("click_db", self.click_db.value())))
             self.fill.setChecked(bool(d.get("fill", self.fill.isChecked())))
-            self.fill_build.setChecked(bool(d.get("fill_build", self.fill_build.isChecked())))
+            self.fill_build.set_value(bool(d.get("fill_build", self.fill_build.value())))
+            self._restore_fill_sound(d.get("fill_voice"), d.get("fill_db"), d.get("fill_bars"))
             self.threshold.setValue(int(d.get("threshold", self.threshold.value())))
             saved = tempo.from_json(d.get("sections"), t.duration)
             if saved:
@@ -3856,9 +4671,6 @@ class Window(QMainWindow):
     def _show_track_values(self):
         t = self.current
         self._section_values()
-        self.t0_spin.blockSignals(True)
-        self.t0_spin.setValue(t.t0)
-        self.t0_spin.blockSignals(False)
         self._refresh()
 
     # --- edits ---
@@ -3874,8 +4686,7 @@ class Window(QMainWindow):
         self.bpm_spin.setValue(section.bpm)
         self.bpm_spin.blockSignals(False)
         standard = section.meter in self.meter_seg.values
-        for button in self.meter_seg.group.buttons():
-            button.setVisible(standard)
+        self.meter_seg.setVisible(standard)
         self.imported_meter_l.setVisible(not standard)
         if standard:
             self.meter_seg.set_value(section.meter)
@@ -4328,9 +5139,6 @@ class Window(QMainWindow):
             a, b = self._section_bounds()
             self._set_map(tempo.edit_span(t.sections, a, b, t.duration, meter=meter, grid=t.bars))
 
-    def _t0_edited(self, v: float):
-        self._marker_moved(v)
-
     def _marker_moved(self, t0: float):
         t = self.current
         if t and t.sections:
@@ -4338,10 +5146,6 @@ class Window(QMainWindow):
             i = tempo.index(t.sections, at)
             sec = replace(t.sections[i], anchor=at, shift=0)
             self._set_map([*t.sections[:i], sec, *t.sections[i + 1:]], t0=at)
-
-    def _shift_beat(self, k: int):
-        if self.current:
-            self._marker_moved(self.current.t0 + k * 60.0 / self.current.bpm)
 
     def _reset_tempo(self):
         """Restore the detected grid in the selected tempo section."""
@@ -4362,6 +5166,7 @@ class Window(QMainWindow):
         self.reset_tempo_map_b.setEnabled(bool(changed))
         removable = ready and bool(changed or t.markers or t.guitar_import)
         self.remove_gp_a.setEnabled(removable)
+        self.remove_gp_b.setVisible(removable)
         self.remove_gp_b.setEnabled(removable)
 
     def _reset_tempo_map(self):
@@ -4378,6 +5183,44 @@ class Window(QMainWindow):
         if t and t.analysis:
             self._marker_moved(t.analysis.first_downbeat)
 
+    def _enable_click_panels(self):
+        # Keep the layout intact. Disable direct children so that composite
+        # controls retain their internal state, including a manual MIDI choice.
+        for panel, switch in zip(self.click_panels, (self.count_enabled, self.click_all, self.fill), strict=True):
+            for control in panel.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+                if control is not switch and control is not self.bars_seg:
+                    control.setEnabled(switch.isChecked())
+        self.bars_seg.setEnabled(self.count_enabled.isChecked() and self.style_seg.value() != "midi")
+
+    def _count_toggled(self, _on):
+        self._enable_click_panels()
+        if not self.restoring:
+            self._refresh()
+            self._restart_preview()
+
+    def _reset_metro(self):
+        st = QSettings()
+        with QSignalBlocker(self.click_voice), QSignalBlocker(self.click_db), QSignalBlocker(self.click_all):
+            self.click_all.setChecked(pref_bool(DEFAULTS + "click_all", False))
+            self.click_voice.set_value(st.value(DEFAULTS + "click_voice", METRONOME_VOICE_DEFAULT))
+            self.click_db.setValue(count_volume(st.value(DEFAULTS + "click_db", 0)))
+        self._labels()
+        self._click_all_toggled(self.click_all.isChecked())
+
+    def _reset_pauses(self):
+        st = QSettings()
+        with QSignalBlocker(self.fill), QSignalBlocker(self.fill_voice), QSignalBlocker(self.fill_db):
+            self.fill.setChecked(pref_bool(FILL_KEY, True))
+            self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
+            self._restore_fill_sound(st.value(DEFAULTS + "fill_voice"), st.value(DEFAULTS + "fill_db", 0),
+                                     st.value(DEFAULTS + "fill_bars", -1, type=int))
+        try:
+            self.threshold.setValue(int(st.value(THRESHOLD_KEY, zn.QUIET_DB)))
+        except (TypeError, ValueError):
+            self.threshold.setValue(int(zn.QUIET_DB))
+        self._labels()
+        self._fill_toggled(self.fill.isChecked())
+
     def _reset_count(self):
         """The count-in from the saved defaults, or the factory one when none are saved."""
         st = QSettings()
@@ -4388,16 +5231,16 @@ class Window(QMainWindow):
             except (TypeError, ValueError):
                 v = factory
             seg.set_value(v if v in seg.values else factory)
-        self.fill.setChecked(pref_bool(FILL_KEY, True))
-        self.fill_build.setChecked(pref_bool(FILL_BUILD_KEY, False))
-        try:
-            self.threshold.setValue(int(st.value(THRESHOLD_KEY, zn.QUIET_DB)))
-        except (TypeError, ValueError):
-            self.threshold.setValue(int(zn.QUIET_DB))
-        self.volume.setValue(count_volume(st.value(DEFAULTS + COUNT_VOLUME_KEY), st.value(DEFAULTS + "volume", 0))
-                             if saved else 0)
-        voice = self.count_voice.findData(st.value(DEFAULTS + "count_voice", COUNT_VOICE_DEFAULT))
-        self.count_voice.setCurrentIndex(voice if voice >= 0 else self.count_voice.findData(COUNT_VOICE_DEFAULT))
+        with QSignalBlocker(self.count_enabled), QSignalBlocker(self.volume), QSignalBlocker(self.count_voice):
+            self.count_enabled.setChecked(pref_bool(DEFAULTS + "count_enabled", True))
+            self.volume.setValue(count_volume(st.value(DEFAULTS + COUNT_VOLUME_KEY), st.value(DEFAULTS + "volume", 0))
+                                 if saved else 0)
+            voice = self.count_voice.findData(st.value(DEFAULTS + "count_voice", COUNT_VOICE_DEFAULT))
+            self.count_voice.setCurrentIndex(voice if voice >= 0 else self.count_voice.findData(COUNT_VOICE_DEFAULT))
+        self.pattern = None
+        self.style_seg.group.button(2).setToolTip(_("Выбрать MIDI-файл для отсчёта."))
+        self._labels()
+        self._count_toggled(self.count_enabled.isChecked())
 
     def _use_alt(self):
         if self.current and self.current.analysis.alt_downbeat is not None:
@@ -4408,16 +5251,17 @@ class Window(QMainWindow):
             f, _sel = QFileDialog.getOpenFileName(self, _("MIDI-шаблон"), "", "MIDI (*.mid *.midi)")
             if f:
                 self.pattern = Path(f)
-                self.style_seg.group.button(2).setText(self.pattern.stem[:14] + "…")
+                self.style_seg.group.button(2).setToolTip(self.pattern.name)
             elif not self.pattern:
                 self.style_seg.set_value("buildup")
-        self.bars_seg.setEnabled(self.style_seg.value() != "midi")
+        self._enable_click_panels()
         self._refresh()
 
     def _gains(self):
         self.player.gains = {name: keep(s.value()) for name, s in self.parts.items()}
-        self.player.gains["click"] = 0.0 if self.click_mute.isChecked() else 1.0
         self._song_changed()
+        if self.sender() is self.parts["click"]:
+            return
 
         # A preview started with all parts as they are has no stems to turn down: rebuild it with them. With
         # the pause fill on, the pause search separates the whole song anyway and rebuilds the preview after,
@@ -4430,15 +5274,17 @@ class Window(QMainWindow):
     def _labels(self):
         self.volume_l.setText(_("{v:+d} дБ", v=self.volume.value()))
         self.click_db_l.setText(_("{v:+d} дБ", v=self.click_db.value()))
+        self.fill_db_l.setText(_("{v:+d} дБ", v=self.fill_db.value()))
         self.threshold_l.setText(_("{v:+d} дБ", v=self.threshold.value()))
         for s, l in ((self.parts[n], self.part_l[n]) for n in self.parts):
             v = s.value()
-            l.setText(_("как есть") if v == 0 else _("убрать") if v == MUTE else _("{v:+d} дБ", v=v))
+            text = "−∞" if v == MUTE else _("{v:+d} дБ", v=v)
+            l.setText(text.removeprefix("+") if v == 0 else text)
 
     def settings(self) -> Settings:
         levels = {}
         for name, s in self.parts.items():
-            if s.value() != 0:
+            if name != "click" and s.value() != 0:
                 levels[name] = float("-inf") if s.value() == MUTE else float(s.value())
         out_root, group = output_prefs()
         t = self.current
@@ -4446,12 +5292,15 @@ class Window(QMainWindow):
         return Settings(
             style=self.style_seg.value(), bars=self.bars_seg.value(), meter=lead_meter,
             pattern=self.pattern, volume_db=float(self.volume.value()),
-            levels=levels, pre_roll="trim" if self.trim.isChecked() else "keep", fmt=export_format(),
+            levels=levels, pans=self.player.pans, pre_roll="trim" if self.trim.isChecked() else "keep", fmt=export_format(),
+            click_bus_db=float("-inf") if self.parts["click"].value() == MUTE else self.parts["click"].value(),
+            click_pan=self.player.click_pan,
             out_root=out_root, group=group, fill=self._filling(), click_all=self.click_all.isChecked(),
-            click_voice=self.click_voice.currentData(), click_db=float(self.click_db.value()), fill_build=self.fill_build.isChecked(),
+            fill_voice=self.fill_voice.currentData(), fill_db=self.fill_db.value(), fill_bars=self.fill_bars.value(),
+            click_voice=self.click_voice.value(), click_db=float(self.click_db.value()), fill_build=self.fill_build.value(),
             threshold=float(self.threshold.value()), speed=self.speed / 100, semis=float(self.semis),
             split=pref_bool(EXPORT_SPLIT, False), normalize=pref_bool(EXPORT_NORM, False),
-            count_voice=self.count_voice.currentData(),
+            count_voice=self.count_voice.currentData(), count_enabled=self.count_enabled.isChecked(),
             suppress_lead=self.suppress_lead.isChecked(),
         )
 
@@ -4488,12 +5337,12 @@ class Window(QMainWindow):
 
     def _refresh(self, *_args):
         self._song_changed()
-        self._speed_bpm()
         t = self.current
         if not t or not t.analysis:
             return
+        s = self._playback_settings()
+        clock = None
         try:
-            s = self._playback_settings()
             if audible_edits(t, s):
                 clock = edit_clock(t, s)
                 clicks = [replace(c, time=clock.source_at(c.time)) for c in edited_clicks(t, s, clock)]
@@ -4504,10 +5353,34 @@ class Window(QMainWindow):
         except Exception as e:  # unreadable or empty MIDI pattern
             self.wave.clicks = []
             self.status.setText(str(e))
+        # The overview always reserves the count-in, even while it is silent.
+        # Keep display-only hits out of the waveform's audible click list.
+        preview = self.wave.clicks
+        if not self.count_enabled.isChecked():
+            try:
+                preview = count_clicks(t, replace(s, count_enabled=True))
+                if clock is not None:
+                    downbeat, rate = edited_downbeat(t, clock), clock.rate_at(t.t0)
+                    preview = [replace(c, time=clock.source_at(downbeat + (c.time - t.t0) / rate)) for c in preview]
+            except (ValueError, OSError, EOFError):
+                preview = []  # missing or invalid MIDI must not disable playback
+        lead, times = [], []
+        for c in preview:
+            if c.time >= t.t0 or c.lane != "count":
+                break
+            times.append(c.time)
+            lead.append(c.gain * (1.22 if c.accent else 1.))
+        peak = max(lead, default=0)
+        positions = ()
+        if len(times) > 1 and times[-1] > times[0]:
+            positions = tuple((x - times[0]) / (times[-1] - times[0]) for x in times)
+        self.count_strip.show_beats(tuple(g / peak for g in lead) if peak else (), positions=positions)
+        self.wave.overview.start = min(0., times[0]) if times else 0.
         self.wave.t0 = t.t0
         self.wave.zones = t.zones or []
         self.wave.edits = t.edits
         self.wave.fill = self._filling()
+        self.wave.fill_bars = self.fill_bars.value()
         self.wave.threshold_db = float(self.threshold.value())
         self.wave.ref_db = t.ref_db
         if self.wave.current_zone is not None and self.wave.current_zone >= len(self.wave.zones):
@@ -4533,14 +5406,12 @@ class Window(QMainWindow):
     def _enable(self):
         busy = self.job is not None
         ready = bool(self.current and self.current.analysis and self.pcm is not None)
+        self.stage_a.setEnabled(ready and not busy)
         self.play_b.setEnabled(ready and (not busy or self.play_start is not None))
         self.play_a.setEnabled(self.play_b.isEnabled())
         self.save_b.setEnabled(ready and not busy)
-        self.click_voice.setEnabled(self.click_all.isChecked())
-        self.click_db.setEnabled(self.click_all.isChecked())
+        self._enable_click_panels()
         self.quick_actions.setEnabled(ready and not busy)
-        self.threshold.setEnabled(self._filling())
-        self.fill_build.setEnabled(self._filling())
         self.save_a.setEnabled(ready and not busy)
         self.select_end_a.setEnabled(ready)
         self.import_gp_a.setEnabled(ready and not busy)
@@ -4661,6 +5532,16 @@ class Window(QMainWindow):
 
     def _reset_track(self):
         """Forgets the current track: its audio, stems, waveform and pauses."""
+        for editor in self.findChildren(GainEdit):
+            editor.hide()
+        self._practice_clear()
+        self.song_card.setStyleSheet("")
+        self.beat_note.hide()
+        self.beat_note.menu().hide()
+        self.note_text.clear()
+        self.beat_note.setToolTip("")
+        self.warning.hide()
+        self.warning.setToolTip("")
         self._cancel_preview()
         if self.mix_task:
             self.mix_task.cancelled.set()
@@ -4670,6 +5551,9 @@ class Window(QMainWindow):
         self.stem_cache_checked = False
         self.mix_pending = None
         self.mix_audio = {}
+        self.hidden_parts = set()
+        self.channel_overrides.clear()
+        self._sync_channels()
         self._cancel_lead()
         self.current, self.pcm, self.info, self.stem_cache, self.last_saved = None, None, None, None, None
         self.suppress_lead.setChecked(False)
@@ -4687,7 +5571,7 @@ class Window(QMainWindow):
         self.mix_wanted = (None, None, None)
         self._set_speed(100)
         self._set_semis(0)
-        for button in (*self.solo_b.values(), self.solo_b_click, self.click_mute):
+        for button in self.solo_b.values():
             button.setChecked(False)
         for slider in self.parts.values():
             slider.setValue(0)
@@ -4695,6 +5579,8 @@ class Window(QMainWindow):
         self.style_seg.set_value("buildup")
         self.bars_seg.set_value(2)
         self.meter_seg.set_value("4/4")
+        self.meter_seg.show()
+        self.imported_meter_l.hide()
         self.trim.setChecked(False)
         self.zone_timer.stop()
         self.wave.play_t, self.wave.current_zone, self.wave.hover_edge = None, None, None
@@ -4714,11 +5600,21 @@ class Window(QMainWindow):
         self._cancel_separation()
         self.backing_key, self.wave_source = None, None
         self.wave.env, self.wave.t0, self.wave.beats, self.wave.downs, self.wave.clicks = None, None, [], [], []
+        self._speed_stamp = None
+        self.speed_bpm_l.clear()
+        self.bpm_spin.setToolTip("")
+        self.count_strip.show_beats(())
+        self.wave.overview.start = 0.
         self.wave.bars, self.wave.zones, self.wave.ref_db, self.wave.markers = [], [], None, []
         self.wave._cache = (None, None)
         self.wave.update()
-        for label in (self.subtitle, self.detector, self.warning, self.status):
+        for label in (self.subtitle, self.album_l, self.format_l, self.warning, self.status):
             label.setText("")
+        self.subtitle.hide()
+        self.album_l.hide()
+        self.format_l.hide()
+        for label in (self.subtitle, self.album_l, self.file_l, self.length_l):
+            label.setToolTip("")
         for label in (self.key_l, self.file_l, self.length_l):
             label.setText("—")
         self.reveal_b.hide()
@@ -4742,7 +5638,11 @@ class Window(QMainWindow):
         if not self.sep_job:
             self.tip_timer.stop()
         self._reset_track()
+        self.warning.hide()
+        self.cover.clear()
+        self.cover.hide()
         self.title.setText("Count-In")
+        self.title.setToolTip("")
         self.setWindowTitle(update.app_name(update.current_version()))
         self.setWindowFilePath("")
         self.stack.setCurrentIndex(0)
@@ -5020,6 +5920,9 @@ class Window(QMainWindow):
                 self._queue_preview(full=True)
             return
         if self.conserve_resources:
+            if self.practice_task:
+                self.practice_task.cancelled.set()
+                self.practice_task = None
             if not self.audio_work.lock.acquire(blocking=False):
                 self.pending_buffer = (base, stems, sr, resume, preroll)
                 self.want_play = True
@@ -5047,24 +5950,238 @@ class Window(QMainWindow):
         self._enable()
         self._prepare_lead()
 
+    def _tint_channels(self):
+        dark = is_dark(QApplication.instance())
+        colors = ({"guitar": "#48c9c1", "vocals": "#ba9aee", "bass": "#67abfb", "drums": "#f29968"}
+                  if dark else {"guitar": "#28b895", "vocals": "#a582ee", "bass": "#529bdf", "drums": "#ea9260"})
+        colors["piano"] = "#dc77a2"
+        colors["click"] = "#efbe61" if dark else "#bc8318"
+        for name, (icon, symbol, badge) in self.channel_icons.items():
+            color = QColor(colors[name])
+            for label, size, radius in ((symbol, 17, 6), (badge, 18, 8)):
+                if label is None:
+                    continue
+                label.setPixmap(part_icon(icon, color, size))
+                label.setStyleSheet(f"background:rgba({color.red()},{color.green()},{color.blue()},.15);border-radius:{radius}px")
+            self.minis[name].colour = color
+            self.minis[name].image = None
+            self.parts[name].setStyleSheet(f"QSlider::sub-page:horizontal {{background:{color.name()};border-radius:2px}}")
+        for meter in (*self.meters.values(), self.output_meter):
+            meter.green = MINT if dark else Meter.GREEN
+            meter.update()
+
+    def _sync_channels(self):
+        for name, row in self.mix_rows.items():
+            if name == "click":
+                continue
+            # Never hide a live edit automatically, even for a nearly silent part.
+            active = self.parts[name].value() != 0 or self.solo_b[name].isChecked() or self.pans[name].value() != 0
+            visible = self.channel_overrides.get(name, name not in self.hidden_parts or active)
+            row.setVisible(visible)
+            self.mix_visibility[name].setChecked(visible)
+            self.channel_status[name].setVisible(name in self.hidden_parts)
+        total = len(self.mix_visibility)
+        count = sum(a.isChecked() for a in self.mix_visibility.values())
+        self.stem_count.setText(f"{count} / {total}")
+        self.tracks.setText(f"{_('Дорожки')}   {count}/{total}  ▾")
+
+    def _auto_channels(self):
+        self.channel_overrides.clear()
+        self._sync_channels()
+        self._song_changed()
+
+    def _set_channel_visible(self, name, visible):
+        self.channel_overrides[name] = visible
+        self._sync_channels()
+        self._song_changed()
+
+    def _practice_toggle(self, key, on):
+        QSettings().setValue("view/" + key, on)
+        if not on and self.practice_task and self.practice_task.args[0] == key:
+            self.practice_task.cancelled.set()
+            self.practice_task = None
+        self._practice_display()
+        if key == "stems" and on and self._full_stems() is None:
+            self._request_parts()
+        self._practice_next()
+
+    def _practice_next(self):
+        if self.practice_task or self.pcm is None or self.current is None:
+            return
+        if self.conserve_resources and (self.play_start is not None or self.want_play):
+            return
+        stems = self._full_stems()
+        for kind in ("stems", "tuning", "chords", "colour"):
+            if not self.views[kind].isChecked() or kind in self.practice_data:
+                continue
+            source = self.pcm
+            if kind in ("tuning", "stems"):
+                if not stems or (kind == "tuning" and "guitar" not in stems):
+                    continue
+                source = stems if kind == "stems" else stems["guitar"]
+            task = self.practice_task = Job(practice.analyze, kind, source, self.sr,
+                                            work=self._local_work(), stage=_("Анализ для репетиции"), priority=5)
+            task.signals.done.connect(self._practice_ready)
+            task.signals.failed.connect(self._practice_failed)
+            self.analysis_pool.start(task)
+            return
+
+    def _practice_failed(self, error):
+        if self.practice_task and self.sender() is self.practice_task.signals:
+            kind = self.practice_task.args[0]
+            self.practice_task = None
+            self.practice_data[kind] = None
+            self.status.setText(_("Анализ для репетиции") + " · " + error)
+            self._practice_next()
+
+    def _practice_ready(self, result):
+        if not self.practice_task or self.sender() is not self.practice_task.signals:
+            return
+        self.practice_task = None
+        kind, data = result
+        self.practice_data[kind] = data
+        self._practice_display()
+        self._practice_next()
+
+    def _practice_clear(self):
+        self.practice_timer.stop()
+        if self.practice_task:
+            self.practice_task.cancelled.set()
+            self.practice_task = None
+        if self.stage_view:
+            self.stage_view.close()
+        self.practice_data.clear()
+        self.wave.chords.reset()
+        self.wave.spectrum = None
+        self.wave._cache = (None, None)
+        self.tuning.setText(_("Тональность"))
+        for mini in self.minis.values():
+            mini.set_data(None)
+            mini.hide()
+        self.ab.setChecked(False)
+        for pan in self.pans.values():
+            with QSignalBlocker(pan):
+                pan.setValue(0)
+        self.player.pans = {}
+        self.player.click_pan = 0
+
+    def _practice_display(self):
+        w = self.wave
+        w.chords.setVisible(self.views["chords"].isChecked())
+        w.chords.rows = self.practice_data.get("chords") or []
+        w.chords.update()
+        spectrum = self.practice_data.get("colour") if self.views["colour"].isChecked() else None
+        if w.spectrum is not spectrum:
+            w.spectrum = spectrum
+            w._cache = (None, None)
+            w.update()
+        floor = self.practice_data.get("tuning")
+        if self.views["tuning"].isChecked() and floor is not None:
+            self.tuning.setText(practice.tuning_label(floor, self.semis))
+        else:
+            self.tuning.setText(_("Тональность"))
+        for name, mini in self.minis.items():
+            data = (self.practice_data.get("stems") or {}).get(name)
+            if mini.data is not data:
+                mini.set_data(data)
+            mini.setVisible(data is not None and self.views["stems"].isChecked())
+        self._nav_changed()
+
+    def _practice_clock(self, t, bar):
+        w = self.wave
+        beat = (4, -1)
+        if bar is not None:
+            beat = practice_view.pulse_at(w.bars[bar], t)
+        elif self.current and self.current.sections:
+            section = self.current.sections[0]
+            pulses, sub = rd.meter_shape(section.meter)
+            count = pulses * sub
+            beat = (count, math.floor((t - section.anchor) * sub / section.period) % count if t < section.anchor else -1)
+        self.pulse.follow(beat if self.click_all.isChecked() else (beat[0], -1))
+        chord = w.chords.follow(t, self.semis) if self.views["chords"].isChecked() else ""
+        if self.stage_view and self.stage_view.isVisible() and self.current:
+            self.stage_view.follow(self, t, beat, chord)
+        if self.views["stems"].isChecked() and w.duration:
+            for mini in self.minis.values():
+                if mini.isVisible():
+                    mini.follow(t / w.duration)
+
+    def _seek_mini(self, fraction):
+        if self.current and self.current.analysis:
+            self._go_to(fraction * self.wave.duration)
+
+    def _rehearse(self):
+        if self.stage_view is None:
+            self.stage_view = practice_view.Rehearsal(self)
+        self.stage_view.showFullScreen()
+        self.stage_view.activateWindow()
+        self._nav_changed()
+
+    def _compare(self, original):
+        self.ab.setText(_("A · Оригинал") if original else _("B · Микс"))
+        self.player.original = original
+
+    def _preset(self, target):
+        self.ab.setChecked(False)
+        self._clear_mixer()
+        self.suppress_lead.setChecked(False)
+        for name, slider in self.parts.items():
+            if name == "click":
+                continue
+            self.pans[name].setValue(0)
+            slider.setValue(MUTE if target == name else 0)
+        self._sync_channels()
+
+    def _active_pans(self):
+        stereo = self.pcm is not None and self.pcm.shape[1] == 2
+        return {k: v.value() for k, v in self.pans.items() if k != "click" and stereo and v.value()}
+
+    def _pan_changed(self, *_args):
+        self.player.pans = self._active_pans()
+        self.player.click_pan = self.pans["click"].value()
+        if not self.restoring and self.pcm is not None:
+            self._song_changed()
+            if self.sender() is not self.pans["click"]:
+                self.zone_timer.start()
+
     def _clear_mixer(self):
-        for button in (*self.solo_b.values(), self.solo_b_click, self.click_mute, *self.mutes):
+        for button in (*self.solo_b.values(), *self.mutes):
             button.setChecked(False)
 
-    def _show_peaks(self):
+    def _show_peaks(self, now):
         player = self.player
+        self.output_meter.show_level(player.master_peak, now)
+        if not self.mixer.isVisible():
+            return
         stems = player.src[1]
-        self.meters["master"].show_level(player.master_peak)
+        solo = set() if player.original else player.solo & stems.keys()
+        pos = player.pos
         for name in self.parts:
-            level = 0.
-            if name in stems and (not player.solo or name in player.solo):
-                data, offset = stems[name]
-                stop = player.pos - offset
-                if 0 < stop <= len(data):
-                    part = data[max(0, stop - 2048):stop]
-                    gain = player.gains.get(name, 1.)
-                    level = max(float(part.max()), -float(part.min())) * (gain or float(name in player.solo))
-            self.meters[name].show_level(level)
+            meter = self.meters[name]
+            if name == "click":
+                meter.show_level(player.click_peak, now)
+                continue
+            gain = 1. if player.original else player.gains.get(name, 1.) or float(name in solo)
+            if not gain or name not in stems or (solo and name not in solo) or player.loop_intro_pos is not None:
+                meter.clear()
+                continue
+            data, offset = stems[name]
+            stop = pos - offset
+            peaks = (0., 0.)
+            if 0 < stop <= len(data):
+                start = max(0, stop - 2048)
+                part = data[start:stop]
+                if (not player.original and name == "guitar" and player.suppress_lead and (lead := player.lead) is not None
+                        and lead[2] is data and lead[1] == offset and stop <= len(lead[0])):
+                    part = part - lead[0][start:stop]
+                left, right = stereo_peak(part)
+                pan = None if player.original else player.pans.get(name)
+                if pan:
+                    left_gain, right_gain = balanced(gain, pan, 2)
+                    peaks = left * left_gain, right * right_gain
+                else:
+                    peaks = left * gain, right * gain
+            meter.show_level(peaks, now)
 
     def _tick(self):
         metrics.tick(time.monotonic())
@@ -5102,9 +6219,9 @@ class Window(QMainWindow):
         else:
             w.playhead_layer.sync()
         now = time.monotonic()
-        if now - getattr(self, "_last_meter", 0) >= .10:
+        if now - getattr(self, "_last_meter", 0) >= (.10 if self.conserve_resources else .05):
             self._last_meter = now
-            self._show_peaks()
+            self._show_peaks(now)
         if now - self.last_transport_paint >= .030:
             self.last_transport_paint = now
             self._nav_changed()
@@ -5112,8 +6229,9 @@ class Window(QMainWindow):
     def _stop(self):
         if self.play_start is not None:
             metrics.record(f"underruns={self.player.dry}")
+            self.output_meter.clear()
             for meter in self.meters.values():
-                meter.show_level(0.)
+                meter.clear()
         if self.want_play and self.status.text() == _("Готовлю воспроизведение…"):
             self.status.clear()
         self.want_play, self.resume_at, self.preroll = False, None, False
@@ -5129,6 +6247,7 @@ class Window(QMainWindow):
         self._release_audio()
         self.play_start = None
         self.play_timer.stop()
+        self.practice_timer.start()
         self.wave.cursor_t = None
         self.wave.update()
         self._enable()
@@ -5150,7 +6269,8 @@ class Window(QMainWindow):
             return
         self._stop()
         s, info, song = self.settings(), self.info or io.probe(self.current.path), self.current.path
-        d = ExportDialog(self, lambda fmt, multi: (multitrack_dir if multi else target_path)(song, replace(s, fmt=fmt), info))
+        d = ExportDialog(self, lambda fmt, multi, split: (multitrack_dir if multi else target_path)(
+            song, replace(s, fmt=fmt, split=split), info))
         if run_dialog(d) != QDialog.Accepted:
             return
         self.export = d.choice()
@@ -5159,7 +6279,7 @@ class Window(QMainWindow):
     def _write(self):
         """Writes what the export dialog chose; waits for the background separation when it needs the stems."""
         s, what = self.settings(), self.export
-        if self._wait_for_stems(self._write, bool(s.levels) or s.fill or s.suppress_lead or bool(what and what["parts"])):
+        if self._wait_for_stems(self._write, bool(s.levels or s.pans) or s.fill or s.suppress_lead or bool(what and what["parts"])):
             return
         info = self.info or io.probe(self.current.path)
         out = target_path(self.current.path, s, info) if what is None else multitrack_dir(self.current.path, s, info)
@@ -5198,37 +6318,57 @@ class Window(QMainWindow):
     def _output_volume(self, v: int):
         QSettings().setValue(OUTPUT_VOLUME_KEY, v)
         self.player.volume = v / 100
-        self._speaker_icon()
+        self.out_pct.setText(f"{v}%")
 
     def _speaker_icon(self):
-        self.speaker.setPixmap(part_icon("muted" if self.out_volume.value() == 0 else "speaker", QColor(127, 127, 127), 20))
-        self.out_pct.setText(f"{self.out_volume.value()}%")
+        muted = self.speaker.isChecked()
+        self.speaker.setIcon(QIcon(part_icon("muted" if muted else "speaker", self.palette().text().color(), 20)))
+        self.speaker.setToolTip(_("Вернуть громкость прослушивания {level}%", level=self.speaker.level)
+                                if muted else _("Выключить звук при прослушивании. Громкость сохранённого файла не изменится."))
+
+    def song_options(self):
+        return {"speed": self.speed, "count_enabled": self.count_enabled.isChecked(),
+                "click_all": self.click_all.isChecked(), "fill": self.fill.isChecked(),
+                "part/click": self.parts["click"].value(), "pan/click": self.pans["click"].value()}
+
+    def apply_song_option(self, key, value):
+        setters = {"speed": self._set_speed, "count_enabled": self.count_enabled.setChecked,
+                   "click_all": self.click_all.setChecked, "fill": self.fill.setChecked,
+                   "part/click": self.parts["click"].setValue, "pan/click": self.pans["click"].setValue}
+        setters[key](value)
 
     def _save_defaults(self):
         """The current count-in, part levels and pause settings become the start for every track."""
         st = QSettings()
         st.setValue(DEFAULTS + "style", self.style_seg.value() if self.style_seg.value() != "midi" else "buildup")
         st.setValue(DEFAULTS + "bars", self.bars_seg.value())
+        st.setValue(DEFAULTS + "speed", self.speed)
+        st.setValue(DEFAULTS + "count_enabled", self.count_enabled.isChecked())
         st.setValue(DEFAULTS + "meter", self.settings().meter)
         st.setValue(DEFAULTS + "volume", self.volume.value())
         st.setValue(DEFAULTS + COUNT_VOLUME_KEY, self.volume.value())
         st.setValue(DEFAULTS + "count_voice", self.count_voice.currentData())
-        st.setValue(DEFAULTS + "click_voice", self.click_voice.currentData())
+        st.setValue(DEFAULTS + "click_voice", self.click_voice.value())
         st.setValue(DEFAULTS + "click_db", self.click_db.value())
+        st.setValue(DEFAULTS + "fill_voice", self.fill_voice.currentData())
+        st.setValue(DEFAULTS + "fill_db", self.fill_db.value())
+        st.setValue(DEFAULTS + "fill_bars", self.fill_bars.value() if self.fill_bars.value() is not None else -1)
         for name, s in self.parts.items():
             st.setValue(DEFAULTS + "part/" + name, s.value())
+            st.setValue(DEFAULTS + "pan/" + name, self.pans[name].value())
         st.setValue(DEFAULTS + "trim", self.trim.isChecked())
         st.setValue(FILL_KEY, self.fill.isChecked())
-        st.setValue(FILL_BUILD_KEY, self.fill_build.isChecked())
+        st.setValue(FILL_BUILD_KEY, self.fill_build.value())
         st.setValue(DEFAULTS + "click_all", self.click_all.isChecked())
         st.setValue(THRESHOLD_KEY, self.threshold.value())
         self.status.setText(_("Настройки сохранены как настройки по умолчанию"))
 
     def _icon_button(self, kind: str, tip: str, slot) -> QPushButton:
-        b = QPushButton(objectName="iconButton", clicked=slot, toolTip=tip, accessibleName=tip)
+        b = GlyphButton(objectName="iconButton", clicked=slot, toolTip=tip, accessibleName=tip)
+        b.setAttribute(Qt.WA_LayoutUsesWidgetRect)
         b.setIcon(QIcon(part_icon(kind, QColor(127, 127, 127), 18)))
         b.setIconSize(QSize(18, 18))
-        b.setFixedSize(30, 28)
+        b.setFixedSize(28, 28)
         b.setFocusPolicy(Qt.TabFocus)
         b.setCursor(Qt.PointingHandCursor)
         return b
@@ -5245,26 +6385,39 @@ class Window(QMainWindow):
             self.meter_seg.set_value("4/4")
         self.volume.setValue(0)
         self.count_voice.setCurrentIndex(self.count_voice.findData(COUNT_VOICE_DEFAULT))
-        self.click_voice.setCurrentIndex(self.click_voice.findData(METRONOME_VOICE_DEFAULT))
+        self.click_voice.set_value(METRONOME_VOICE_DEFAULT)
+        for pan in self.pans.values():
+            pan.setValue(0)
         for s in self.parts.values():
             s.setValue(0)
         self.trim.setChecked(False)
-        self.fill.setChecked(True)
-        self.click_all.setChecked(False)
+        for key, value in song_defaults().items():
+            self.apply_song_option(key, value)
+        self.fill_build.set_value(False)
         self.click_db.setValue(0)
+        self._restore_fill_sound(None, 0, None)
         self.threshold.setValue(int(zn.QUIET_DB))
         self.status.setText(_("Настройки сброшены"))
+
+    def _restore_fill_sound(self, voice, gain, bars):
+        i = self.fill_voice.findData(voice)
+        self.fill_voice.setCurrentIndex(i if i >= 0 else self.fill_voice.findData("hihat"))
+        self.fill_db.setValue(count_volume(gain if gain is not None else 0))
+        self.fill_bars.set_value(bars if bars in (0, 1, 2) else None)
 
     def _load_defaults(self):
         """Saved defaults; a value that no longer fits (an old meter) is skipped."""
         st = QSettings()
         self.volume.setValue(count_volume(st.value(DEFAULTS + COUNT_VOLUME_KEY), st.value(DEFAULTS + "volume", 0)))
-        for combo, key, default in ((self.count_voice, "count_voice", COUNT_VOICE_DEFAULT),
-                                    (self.click_voice, "click_voice", METRONOME_VOICE_DEFAULT)):
-            voice = combo.findData(st.value(DEFAULTS + key, default))
-            combo.setCurrentIndex(voice if voice >= 0 else combo.findData(default))
+        voice = self.count_voice.findData(st.value(DEFAULTS + "count_voice", COUNT_VOICE_DEFAULT))
+        self.count_voice.setCurrentIndex(voice if voice >= 0 else self.count_voice.findData(COUNT_VOICE_DEFAULT))
+        self.click_voice.set_value(st.value(DEFAULTS + "click_voice", METRONOME_VOICE_DEFAULT))
         self.click_db.setValue(count_volume(st.value(DEFAULTS + "click_db", 0)))
-        self.click_all.setChecked(pref_bool(DEFAULTS + "click_all", False))
+        self._restore_fill_sound(st.value(DEFAULTS + "fill_voice"), st.value(DEFAULTS + "fill_db", 0),
+                                 st.value(DEFAULTS + "fill_bars", -1, type=int))
+        for key, value in song_defaults().items():
+            self.apply_song_option(key, value)
+        self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
         if st.value(DEFAULTS + "style") is None:
             return
 
@@ -5284,7 +6437,10 @@ class Window(QMainWindow):
             if v in seg.values:
                 seg.set_value(v)
         for name, s in self.parts.items():
+            if name == "click":
+                continue
             s.setValue(num("part/" + name))
+            self.pans[name].setValue(num("pan/" + name))
         self.trim.setChecked(st.value(DEFAULTS + "trim", False) in (True, "true"))
 
     # --- pauses ---
@@ -5424,7 +6580,7 @@ class Window(QMainWindow):
 
     def _levels_settled(self):
         """Guitar, vocals or the threshold stopped moving: show the backing and search the pauses again."""
-        if self.settings().levels and self._full_stems() is None and self.conserve_resources:
+        if (self.settings().levels or self.player.pans) and self._full_stems() is None and self.conserve_resources:
             self._request_parts()
         self._update_backing()
         self._auto_zones()
@@ -5434,7 +6590,7 @@ class Window(QMainWindow):
     # --- background separation ---
 
     def _needs_parts(self, settings):
-        return bool(settings.levels or settings.suppress_lead or self.player.solo - {"click"})
+        return bool(settings.levels or settings.pans or settings.suppress_lead or self.player.solo - {"click"})
 
     def _request_parts(self):
         if self.restoring or self.pcm is None or self._full_stems() is not None or self.job:
@@ -5510,12 +6666,13 @@ class Window(QMainWindow):
         self.stem_cache_checked = True
         if full is None:
             if (self.after_sep or self.player.solo - {"click"} or self.suppress_lead.isChecked()
-                    or self.settings().levels):
+                    or self.settings().levels or self.player.pans):
                 self._start_separation(requested=True)
                 return
             self._queue_preview()
             return
         self.stem_cache = full
+        self.practice_timer.start()
         if self.analysis_job is not None:
             return
         self.hide_busy()
@@ -5597,7 +6754,7 @@ class Window(QMainWindow):
         search = None
         if t.analysis and s.fill and t.zones_key != search_key(t, s) and (st is not None or not search_levels(t, s)):
             search = (t.bars, s.threshold, sl, bool(sl) and not t.auto_done, t.ref_db)
-        wave_key = (id(st) if levels else None, tuple(sorted(levels.items())))
+        wave_key = (id(st) if st is not None else None, tuple(sorted(levels.items())), tuple(sorted(s.pans.items())))
         if wave_key == self.backing_key and search is None and self.mix_pending is None:
             self.wave.update()
             return
@@ -5611,7 +6768,7 @@ class Window(QMainWindow):
         self.mix_pool.clear()
         if self.mix_task:
             self.mix_task.cancelled.set()
-        j = self.mix_task = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio,
+        j = self.mix_task = Job(mix_job, self.mix_seq, self.pcm, self.sr, st, levels, search, self.mix_audio, s.pans,
                 work=self._local_work(), stage=_("Подготовка волны и пауз"))
         j.signals.done.connect(self._mixed)
         j.signals.failed.connect(self._mix_failed)
@@ -5623,12 +6780,15 @@ class Window(QMainWindow):
             self.status.setText(error)
 
     def _mixed(self, result):
-        seq, frames, env, found, used = result
+        seq, frames, env, found, used, quiet = result
         if seq != self.mix_seq or self.mix_wanted[0] is not self.current:
             return  # the levels moved again or the track changed
         t, key, sl = self.mix_wanted
         self.mix_task = self.mix_pending = None
         self.backing_key = key
+        if quiet != self.hidden_parts:
+            self.hidden_parts = quiet
+            self._sync_channels()
         self.wave.set_env(env, frames / self.sr)
         if found is None:
             return
@@ -5823,7 +6983,7 @@ class Window(QMainWindow):
             if t is self.current and not self.job:
                 self._run(save_job, t, s, self.stem_cache, span, out, self.pcm, self.lead_estimate, on_done=self._saved)
 
-        if not self._wait_for_stems(save_selection, bool(s.levels) or s.suppress_lead):
+        if not self._wait_for_stems(save_selection, bool(s.levels or s.pans) or s.suppress_lead):
             save_selection()
 
     def _selection_speed(self, span=None):
@@ -5950,6 +7110,11 @@ class Window(QMainWindow):
             self._selection_menu(include_loop=inside_loop)
             return
         menu = QMenu()
+        if w._near_marker(w.x_of(at)):
+            menu.addAction(_("Вернуть «1», найденную детектором"), self._reset_t0)
+            if t.analysis.alt_downbeat is not None:
+                menu.addAction(_("Другая «1»"), self._use_alt)
+            menu.addSeparator()
         if inside_loop:
             self._add_current_loop_actions(menu)
             menu.addSeparator()
@@ -6142,6 +7307,9 @@ class Window(QMainWindow):
         t = self.current
         a, b, bpm, n = zn.describe(t.bars, z)
         d = ZoneDialog(self, a, b, bpm, n, z.count_in)
+        if self.fill_bars.value() is not None:
+            d.count_in.setEnabled(False)
+            d.count_in.setText(_("Для отдельных отсчётов выберите «По каждой паузе»"))
         result = run_dialog(d)
         if d.removed:
             return "remove"
@@ -6201,7 +7369,7 @@ class Window(QMainWindow):
             self.loop_on = False
             self._apply_loop()
         start = self._playable(start)
-        preroll = preroll and start > min((c.time for c in self.wave.clicks), default=start)
+        preroll = preroll and self.count_enabled.isChecked() and start > min((c.time for c in self.wave.clicks), default=start)
         s = self._playback_settings()
         if (self.play_start is not None and audition_end is None and self.audition_end is None
                 and (not self.ready_preview.loop_span or self.ready_preview.loop_span == s.loop_span)
@@ -6239,8 +7407,11 @@ class Window(QMainWindow):
         sr = self.player.sr
         if start is not None:
             sample = state.sample_at(start, sr, len(base))
+        elif not settings.count_enabled or not clicks:
+            sample = state.sample_at(0., sr, len(base))
         elif state.clock:
-            sample = round((min(c.time for c in edited_clicks(t, settings, state.clock)) - state.origin) * sr)
+            first_click = min((c.time for c in edited_clicks(t, settings, state.clock)), default=0.)
+            sample = round((first_click - state.origin) * sr)
         else:
             sample = state.sample_at(min(c.time for c in clicks), sr, len(base))
         if sample is None or not 0 <= sample < len(base):
@@ -6277,7 +7448,7 @@ class Window(QMainWindow):
             self.player.set_loop(self.player.loop, self.player.loop_intro, start_intro=True)
             return True
         ticks = []
-        if preroll and self.preroll_cb.isChecked() and self.current.bars:
+        if preroll and self.count_enabled.isChecked() and self.preroll_cb.isChecked() and self.current.bars:
             bars = self.current.bars
             bar = min(bars, key=lambda b: abs(b.start - t) if b.start <= t + 0.05 else 1e9)
             section = self.current.sections[tempo.index(self.current.sections, t)]
@@ -6341,7 +7512,7 @@ class Window(QMainWindow):
     def _separate_now(self, s) -> bool:
         """Whether a preview separates its own excerpt: whenever a part is turned down. During the whole-song
         separation the excerpt goes ahead of it in the separation process, so playback starts in seconds."""
-        return bool(s.levels) and not cloud_on()
+        return bool(s.levels or s.pans) and not cloud_on()
 
     def _reveal(self):
         if self.last_saved:
@@ -6349,8 +7520,10 @@ class Window(QMainWindow):
 
     def closeEvent(self, e):
         self._flush_song()
+        self._practice_clear()
         QSettings().setValue(GEOMETRY_KEY, self.saveGeometry())
-        QSettings().setValue(EDITOR_SPLIT_KEY, self.editor_split.saveState())
+        if self.manual_split:
+            QSettings().setValue(EDITOR_SPLIT_KEY, self.editor_split.saveState())
         # A ready update installs on quit too, like Sparkle does; it just does not relaunch.
         if self.staged:
             update.install_on_exit(update.installed_bundle(), self.staged, relaunch=False)
@@ -6413,14 +7586,24 @@ def register_windows_proxy_links():
 def style_sheet(app: QApplication) -> str:
     """STYLE with colors for the system light or dark appearance."""
     dark = is_dark(app)
-    colors = ({"@WINDOW@": "#1e1e20", "@SIDEBAR@": "#262628", "@CARD@": "#2c2c2e", "@SEP_CARD@": "rgba(44,44,46,0.9)", "@BORDER@": "#3a3a3c",
-               "@FIELD@": "#a1a1a6", "@WARN@": "#ffb340", "@TIP_CARD@": "rgba(44,44,46,0.82)"} if dark else
+    colors = ({"@WINDOW@": window_color(True).name(), "@SIDEBAR@": "#1b2129", "@CARD@": "#222831", "@SEP_CARD@": "rgba(34,40,49,0.94)", "@BORDER@": "#3b414a",
+               "@FIELD@": "#b4b9c3", "@WARN@": "#f9b858", "@TIP_CARD@": "rgba(34,40,49,0.94)"} if dark else
               {"@WINDOW@": "#f5f5f7", "@SIDEBAR@": "#ececee", "@CARD@": "#ffffff", "@SEP_CARD@": "rgba(255,255,255,0.9)", "@BORDER@": "#d8d8dc",
                "@FIELD@": "#6e6e73", "@WARN@": "#a35a00", "@TIP_CARD@": "rgba(255,255,255,0.82)"})
 
     colors["@ACCENT@"] = accent_color(app).name()
+    colors["@LINK@"] = "#8ebdff" if dark else colors["@ACCENT@"]
     colors["@ACCENT_TEXT@"] = on_accent(app).name()
     out = STYLE
+    if dark:
+        out += """
+QFrame#songCard { background:#2e3844; border-left:4px solid #a3d9ff; }
+QFrame#songCard QLabel#artist { color:#a3d9ff; }
+QFrame#songCard QLabel#title, QFrame#console QLabel#cardTitle, QLabel#channelTitle,
+QLabel#lcdTime, QLabel#mixGain, QLabel#leadTitle { color:#f0f5ff; }
+QFrame#lcd { background:@WINDOW@; }
+QToolButton#fileTile[accent="true"]:enabled, QPushButton#recent { color:@LINK@; }
+"""
     for k, v in colors.items():
         out = out.replace(k, v)
     return out

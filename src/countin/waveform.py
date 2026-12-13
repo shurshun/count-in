@@ -1,4 +1,6 @@
 import math
+import re
+from functools import lru_cache
 import numpy as np
 from PySide6.QtCore import QEvent, QLineF, QPoint, QPointF, QRect, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
@@ -9,7 +11,7 @@ from html import escape
 from itertools import groupby
 from .core import timeline, zones as zn
 from .i18n import _
-from .theme import GREEN, ORANGE, accent_color, on_accent
+from .theme import AMBER, GRAPHITE_LANE, GREEN, ICE, MINT, ORANGE, accent_color, is_dark, on_accent
 
 
 def peaks_per_ms(pcm: np.ndarray, sr: int) -> np.ndarray:
@@ -25,6 +27,18 @@ def peaks_per_ms(pcm: np.ndarray, sr: int) -> np.ndarray:
     return np.maximum.reduceat(m, starts) if len(starts) else m[:0]
 
 
+@lru_cache(maxsize=256)
+def section_color(name):
+    core = re.sub(r"[\s#._\-]*(?:\d+|[ivx]+)$", "", name.casefold().strip()).strip()
+    for keys, colour in [(("intro", "вступ"), "#70c1eb"), (("verse", "куплет"), "#70d1ad"),
+                         (("pre-chorus", "prechorus", "предприпев"), "#91a8ff"),
+                         (("chorus", "припев"), "#ebb35f"), (("solo", "соло"), "#c39bff"),
+                         (("bridge", "бридж"), "#fc8f86"), (("outro", "кода"), "#ec94c4")]:
+        if core.startswith(keys):
+            return QColor(colour)
+    return QColor.fromHsv(sum(map(ord, core)) % 360, 90, 218)
+
+
 class Overview(QWidget):
     """The whole song with section labels above the draggable waveform overview."""
 
@@ -35,6 +49,7 @@ class Overview(QWidget):
         super().__init__()
         self.wave = wave
         wave.overview = self
+        self.start = 0.
         self.setFixedHeight(height)
         self.setCursor(Qt.PointingHandCursor)
         self.grab_dt = None
@@ -43,9 +58,7 @@ class Overview(QWidget):
         self.pressed_marker = None
 
     def _span(self) -> tuple[float, float]:
-        w = self.wave
-        start = min(0.0, w.first_click())
-        return start, max(w.duration, start + 1.0)
+        return self.start, max(self.wave.duration, self.start + 1.0)
 
     def x_of(self, t: float) -> float:
         lo, hi = self._span()
@@ -57,7 +70,7 @@ class Overview(QWidget):
 
     def _pixmap(self, h: int) -> QPixmap:
         w, env = self.width(), self.wave.env
-        color = QColor(self.palette().text().color())
+        color = QColor(ICE) if is_dark(QApplication.instance()) else QColor("#a7bed8")
         dpr = self.devicePixelRatioF()
         key = (w, h, dpr, id(env), self._span(), color.rgb())
         if self._cache[0] == key:
@@ -67,7 +80,7 @@ class Overview(QWidget):
         pix.fill(Qt.transparent)
         if env is not None and w > 1:
             p = QPainter(pix)
-            color.setAlpha(120)
+            color.setAlpha(205)
             p.setPen(QPen(color, 1))
             ts = self.t_of(np.arange(w + 1))
             idx = np.maximum.accumulate(np.clip((ts * 1000).astype(int), 0, len(env) - 1))
@@ -94,7 +107,8 @@ class Overview(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(0, 0, w, h), min(8, h / 2), min(8, h / 2))
         p.setClipPath(clip)
-        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
+        dark = is_dark(QApplication.instance())
+        p.fillRect(0, 0, w, h, GRAPHITE_LANE if dark else QColor("#172334"))
         for i, z in enumerate(wv.zones):
             a, b = zn.bounds(wv.bars, z)
             xa, xb = self.x_of(a), self.x_of(b)
@@ -103,13 +117,13 @@ class Overview(QWidget):
             p.fillRect(QRectF(xa, 0, max(xb - xa, 2), h), c)
         p.drawPixmap(0, 0, self._pixmap(h))
         if wv.t0 is not None:
-            p.fillRect(QRectF(self.x_of(wv.t0) - 1, 0, 2, h), ORANGE)
+            p.fillRect(QRectF(self.x_of(wv.t0) - 1, 0, 2, h), AMBER if dark else ORANGE)
         t = wv.cursor_t if wv.cursor_t is not None else wv.play_t
         if t is not None:
             p.fillRect(QRectF(self.x_of(t) - 0.75, 0, 1.5, h), wv.playhead_color())
         xa, xb = max(self.x_of(wv.v0), 0), min(self.x_of(wv.v1), w)
-        veil = QColor(self.palette().window().color())
-        veil.setAlpha(150)
+        veil = QColor("#142133")
+        veil.setAlpha(104)
         p.fillRect(QRectF(0, 0, xa, h), veil)
         p.fillRect(QRectF(xb, 0, w - xb, h), veil)
         p.setClipping(False)
@@ -132,17 +146,20 @@ class Overview(QWidget):
             if lo <= at < hi:
                 rows = list(items)
                 groups.append(((at - lo) * w / (hi - lo), rows[0][0], " · ".join(name for _, (_, name) in rows)))
-        palette = self.palette()
-        p.fillRect(0, 0, w, self.MARKER_HEIGHT - 2, palette.alternateBase())
+        p.fillRect(0, 0, w, self.MARKER_HEIGHT - 2, QColor("#203345" if is_dark(QApplication.instance()) else "#27384f"))
         metrics = p.fontMetrics()
         for j, (left, i, name) in enumerate(groups):
             right = groups[j + 1][0] if j + 1 < len(groups) else w
             box = QRectF(left, 0, right - left, self.MARKER_HEIGHT - 1)
             self.marker_boxes.append((box, i, name))
-            p.fillRect(QRectF(left, 2, min(2, box.width()), box.height() - 5), palette.highlight())
+            colour = section_color(name)
+            wash = QColor(colour)
+            wash.setAlpha(44)
+            p.fillRect(box, wash)
+            p.fillRect(QRectF(left, 2, min(2, box.width()), box.height() - 5), colour)
             available = int(box.width()) - 9
             if available >= metrics.horizontalAdvance("…"):
-                p.setPen(palette.text().color())
+                p.setPen(QColor("#e2eaf5"))
                 p.drawText(box.adjusted(5, 0, -4, 0), Qt.AlignVCenter, metrics.elidedText(name, Qt.ElideRight, available))
 
     def _marker_at(self, point):
@@ -194,6 +211,7 @@ class PlayheadLayer(QWidget):
         super().__init__(wave)
         self.wave = wave
         self.x = None
+        self.bar_rect = QRect()
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(Qt.NoFocus)
 
@@ -201,6 +219,16 @@ class PlayheadLayer(QWidget):
         wave = self.wave
         t = wave.cursor_t if wave.cursor_t is not None else wave.play_t
         x = wave.x_of(t) if t is not None else None
+        bar = wave._bar_at(t) if wave.cursor_t is not None else None
+        rect = QRect()
+        if bar is not None:
+            b = wave.bars[bar]
+            rect = QRectF(wave.x_of(b.start), 0, wave.x_of(b.end) - wave.x_of(b.start),
+                          self.height() - wave.RULER).toAlignedRect()
+        if self.bar_rect != rect:
+            self.update(self.bar_rect)
+            self.bar_rect = rect
+            self.update(rect)
         if x == self.x:
             return
         bounds = [QRect(math.floor(at) - 9, 0, 20, self.height()) for at in (self.x, x) if at is not None]
@@ -218,6 +246,8 @@ class PlayheadLayer(QWidget):
         clip.addRoundedRect(QRectF(self.rect()), 12, 12)
         p.setClipPath(clip)
         wh = self.height() - self.wave.RULER
+        if not self.bar_rect.isEmpty():
+            p.fillRect(self.bar_rect, QColor(150, 204, 255, 22))
         color = self.wave.playhead_color()
         p.setPen(QPen(color, 1.8))
         p.drawLine(QPointF(x, 0), QPointF(x, wh))
@@ -261,6 +291,7 @@ class Wave(QWidget):
         self.beats, self.downs, self.clicks = [], [], []
         self.t0 = None
         self.bars, self.zones, self.fill = [], [], True
+        self.fill_bars = None
         self.sel: tuple[float, float] | None = None
         self.selection_mode = False
         self.edits: tuple[timeline.Edit, ...] = ()
@@ -296,6 +327,7 @@ class Wave(QWidget):
         self.press_x = 0.0
         self.lane = None
         self._scene = None
+        self.spectrum = None
         self.playhead_layer = PlayheadLayer(self)
 
     def update(self, *args):
@@ -315,7 +347,7 @@ class Wave(QWidget):
         super().changeEvent(event)
 
     def playhead_color(self) -> QColor:
-        return self.palette().text().color()
+        return QColor("#f0f5ff" if is_dark(QApplication.instance()) else "#ffbe62")
 
     def set_audio(self, pcm: np.ndarray, sr: int):
         self.set_env(peaks_per_ms(pcm, sr), len(pcm) / sr)
@@ -342,6 +374,8 @@ class Wave(QWidget):
         self.v0, self.v1 = a, a + span
         if self.lane is not None:
             self.lane.update()
+        if hasattr(self, 'chords'):
+            self.chords.update()
         self.update()
 
     def first_click(self) -> float:
@@ -398,8 +432,8 @@ class Wave(QWidget):
         """Waveform layer, redrawn only when the view or size changes; playback repaints stay cheap."""
         dpr = self.devicePixelRatioF()
         w, h = self.width(), self.height() - self.RULER
-        color = self.palette().text().color()
-        key = (w, h, dpr, self.v0, self.v1, id(self.env), color.rgb())
+        color = ICE if is_dark(QApplication.instance()) else QColor("#91c4d5")
+        key = (w, h, dpr, self.v0, self.v1, id(self.env), color.rgb(), id(self.spectrum))
         if self._cache[0] == key:
             return self._cache[1]
         W, H = max(int(w * dpr), 1), max(int(h * dpr), 1)
@@ -417,7 +451,12 @@ class Wave(QWidget):
             half = np.maximum(peaks * mid * 0.92, 0.5)
             half[peaks == 0] = 0
             rows = np.abs(np.arange(H) + 0.5 - mid)[:, None]
-            rgba = np.array([color.red(), color.green(), color.blue(), 140], np.uint8).view(np.uint32)[0]
+            rgba = np.array([color.red(), color.green(), color.blue(), 236], np.uint8).view(np.uint32)[0]
+            if self.spectrum is not None and len(self.spectrum):
+                bins = np.clip((ts[:-1] * 25).astype(int), 0, len(self.spectrum) - 1)
+                colors = np.empty((W, 4), np.uint8)
+                colors[:, :3], colors[:, 3] = self.spectrum[bins], 236
+                rgba = colors.view(np.uint32).reshape(W)
             np.copyto(img, rgba, where=rows <= half[None, :])
         q = QImage(np.ascontiguousarray(img).data, W, H, 4 * W, QImage.Format_RGBA8888).copy()
         pix = QPixmap.fromImage(q)
@@ -431,7 +470,7 @@ class Wave(QWidget):
         dpr = self.devicePixelRatioF()
         w, wh = self.width(), self.height() - self.RULER
         key = (w, wh, dpr, self.v0, self.v1, id(self.beats), id(self.downs), id(self.clicks), len(self.clicks),
-               self.t0, accent.rgb())
+               self.t0, accent.rgb(), is_dark(QApplication.instance()))
         if self._grid[0] == key:
             return self._grid[1]
         pix = QPixmap(max(int(w * dpr), 1), max(int(wh * dpr), 1))
@@ -464,7 +503,7 @@ class Wave(QWidget):
             hgt = wh * (0.42 if c.accent else 0.28) * min(c.gain, 1.6)
             paths[1 if inside else 0].addRoundedRect(QRectF(x - 2, 28, 4, hgt), 2, 2)
         p.fillPath(paths[0], accent)
-        p.fillPath(paths[1], GREEN)
+        p.fillPath(paths[1], MINT if is_dark(QApplication.instance()) else GREEN)
         p.end()
         self._grid = (key, pix)
         return pix
@@ -498,7 +537,8 @@ class Wave(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(0, 0, w, h), 12, 12)
         p.setClipPath(clip)
-        p.fillRect(0, 0, w, h, QColor(127, 127, 127, 22))
+        dark = is_dark(QApplication.instance())
+        p.fillRect(0, 0, w, h, GRAPHITE_LANE if dark else QColor("#172334"))
 
         accent = accent_color(QApplication.instance())
         if self.clicks and self.t0 is not None:
@@ -528,12 +568,13 @@ class Wave(QWidget):
 
         if self.t0 is not None:
             x = self.x_of(self.t0)
-            p.setPen(QPen(ORANGE, 2))
+            marker = AMBER if dark else ORANGE
+            p.setPen(QPen(marker, 2))
             p.drawLine(QPointF(x, 0), QPointF(x, wh))
             p.setPen(Qt.NoPen)
-            p.setBrush(ORANGE)
+            p.setBrush(marker)
             p.drawEllipse(QPointF(x, 12), 9, 9)
-            p.setPen(QColor(255, 255, 255))
+            p.setPen(QColor("#18181b") if dark else Qt.white)
             f = p.font()
             f.setBold(True)
             p.setFont(f)
@@ -558,7 +599,7 @@ class Wave(QWidget):
                 p.drawLine(QPointF(xa, wh / 2), QPointF(xb, wh / 2))
             else:
                 p.fillRect(QRectF(xa, 0, xb - xa, wh), QColor(80, 145, 195, 55))
-                p.setPen(self.palette().text().color())
+                p.setPen(QColor("#eaf3ff"))
                 p.drawText(QRectF(xa + 4, wh - 26, max(xb - xa - 8, 0), 20), Qt.AlignLeft,
                            f"{round(edit.speed * 100)}%")
         if self.sel:
@@ -603,17 +644,22 @@ class Wave(QWidget):
         f.setBold(False)
         f.setPointSizeF(f.pointSizeF() * 0.85)
         p.setFont(f)
-        p.setPen(QPen(QColor(127, 127, 127, 140), 1))
+        p.setPen(QPen(QColor("#b5c5d9"), 1))
         if self.bars:
             # Bar numbers, as tabs and scores count them; every k-th bar when they would crowd
             px = (self.bars[min(1, len(self.bars) - 1)].end - self.bars[0].start) * w / max(self.v1 - self.v0, 1e-6)
             k = next((k for k in (1, 2, 4, 8, 16, 32, 64) if px * k >= 36), 128)
+            # Short bars at tempo changes can still collide at the current zoom.
+            next_label_x = 0
             for i, b in enumerate(self.bars):
                 if i % k or not self.v0 <= b.start <= self.v1:
                     continue
                 x = self.x_of(b.start)
                 p.drawLine(QPointF(x, wh), QPointF(x, wh + 4))
-                p.drawText(QRectF(x + 3, wh + 2, 60, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter, str(i + 1))
+                if x >= next_label_x:
+                    label = str(i + 1)
+                    p.drawText(QRectF(x + 3, wh + 2, 60, self.RULER - 2), Qt.AlignLeft | Qt.AlignVCenter, label)
+                    next_label_x = x + p.fontMetrics().horizontalAdvance(label) + 8
         else:
             step = self._ruler_step()
             t = np.ceil(self.v0 / step) * step
@@ -669,7 +715,7 @@ class Wave(QWidget):
             p.drawRect(head)
             meter = f"{n}/4" if z.beats else self.bars[z.first].meter or f"{n}/4"
             text = _("Пауза {n}", n=i + 1) + f" · {meter} · {bpm:.0f} BPM" + (" ✎" if z.kept else "")
-            if z.count_in:
+            if (z.count_in if self.fill_bars is None else self.fill and self.fill_bars):
                 text += " · " + _("Отсчёт")
             close_width = min(22.0, right - left)
             close = QRectF(right - close_width, 0, close_width, head.height())

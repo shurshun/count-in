@@ -116,7 +116,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     dur = len(pcm) / sr
     edits = audible_edits(track, s)
     clock = timeline.Timeline(dur, s.speed, edits, track.cut_fade_ms) if edits else None
-    count_in = min(c.time for c in clicks)
+    count_in = min((c.time for c in clicks), default=0.) if s.count_enabled else 0.
     if not separate or _covers(cached, int(max(0.0, min(count_in, at or count_in) - 0.5) * sr), len(pcm)):
         first, end = min(count_in, at if at is not None else count_in), dur
     else:

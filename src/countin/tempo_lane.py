@@ -2,10 +2,11 @@
 
 from PySide6.QtCore import QLineF, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from .core.tempo import index
 from .i18n import _
+from .theme import accent_color, is_dark
 
 
 class TempoLane(QWidget):
@@ -24,7 +25,7 @@ class TempoLane(QWidget):
         self.selection: set[int] | None = None
         self.selection_anchor: int | None = None
         self.hot_value = self.pressed_value = None
-        self.setFixedHeight(52)
+        self.setFixedHeight(32)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(_("Дорожка темпа"))
@@ -55,13 +56,14 @@ class TempoLane(QWidget):
         fm = self.fontMetrics()
         marker = "• " if i in self.overrides else ""
         label = fm.elidedText(f"{marker}{tempo} · {meter}", Qt.ElideRight, int(width - 14))
-        return QRectF(left, 22, min(width, fm.horizontalAdvance(label) + 14), 24), label
+        return QRectF(left, 4, min(width, fm.horizontalAdvance(label) + 14), 24), label
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        palette = self.palette()
-        p.setPen(palette.text().color())
-        p.drawText(QRectF(4, 0, self.width() - 8, 17), Qt.AlignVCenter, _("Дорожка темпа"))
+        app = QApplication.instance()
+        dark = is_dark(app)
+        accent = accent_color(app) if dark else self.palette().highlight().color()
+        p.fillRect(self.rect(), QColor("#142a47" if dark else "#25344a"))
         for i, s in enumerate(self.sections):
             end = self.sections[i + 1].start if i + 1 < len(self.sections) else self.wave.duration
             x = self.wave.x_of(s.start)
@@ -69,30 +71,30 @@ class TempoLane(QWidget):
             if right < 0 or x >= self.width():
                 continue
             selected = i in self.selection if self.selection is not None else i == self.active
-            color = QColor(palette.highlight().color()) if selected else QColor(100, 135, 160)
+            color = QColor(accent) if selected else QColor(100, 135, 160)
             color.setAlpha(75 if selected else 30)
-            p.fillRect(QRectF(x, 18, right - x, 32), color)
-            p.setPen(QPen(palette.highlight().color() if selected else palette.mid().color(), 2 if selected else 1))
-            p.drawLine(QLineF(x, 18, x, 50))
+            p.fillRect(QRectF(x, 0, right - x, self.height()), color)
+            p.setPen(QPen(accent if selected else QColor("#57708f"), 2 if selected else 1))
+            p.drawLine(QLineF(x, 0, x, self.height()))
             if selected:
-                p.drawLine(QLineF(x, 49, right, 49))
+                p.drawLine(QLineF(x, 31, right, 31))
             if i in self.overrides:
                 p.setPen(QPen(QColor("#d78424"), 2))
-                p.drawLine(QLineF(x, 19, right, 19))
+                p.drawLine(QLineF(x, 1, right, 1))
             rect, label = self._badge(i)
             if not rect.isEmpty():
                 hot = self.hot_value == i
-                border = QColor(palette.highlight().color() if hot else palette.mid().color())
-                fill = QColor(palette.highlight().color() if hot else palette.text().color())
+                border = QColor(accent if hot else QColor("#57708f"))
+                fill = QColor(accent if hot else QColor("#c9def8"))
                 fill.setAlpha(65 if hot else 15)
                 p.setPen(border)
                 p.setBrush(fill)
                 p.drawRoundedRect(rect, 5, 5)
-                p.setPen(palette.text().color())
+                p.setPen(QColor("#edf4ff"))
                 p.drawText(rect, Qt.AlignCenter, label)
         if self.drag:
-            p.setPen(QPen(palette.highlight().color(), 2, Qt.DashLine))
-            p.drawLine(QLineF(self.drag[3], 17, self.drag[3], 51))
+            p.setPen(QPen(accent, 2, Qt.DashLine))
+            p.drawLine(QLineF(self.drag[3], 0, self.drag[3], self.height()))
 
     def _edge(self, x):
         return next((i for i, s in enumerate(self.sections) if i and abs(self.wave.x_of(s.start) - x) <= 7), None)

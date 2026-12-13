@@ -15,6 +15,7 @@ import soundfile as sf
 import soxr
 
 from .io import resource
+from .stems import balanced
 
 # Meter -> (beats per bar as the detector counts them, clicks per beat).
 # 6/8 counts six eighths over two dotted-quarter beats.
@@ -235,14 +236,18 @@ class ClickBus:
             events.sort(key=lambda pair: pair[0])
             self.lanes.append((events, [at for at, hit in events], max(len(hit) for at, hit in events)))
 
-    def mix(self, out, start):
+    def mix(self, out, start, gain=1.):
         end = start + len(out)
+        peak = 0.
         for events, offsets, tail in self.lanes:
             for i in range(bisect_left(offsets, start - tail + 1), bisect_left(offsets, end)):
                 at, hit = events[i]
                 lo, hi = max(at, start), min(at + len(hit), end)
                 if lo < hi:
-                    out[lo-start:hi-start] += hit[lo-at:hi-at, None]
+                    samples = hit[lo-at:hi-at]
+                    out[lo-start:hi-start] += samples[:, None] * gain
+                    peak = max(peak, float(samples.max()), -float(samples.min()))
+        return peak
 
     def render(self, frames):
         out = np.zeros((frames, 1), np.float32)
@@ -449,7 +454,8 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
 
 def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
            pre_roll: str = "keep", volume_db: float = 0.0,
-           samples: tuple[np.ndarray, np.ndarray] | None = None, speed: float = 1.0, semis: float = 0.0) -> Rendered:
+           samples: tuple[np.ndarray, np.ndarray] | None = None, speed: float = 1.0, semis: float = 0.0,
+           click_pan: int = 0) -> Rendered:
     """Mix clicks into the song. Audio before the downbeat stays and gets the clicks on top.
 
     trim cuts leading silence first, never past the downbeat.
@@ -477,20 +483,24 @@ def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
     g = 10 ** (volume_db / 20)
     clipped = 0
     alone = np.zeros(len(out), dtype=np.float32)
+    balance = balanced(1., click_pan, out.shape[1])
     for c, s in zip(clicks, starts):
         pair = (hi, lo) if c.voice == "stick" else voice_samples(c.voice, sr)
         x = (pair[0] if c.accent else pair[1]) * (g * c.gain)
         end = min(len(out), s + len(x))
-        x = x[: end - s, None]
+        mono = x[:end - s]
+        x = mono[:, None] * balance
         y = out[s:end]
-        over = np.abs(y + x) > CEILING
+        over = (np.abs(y + x) > CEILING) & (x != 0)
+        scale = 1.
         if over.any():
             room = np.where(np.sign(y) == np.sign(x), CEILING - np.abs(y), CEILING + np.abs(y))
             k = np.clip(room[over] / np.abs(np.broadcast_to(x, y.shape)[over]), 0.0, 1.0).min()
-            x = x * max(k, 10 ** (-LIMIT_DB / 20))
+            scale = max(k, 10 ** (-LIMIT_DB / 20))
+            x = x * scale
         before = np.abs(y) > 1.0
         y += x
-        alone[s:end] += x[:, 0]
+        alone[s:end] += mono * scale
         clipped += int(np.sum((np.abs(y) > 1.0) & ~before))
     return Rendered(out, (pad - cut / speed) / sr, starts, clipped, alone)
 
