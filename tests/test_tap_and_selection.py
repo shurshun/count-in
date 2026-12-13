@@ -59,6 +59,9 @@ def test_tap_tempo_is_silent_until_the_automatic_click(qt_app, monkeypatch):
 def wave_window(qt_app, tmp_path):
     w = gui.Window()
     assert w.fontInfo().family() and w.fontInfo().pixelSize() > 0
+    # Keep the native font engine but prevent the CI desktop from clamping larger test windows.
+    if qt_app.platformName() == "windows":
+        w.setAttribute(Qt.WA_DontShowOnScreen)
     try:
         w.resize(1200, 800)
         w.show()
@@ -69,6 +72,7 @@ def wave_window(qt_app, tmp_path):
                               sections=[tempo.Section(0., 120., "4/4", 0.)])
         w.sr = 1000
         w.pcm = np.zeros((45000, 2), np.float32)
+        w.current.ref_db = gui.zn.level_db(w.pcm)
         w.wave.set_env(np.ones(45000), 45.)
         w._regrid()
         w._enable()
@@ -413,6 +417,7 @@ def test_lead_status_stays_beside_switch_and_recovers_after_resize(wave_window):
     for width in (1674, 1024, 1674):
         w.resize(width, 840)
         QTest.qWait(50)
+        assert w.width() == width
         row = [x.geometry() for x in (w.suppress_lead, title, status, reset)]
         assert all(a.right() < b.left() for a, b in zip(row, row[1:]))
         assert all(abs(r.center().y() - row[0].center().y()) <= 1 for r in row)
@@ -699,7 +704,7 @@ def test_fader_drag_and_panels(wave_window):
     w = wave_window
     w.resize(1280, 720)
     QTest.qWait(35)
-    assert w.height() == 720
+    assert w.width() == 1280 and w.height() == 720
     assert len({(slider.mapTo(w, QPoint()).x(), slider.width())
                 for slider in (w.volume, w.fill_db, w.threshold)}) == 1
     assert w.metro_card.isAncestorOf(w.click_db)
@@ -813,6 +818,7 @@ def test_compact_wave_and_first_beat_drag(wave_window):
     for width, height in [(2056, 1290), (1280, 720), (2056, 1290)]:
         w.resize(width, height)
         QTest.qWait(50)
+        assert w.size().toTuple() == (width, height)
         assert w.open_b.mapTo(w, QPoint()).x() < w.title.mapTo(w, QPoint()).x()
         assert w.title.mapTo(w, QPoint()).x() < w.out_volume.mapTo(w, QPoint()).x()
         assert w.tempo_card.x() == w.metro_card.x() and w.tempo_card.y() < w.metro_card.y()
