@@ -142,7 +142,11 @@ def test_plain_wave_drag_scrolls_without_moving_the_start(wave_window):
     edge = QPoint(wave.width() - 1, 110)
     QTest.mousePress(wave, Qt.LeftButton, pos=start)
     QTest.mouseMove(wave, edge)
-    QTest.qWait(220)
+    # Let the real scroll timer cross the song end even on a busy CI runner.
+    for _ in range(100):
+        if wave.v1 > wave.duration:
+            break
+        QTest.qWait(10)
     QTest.mouseRelease(wave, Qt.LeftButton, pos=edge)
     assert wave.v1 > 45 and wave.sel == pytest.approx((36., 45.))
 
