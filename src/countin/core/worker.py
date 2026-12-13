@@ -147,10 +147,11 @@ class Separator:
         self._ensure()
         pcm = np.ascontiguousarray(pcm, np.float32)
         src = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes, 1))
-        dst = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes * len(only), 1))
+        dst = None
         rid, q = next(self.ids), queue.Queue()
-        self.waiting[rid] = q
         try:
+            dst = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes * len(only), 1))
+            self.waiting[rid] = q
             np.ndarray(pcm.shape, np.float32, buffer=src.buf)[:] = pcm
             self.requests.put(("separate", rid, (src.name, pcm.shape, sr, tuple(only), dst.name), urgent))
             sent_cancel = False
@@ -181,8 +182,9 @@ class Separator:
         finally:
             self.waiting.pop(rid, None)
             for shm in (src, dst):
-                shm.close()
-                shm.unlink()
+                if shm is not None:
+                    shm.close()
+                    shm.unlink()
 
 
 _separator: Separator | None = None

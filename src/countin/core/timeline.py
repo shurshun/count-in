@@ -110,12 +110,14 @@ class Timeline:
     def audio(self, tracks: list[np.ndarray], sr: int, start: float, end: float, semis: float, *,
               check_cancel=None, urgent=False) -> list[np.ndarray]:
         """Stretch the surviving slices together and keep every part sample-aligned with the time map."""
-        out = [[] for _ in tracks]
         offset = round(start * sr)
         pieces = list(self.slices(max(0.0, start), end))
+        sizes = [round(self.output_at(b) * sr) - round(self.output_at(a) * sr) for a, b, _ in pieces]
+        out = [np.empty((sum(sizes), *x.shape[1:]), dtype=x.dtype) for x in tracks]
+        at = 0
         for k, (a, b, rate) in enumerate(pieces):
             i, j = round(a * sr) - offset, round(b * sr) - offset
-            n = round(self.output_at(b) * sr) - round(self.output_at(a) * sr)
+            n = sizes[k]
             fade = min(n // 2, round(self.fade_ms * sr / 1000))
             fade_in = k > 0 and a > pieces[k - 1][1] + 1e-8
             fade_out = k + 1 < len(pieces) and b < pieces[k + 1][0] - 1e-8
@@ -131,5 +133,6 @@ class Timeline:
                         part[:fade] *= ramp
                     if fade_out:
                         part[-fade:] *= ramp[::-1]
-                parts.append(part)
-        return [np.concatenate(parts) if parts else x[:0] for x, parts in zip(tracks, out)]
+                parts[at:at + n] = part
+            at += n
+        return out

@@ -53,6 +53,7 @@
     <p class="lead">Every release, newest first. The app updates itself.</p>
   </div>
   <ul class="toc">
+    <li><a href="#v0-12-6">0.12.6</a></li>
     <li><a href="#v0-12-5">0.12.5</a></li>
     <li><a href="#v0-12-4">0.12.4</a></li>
     <li><a href="#v0-12-3">0.12.3</a></li>
@@ -79,11 +80,24 @@
     <li><a href="#v0-1-0">0.1.0</a></li>
   </ul>
   <div class="releases">
-    <section class="card release latest" id="v0-12-5">
+    <section class="card release latest" id="v0-12-6">
+      <header>
+        <h2>0.12.6</h2>
+        <time datetime="2026-12-13">December 13, 2026</time>
+        <span class="tag">Latest</span>
+      </header>
+      <ul>
+        <li><b>Short loops.</b> When you slow down a loop, Count-In processes the section with a little audio on either side. Returning to a recent speed can reuse the prepared audio.</li>
+        <li><b>Editing.</b> Loops and edits have separate lanes. Click a block to change a loop, reset a section speed or restore a cut.</li>
+        <li><b>Mixer and layout.</b> Click a level to type a value or double-click a slider to reset it to 0 dB. Collapse unused panels and choose an interface scale from 80% to 125% in Preferences.</li>
+        <li><b>Lower memory use.</b> Key detection and loudness measurement work in smaller batches. On Windows, background audio processes start without loading the editor.</li>
+        <li><b>Cache controls.</b> Clear analysis, playback audio or stems separately without losing song edits.</li>
+      </ul>
+    </section>
+    <section class="card release" id="v0-12-5">
       <header>
         <h2>0.12.5</h2>
         <time datetime="2026-12-11">December 11, 2026</time>
-        <span class="tag">Latest</span>
       </header>
       <ul>
         <li><b>Current loop controls.</b> Right-click the loop on the waveform to see its speed, turn repeat on or off, set a separate speed or remove the loop. The same controls appear in Loops.</li>

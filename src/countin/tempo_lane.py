@@ -121,7 +121,7 @@ class TempoLane(QWidget):
                 self.update()
                 return
         if e.button() == Qt.RightButton:
-            m = QMenu(self)
+            m = QMenu()
             edit = m.addAction(_("Изменить темп и размер…"))
             m.addSeparator()
             cut = m.addAction(_("Разделить участок здесь"))

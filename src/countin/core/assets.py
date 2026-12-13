@@ -92,21 +92,25 @@ def path(name: str) -> Path:
     return data_dir() / name
 
 
-def missing() -> list[str]:
-    return [n for n in FILES if not any(_complete(d, n) for d in search_dirs())]
+def in_group(name, group):
+    return group is None or (group == "separator") == name.startswith("separator/")
 
 
-def missing_bytes() -> int:
-    return sum(FILES[n][0] for n in missing())
+def missing(group=None) -> list[str]:
+    return [n for n in FILES if in_group(n, group) and not any(_complete(d, n) for d in search_dirs())]
+
+
+def missing_bytes(group=None) -> int:
+    return sum(FILES[n][0] for n in missing(group))
 
 
 def has_all(folder: Path) -> bool:
     return all(_complete(folder, n) for n in FILES)
 
 
-def download(progress=None, cancelled=lambda: False) -> None:
+def download(progress=None, cancelled=lambda: False, group=None) -> None:
     """Downloads the missing files into the data folder, checking each sha256. progress(done, total) in bytes."""
-    todo = missing()
+    todo = missing(group)
     total, done = sum(FILES[n][0] for n in todo), 0
     for name in todo:
         size, sha, fallback = FILES[name]
@@ -146,9 +150,9 @@ def download(progress=None, cancelled=lambda: False) -> None:
         done += size
 
 
-def copy_from(folder: Path, progress=None) -> None:
+def copy_from(folder: Path, progress=None, group=None) -> None:
     """Copies the asset files from a chosen folder (a flash drive, a backup) into the data folder."""
-    names = [n for n in FILES if _complete(folder, n)]
+    names = [n for n in FILES if in_group(n, group) and _complete(folder, n)]
     if not names:
         raise FileNotFoundError(f"no Count-In assets in {folder}")
     total, done = sum(FILES[n][0] for n in names), 0

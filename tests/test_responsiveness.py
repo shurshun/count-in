@@ -226,3 +226,64 @@ def test_file_without_audio_gets_a_normal_open_error(monkeypatch):
     monkeypatch.setattr(audio, "_run", lambda *_args, **_kwargs: b'{"streams":[]}')
     with pytest.raises(RuntimeError):
         audio.probe("video.m4a")
+
+
+def test_stretched_loop_reuses_short_audio_and_does_not_mutate_source(tmp_path):
+    from countin.core import timeline
+
+    sr = 8000
+    audio = np.full((sr * 60, 2), .25, np.float32)
+    track = gui.Track(tmp_path / "song.wav", duration=60.)
+    part = (0, {"guitar": audio * .25})
+    memo = {}
+    for speed in (.85, .90, .85):
+        settings = gui.Settings("even", 1, "4/4", None, 0., loop_span=(38., 45.),
+                                practice=timeline.Edit(38., 45., speed))
+        _, base, _, _, _, _, _, state = gui.preview_job(gui.Job(None), track, settings, audio, sr, part, False,
+                                                         audio_memo=memo)
+        assert state.input_span == (round(32.5 * sr), round(45.5 * sr))
+        assert state.sample_at(0., sr, len(base)) is None
+        assert state.seconds_at(45.) - state.seconds_at(38.) == pytest.approx(7 / speed)
+        if speed == .85 and len(memo["loops"]) == 1:
+            first = base
+    assert first is base and len(memo["loops"]) == 2
+    np.testing.assert_array_equal(audio, .25)
+
+
+def test_tempo_models_and_stem_models_are_independent(tmp_path, monkeypatch):
+    from countin.core import assets
+
+    monkeypatch.setattr(assets, "search_dirs", lambda: [tmp_path])
+    assert assets.missing("analysis") == ["final0.ckpt"]
+    assert all(name.startswith("separator/") for name in assets.missing("separator"))
+    assert assets.missing_bytes("analysis") + assets.missing_bytes("separator") == assets.missing_bytes()
+
+
+def test_clear_cache_never_removes_edits(tmp_path, monkeypatch):
+    from countin.core import songs
+
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "stems")
+    songs.save("abc", {"speed": 85})
+    analysis = songs._analysis_path("abc")
+    playback = tmp_path / "playback-v1" / "abc.npy"
+    for path in (analysis, playback):
+        path.parent.mkdir()
+        path.write_bytes(b"123")
+    assert playback_cache.inspect_cache("analysis", True) == 0 and not analysis.exists()
+    assert playback_cache.inspect_cache("playback") == 3
+    assert playback_cache.inspect_cache("playback", True) == 0 and not playback.exists()
+    assert songs.load("abc") == {"speed": 85}
+
+
+def test_cancelled_audio_work_releases_the_gate_and_restores_dsp_mode():
+    from countin.core import render
+
+    gate = gui.AudioWork()
+    job = gui.Job(None, work=gate)
+    with pytest.raises(gui.Cancelled):
+        with job.local_work("test"):
+            assert render._limited_dsp.get()
+            job.cancelled.set()
+            job.check_cancel()
+    assert not gate.lock.locked() and not gate.waiters and not render._limited_dsp.get()
