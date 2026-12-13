@@ -414,6 +414,9 @@ def _dsp_budget(limited, urgent):
             if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(status)):
                 budget = min(budget, status.available // (4 * 1024**2))
                 workers = min(workers, max(1, status.available // (768 * 1024**2)))
+        elif (sys.platform == "darwin" and cores >= 8 and
+              os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >= 16 * 1024**3):
+            budget = 512
         elif os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 8 * 1024**3:
             workers, budget = min(workers, 2), 192
     except (OSError, AttributeError, ValueError):
@@ -421,8 +424,41 @@ def _dsp_budget(limited, urgent):
     return workers, max(1, budget) * 1024**2
 
 
+def _stretch_windows(data, sr, speed, semis, check_cancel, urgent, capacity):
+    """Bound native scratch space when even one signal exceeds the DSP budget."""
+    # The binding pads each call. Discard the padding region and blend the two
+    # valid interiors, using absolute sample positions to avoid cumulative drift.
+    guard = round(.5 * sr)
+    blend = round(.04 * sr / speed)
+    step = max(2 * sr, capacity - 3 * guard)
+    frames = round(len(data) / speed)
+    result = np.empty((frames, data.shape[1]), np.float32)
+    for start in range(0, len(data), step):
+        if check_cancel:
+            check_cancel()
+        end = min(start + step, len(data))
+        left = max(0, start - guard)
+        right = min(len(data), end + guard)
+        first, last = round(start / speed), round(end / speed)
+        n = min(blend, last - first) if start else 0
+        extra = min(blend, frames - last)
+        piece, = stretch_many([data[left:right]], sr, speed, semis, check_cancel=check_cancel,
+                              urgent=urgent, _windowed=True)
+        offset = first - round(left / speed)
+        piece = piece[offset:offset + last - first + extra]
+        if len(piece) < last - first + extra:
+            piece = np.pad(piece, ((0, last - first + extra - len(piece)), (0, 0)))
+        if n:
+            fade = np.linspace(0, 1, n, dtype=np.float32)[:, None]
+            result[first:first + n] *= 1 - fade
+            result[first:first + n] += piece[:n] * fade
+        result[first + n:last + extra] = piece[n:]
+        del piece
+    return result
+
+
 def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0, *,
-                 check_cancel=None, urgent=False) -> list[np.ndarray]:
+                 check_cancel=None, urgent=False, _windowed=False) -> list[np.ndarray]:
     """stretch() in a pool of processes, several signals in parallel. Signalsmith holds the GIL for about 2 s per
     part of a whole song, which froze the window when it ran in the app's process. The pool starts on first use
     and stays."""
@@ -432,10 +468,13 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
     from concurrent.futures import ProcessPoolExecutor, wait
     from concurrent.futures.process import BrokenProcessPool
 
-    # Bound simultaneous source, shared and result copies without slicing a continuous DSP stream.
+    # Keep a continuous DSP stream whenever a single channel fits the budget.
     limited = _limited_dsp.get()
     per_part = max(1, int(parts[0].nbytes * (1 + 1 / speed)))
     workers, budget = _dsp_budget(limited, urgent)
+    if limited and per_part > budget and not _windowed:
+        capacity = int(len(parts[0]) * budget / per_part)
+        return [_stretch_windows(x, sr, speed, semis, check_cancel, urgent, capacity) for x in parts]
     group = min(workers, max(1, budget // per_part))
     if len(parts) > group:
         return [y for i in range(0, len(parts), group)

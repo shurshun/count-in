@@ -551,7 +551,10 @@ def test_compact_output_mute_keeps_the_header_still(wave_window):
     w.setStyleSheet(gui.style_sheet(QApplication.instance()))
     w.resize(1024, 768)
     w.out_volume.setValue(100)
+    # Drain the queued splitter resize before measuring changes caused by mute.
+    QApplication.processEvents()
     QTest.qWait(40)
+    QApplication.processEvents()
     widgets = (w.speaker, w.out_volume, w.out_pct, w.output_meter, w.wave)
     geometry = [widget.geometry() for widget in widgets]
     assert w.speaker.geometry().right() < w.out_volume.x()

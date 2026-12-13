@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import os
+import shutil
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -19,14 +20,7 @@ def entry(source_key, settings, cached, memo, check_cancel):
     if cached is not None and isinstance(cached[1], stemcache.CachedParts):
         digest = cached[1].generation
     elif cached is not None and identity is not cached:
-        sha = hashlib.sha256()
-        for name, audio in sorted(cached[1].items()):
-            sha.update(name.encode())
-            raw = memoryview(np.ascontiguousarray(audio)).cast("B")
-            for start in range(0, len(raw), 4 * 1024**2):
-                check_cancel()
-                sha.update(raw[start:start + 4 * 1024**2])
-        digest = sha.hexdigest()
+        digest = stemcache.pcm_digest(cached[1], check_cancel)
         memo["stem_digest"] = cached, digest
     token = hashlib.sha256(repr((settings, digest if cached else "")).encode()).hexdigest()
     return stemcache.folder().with_name("playback-v1") / f"{source_key}-{token}.npy"
@@ -47,22 +41,43 @@ def read(path, names, channels, length):
 
 
 def write(path, song, parts, check_cancel):
-    if song.nbytes * (len(parts) + 1) > LIMIT:
-        return
+    def populate(put):
+        put(0, song)
+        for i, audio in enumerate(parts.values(), 1):
+            put(i, audio)
+    store(path, (len(parts) + 1, *song.shape), populate, check_cancel)
+
+
+def store(path, shape, populate, check_cancel):
+    """Publish only complete renders. The caller may supply channels one track at a time."""
+    size = 4 * shape[1] * shape[2]
+    if size * shape[0] > LIMIT or not size:
+        return False
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(path.parent).free < shape[0] * size + 64 * 1024**2:
+            return False
         with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
             temporary = stream.name
             np.lib.format.write_array_header_2_0(
-                stream, {"descr": np.dtype(np.float32).str, "fortran_order": False,
-                         "shape": (len(parts) + 1, *song.shape)})
-            for audio in (song, *parts.values()):
-                for start in range(0, len(song), 262144):
+                stream, {"descr": np.dtype(np.float32).str, "fortran_order": False, "shape": shape})
+            offset = stream.tell()
+            missing = set(range(shape[0]))
+
+            def put(index, audio):
+                if audio.shape != shape[1:]:
+                    raise ValueError("Unexpected playback cache shape")
+                missing.remove(index)
+                stream.seek(offset + size * index)
+                for start in range(0, len(audio), 262144):
                     check_cancel()
-                    end = start + 262144
-                    slab = np.ascontiguousarray(audio[start:end], dtype=np.float32)
+                    slab = np.ascontiguousarray(audio[start:start + 262144], dtype=np.float32)
                     stream.write(memoryview(slab).cast("B"))
+
+            populate(put)
+            if missing:
+                return False
         check_cancel()
         os.replace(temporary, path)
         temporary = None
@@ -83,8 +98,10 @@ def write(path, song, parts, check_cancel):
                     remaining -= size
                 except OSError:
                     pass
+        return True
     except OSError:
         log.debug("Playback cache could not be written", exc_info=True)
+        return False
     finally:
         if temporary is not None:
             try:

@@ -3033,6 +3033,10 @@ class Window(QMainWindow):
         w.update()
 
     def changeEvent(self, e):
+        if e.type() == QEvent.WindowStateChange and hasattr(self, "play_timer"):
+            self.play_timer.setInterval(80 if self.isMinimized() and self.audition_end is None else 16)
+            if not self.isMinimized() and self.play_start is not None:
+                self.wave.update()
         if e.type() == QEvent.PaletteChange:  # light or dark appearance: redraw the glyphs in the new text colour
             if hasattr(self, "speaker"):
                 self._speaker_icon()
@@ -3288,6 +3292,8 @@ class Window(QMainWindow):
     def _solo(self, on: bool):
         self.player.solo = {n for n, b in self.solo_b.items() if b.isChecked()}
         if self.sender() is self.solo_b.get("click"):
+            return
+        if on and self._activate_mix():
             return
         if on and self._request_parts():
             return
@@ -5846,7 +5852,7 @@ class Window(QMainWindow):
         else:
             started, first = now, done
         left = (total - done) * (now - started) / (done - first) if done > first else None
-        self.wait_progress = stage, text, started, first, done / total, left
+        self.wait_progress = stage, text, started, first, done / total, left, now
 
     def _resource_wait_tick(self):
         if self.pending_buffer is not None and not self.audio_work.lock.locked():
@@ -5861,7 +5867,9 @@ class Window(QMainWindow):
         title, fraction, remaining = stage or (self.sep_stage if self.sep_job else None) or _("Готовлю воспроизведение…"), None, None
         if self.wait_progress and self.wait_progress[0] == stage:
             title = self.wait_progress[1]
-            fraction, remaining = self.wait_progress[-2:]
+            fraction, remaining, updated = self.wait_progress[-3:]
+            if remaining is not None and fraction < 1:
+                remaining = max(1, remaining - (time.monotonic() - updated))
         eta = (_("осталось ~{m}:{s:02d}", m=int(remaining // 60), s=int(remaining % 60))
                if remaining is not None else _("Прошло {m}:{s:02d}", m=elapsed // 60, s=elapsed % 60))
         self.show_busy(title, _("Воспроизведение начнётся после подготовки звука."), fraction, eta)
@@ -5882,7 +5890,7 @@ class Window(QMainWindow):
     def _prepare_full_preview(self):
         state = self.ready_preview
         if state is not None and state.starter and self.preview_task is None:
-            self._queue_preview(full=True)
+            self._queue_preview(full=True, continuation=state.prefix)
 
     def _write_playback_cache(self):
         if self.conserve_resources and (self.play_start is not None or self.want_play):
@@ -5915,14 +5923,16 @@ class Window(QMainWindow):
         track, saved_settings, _, _, cached, *_ = task.args
         t = self.current
         return (t is not None and task.track_source is t and cached is self.stem_cache and saved_settings == settings
+                and not (task.args[11] and self._needs_parts(self.settings()))
                 and track.sections is t.sections and track.t0 == t.t0 and track.edits == t.edits
                 and track.cut_fade_ms == t.cut_fade_ms and track.extra is t.extra and track.zones == t.zones)
 
-    def _queue_preview(self, separate=False, *, full=False, cursor=None):
+    def _queue_preview(self, separate=False, *, full=False, cursor=None, continuation=False):
         t = self.current
         if self.job or self.restoring or not (t and t.analysis and self.pcm is not None):
             return
-        if self.conserve_resources:
+        allow_prefix = not full
+        if self.conserve_resources and not continuation:
             if self.play_start is not None:
                 if not self.want_play:
                     return
@@ -5943,11 +5953,21 @@ class Window(QMainWindow):
             return
         separate = bool(self.want_play and not self.sep_job and (separate or self._separate_now(settings))
                         and self._full_stems() is None)
+        original_only = bool(self.conserve_resources and not separate and self._full_stems() is not None
+                             and not self._needs_parts(settings)
+                             and (settings.speed != 1.0 or settings.semis or audible_edits(t, settings)))
         settings = preview_settings(settings)
         at = self.resume_at if separate else None  # a full buffer can serve any seek
         starter_at = None
         starter_from_count = False
-        if (not full and not separate and not (self.loop_on and self.loop)
+        prefix_at = None
+        if (not separate and not settings.loop_span and t.extra is None and not audible_edits(t, settings)
+                and (settings.speed != 1.0 or settings.semis)):
+            if allow_prefix and not self.suppress_lead.isChecked():
+                prefix_at = (self.resume_at if self.want_play else self.wave.play_t) or 0.
+            if continuation:
+                original_only = self.ready_preview.original_only
+        elif (not full and not separate and not (self.loop_on and self.loop)
                 and (settings.speed != 1.0 or settings.semis or audible_edits(t, settings))):
             starter_at = cursor
             if starter_at is None:
@@ -5959,7 +5979,8 @@ class Window(QMainWindow):
             self.status.setText(_("Готовлю воспроизведение…"))
         if (self.preview_task is not None and self._preview_matches(self.preview_task, settings)
                 and self.preview_task.args[5:7] == (separate, at)
-                and self.preview_task.args[8:10] == (starter_at, starter_from_count)):
+                and self.preview_task.args[8:10] == (starter_at, starter_from_count)
+                and self.preview_task.args[12] in (None, prefix_at)):
             return
         if metrics.enabled:
             old = self.ready_preview
@@ -5984,7 +6005,8 @@ class Window(QMainWindow):
         task = self.preview_task = Job(preview_job, snapshot, settings, self.pcm, self.sr,
                                        self.stem_cache, separate, at, self.preview_audio, starter_at,
                                        starter_from_count, (self.lead_estimate or True) if self.suppress_lead.isChecked() else None,
-                                       work=self._local_work(), stage=_("Сборка отрывка"))
+                                       original_only, prefix_at, work=AudioWork() if continuation else self._local_work(),
+                                       stage=_("Сборка отрывка"))
         self._interactive(task)
         task.priority = 0 if self.want_play else 1
         task.track_source = t
@@ -6035,7 +6057,8 @@ class Window(QMainWindow):
                 return round(state.seconds_at(old.source_at(sample / sr)) * sr)
 
             if self.player.replace_buffer(base, stems, map_sample, source_clock=state, lead=lead,
-                                          reset_laps=old.training != state.training):
+                                          reset_laps=old.training != state.training,
+                                          continuous=old.prefix and extending and old.sound == state.sound):
                 self.want_play, self.resume_at, self.preroll = False, None, False
                 self.ready_preview, self.play_start = state, state.source_at(0.0)
                 self.lead_preview = state if lead is not None else None
@@ -6158,6 +6181,9 @@ class Window(QMainWindow):
         if self.practice_task or self.pcm is None or self.current is None:
             return
         if self.conserve_resources and (self.play_start is not None or self.want_play):
+            return
+        if self.conserve_resources and (self.playback_cache_pending or self.playback_cache_job or self.preview_task):
+            self.practice_timer.start()
             return
         stems = self._full_stems()
         for kind in ("stems", "tuning", "chords", "colour"):
@@ -6318,6 +6344,9 @@ class Window(QMainWindow):
         stems = player.src[1]
         solo = set() if player.original else player.solo & stems.keys()
         pos = player.pos
+        if self.ready_preview is not None and self.ready_preview.original_only:
+            source_pos = round(self.ready_preview.source_at(pos / self.sr) * self.sr)
+            stems = {**stems, **{name: (audio, pos - source_pos) for name, audio in (self._full_stems() or {}).items()}}
         for name in self.parts:
             meter = self.meters[name]
             if not meter.isVisible():
@@ -6348,9 +6377,21 @@ class Window(QMainWindow):
             meter.show_level(peaks, now)
 
     def _tick(self):
-        metrics.tick(time.monotonic())
+        if self.isMinimized():
+            metrics.last = None
+        else:
+            metrics.tick(time.monotonic())
         state = self.ready_preview
-        if (state.starter
+        if (state.prefix and not self.player.loop and not self.want_play and not self.job
+                and len(self.player.src[0]) - self.player.pos < .25 * self.sr):
+            # On a busy machine the full pass may finish late. Wait at this
+            # exact song sample and keep the existing job and its progress.
+            resume = state.source_at(self.player.pos / self.sr)
+            self._stop()
+            self.resume_at, self.want_play = resume, True
+            self._queue_preview(full=True)
+            return
+        if (state.starter and not state.prefix
                 and state.input_span[1] < len(self.pcm) - 1 and not self.loop_on
                 and len(self.player.src[0]) - self.player.pos < 3 * self.sr
                 and (self.full_preview_timer.isActive()
@@ -6376,6 +6417,8 @@ class Window(QMainWindow):
             self._stop()
             return
 
+        if self.isMinimized():
+            return
         # The view pages along with the playhead, as in a DAW, unless the user is moving it by hand
         span = w.v1 - w.v0
         if w.drag is None and w.overview.grab_dt is None and not w.v0 <= w.cursor_t <= w.v1 - 0.03 * span:
@@ -6419,7 +6462,7 @@ class Window(QMainWindow):
         self._enable()
         if self.conserve_resources:
             if self.playback_cache_pending is not None:
-                self.playback_cache_timer.start()
+                self.playback_cache_timer.start(100)
             self._prepare_lead()
             if self.zones_pending:
                 track = self.current
@@ -6626,7 +6669,7 @@ class Window(QMainWindow):
             self.player.suppress_lead = self.suppress_lead.isChecked()
             self._song_changed()
             if self.player.suppress_lead:
-                if not self._request_parts():
+                if not self._activate_mix() and not self._request_parts():
                     if self.conserve_resources and self.play_start is not None and self.player.lead is None:
                         self._stop()
                     self._prepare_lead()
@@ -6746,6 +6789,7 @@ class Window(QMainWindow):
 
     def _levels_settled(self):
         """Guitar, vocals or the threshold stopped moving: show the backing and search the pauses again."""
+        self._activate_mix()
         if (self.settings().levels or self.player.pans) and self._full_stems() is None and self.conserve_resources:
             self._request_parts()
         self._update_backing()
@@ -6754,6 +6798,15 @@ class Window(QMainWindow):
             self._next_tip()  # says at once that the pauses wait for the separation
 
     # --- background separation ---
+
+    def _activate_mix(self):
+        # A stretched neutral preview holds only the original. The first real edit
+        # upgrades it once, at the same cursor position, without another separation.
+        if (not self.restoring and self.ready_preview is not None and self.ready_preview.original_only
+                and self._needs_parts(self.settings())):
+            self._restart_preview()
+            return True
+        return False
 
     def _needs_parts(self, settings):
         return bool(settings.levels or settings.pans or settings.suppress_lead or self.player.solo - {"click"})
@@ -7505,6 +7558,10 @@ class Window(QMainWindow):
             if self.loop_on and self.loop and not self.loop[0] <= self.resume_at < self.loop[1]:
                 self.resume_at = self.loop[0]
             self.preroll, self.want_play = False, True  # the old buffer plays until the new one replaces it
+        elif self.want_play and self.pending_buffer is not None:
+            # A pause search may change the click grid while the rendered buffer
+            # is waiting for exclusive playback. Preserve its pending seek.
+            self.resume_at, self.preroll = self.pending_buffer[3:5]
         self._queue_preview(separate)
 
     def _play_from(self, t: float):
@@ -7539,6 +7596,7 @@ class Window(QMainWindow):
         s = self._playback_settings()
         if (self.play_start is not None and audition_end is None and self.audition_end is None
                 and (not self.ready_preview.loop_span or self.ready_preview.loop_span == s.loop_span)
+                and not (self.ready_preview.prefix and s.loop_span and self.player.loop is None)
                 and self.ready_preview.sound[3] == audible_edits(self.current, s) and self._jump(start, preroll)):
             if self.ready_preview.sound[:2] != (s.speed, s.semis):
                 self.resume_at, self.preroll, self.want_play = start, False, True

@@ -1,8 +1,9 @@
 import logging
 import math
+from pathlib import Path
 import numpy as np
 from dataclasses import dataclass, replace
-from .core import render as rd, timeline
+from .core import playback_cache, render as rd, timeline
 from .i18n import _
 from .jobs import Job
 from .loop_audio import audible_edits, clicks_for, edited_clicks
@@ -41,6 +42,10 @@ class PreviewState:
 
     loop_span: tuple[float, float] | None = None
     estimate: tuple | None = None
+    lead_path: Path | None = None
+    lead_frames: int = 0
+    original_only: bool = False
+    prefix: bool = False
 
     def seconds_at(self, source: float) -> float:
         return self.clock.output_at(source) - self.origin if self.clock else (source - self.start) / self.sound[0]
@@ -87,23 +92,55 @@ def prepare_lead_job(job, guitar, sr, prepared, state, *, urgent=False):
     segment = lead[start - first:end - first]
     job.check_cancel()
     speed, semis = state.sound[:2]
+    if state.lead_path is not None:
+        hit = playback_cache.read(state.lead_path, (), segment.shape[1], state.lead_frames)
+        if hit is not None:
+            return lead, hit[0]
     if state.clock:
         segment, = state.clock.audio([segment], sr, start / sr, end / sr, semis, check_cancel=job.check_cancel,
                                      urgent=urgent)
     elif speed != 1.0 or semis:
         segment, = rd.stretch_many([segment], sr, speed, semis, check_cancel=job.check_cancel, urgent=urgent)
+    if state.lead_path is not None:
+        playback_cache.write(state.lead_path, segment, {}, job.check_cancel)
     return lead, segment
 
 
 def cache_playback_job(job, path, song, parts):
-    from .core import playback_cache
-
     playback_cache.write(path, song, parts, job.check_cancel)
+
+
+def _prefix_frames(frames, sr, speed, cursor, channels, signals):
+    """Only use prefixes with the same STFT input offsets as a full render.
+
+    python-stretch 0.3.1 rounds its output length in float32. Scaling both
+    lengths by the same power of two preserves every intermediate rounding
+    in Signalsmith's output-to-input mapping. Never play the flushed tail.
+    """
+    workers, budget = rd._dsp_budget(True, False)
+    footprint = frames * channels * 4 * (1 + 1 / speed)
+    if workers < 2 or footprint > budget or speed <= .5 or frames >= 2**24:
+        return None
+    def native_length(n):
+        return math.floor(float(np.float32(n) / np.float32(speed)) + .5)
+
+    length = native_length(frames)
+    if length >= 2**24:
+        return None
+    # Leave enough playback time for the uninterrupted pass on all signals.
+    reserve = max(8., frames / sr * .012 * signals)
+    minimum = (max(0., cursor) + reserve * speed) * sr
+    for divisor in (64, 32, 16, 8, 4, 2):
+        size, remainder = divmod(frames, divisor)
+        if (not remainder and size >= minimum and native_length(size) * divisor == length
+                and size * channels * 4 * (1 + signals) / speed <= STARTER_CACHE_LIMIT * 2):
+            return size
+    return None
 
 
 def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, cached, separate: bool,
                 at: float | None = None, audio_memo=None, starter_at: float | None = None,
-                starter_from_count: bool = False, prepared_lead=None):
+                starter_from_count: bool = False, prepared_lead=None, original_only=False, prefix_at=None):
     """The whole song from the count-in, with stems kept apart so the player can mix them live, rendered at
     s.speed; the player then jumps anywhere in it at once. Only when the parts have yet to be separated for it,
     it runs from song time `at` (or the count-in) and stops PREVIEW_FROM seconds after `at` (PREVIEW_AFTER after
@@ -130,17 +167,18 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     i1 = int(min(end, dur) * sr)
     audio_memo = {} if audio_memo is None else audio_memo
     stretch = bool(clock or s.speed != 1.0 or s.semis)
-    names = tuple(sorted(cached[1])) if _covers(cached, i0, i1) else ()
+    original_only = bool(original_only and stretch and not separate and prepared_lead is None
+                         and not (s.levels or s.pans or s.suppress_lead))
+    mix_cache = None if original_only else cached
+    names = tuple(sorted(cached[1])) if _covers(mix_cache, i0, i1) else ()
     disk = None
     full_audio = None
-    full_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
+    full_key = (id(pcm), id(mix_cache), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
     loops = audio_memo.setdefault("loops", {}) if bounded else {}
     memo = loops.get(full_key, audio_memo.get("audio"))
     if memo is not None and memo[0] == full_key:
         full_audio = memo[1:3]
     if stretch and full_audio is None and track.key and track.extra is None and not separate:
-        from .core import playback_cache
-
         disk = playback_cache.entry(track.key, (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names),
                                     cached if names else None, audio_memo, job.check_cancel)
         length = (round(clock.output_at(i1 / sr) * sr) - round(clock.output_at(i0 / sr) * sr)
@@ -148,7 +186,19 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
         if audio_memo.get("miss") != disk:
             full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
             audio_memo["miss"] = disk if full_audio is None else None
-    starter = starter_at is not None and stretch and full_audio is None
+    prefix = None
+    if (prefix_at is not None and stretch and not (clock or bounded or separate or i0)
+            and track.extra is None and full_audio is None and prepared_lead is None
+            and (not mix_cache or names)):
+        prefix = _prefix_frames(len(pcm), sr, s.speed, prefix_at, pcm.shape[1], 1 + len(names))
+        if prefix:
+            i1 = prefix
+            end = prefix / sr
+            if disk is not None:
+                disk = disk.with_suffix(f".prefix-{prefix}.npy")
+                length = round(prefix / s.speed)
+                full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
+    starter = starter_at is not None and stretch and full_audio is None and not prefix
     short_audio = None
     cache_write = None
     if starter:
@@ -168,7 +218,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
                 recent.append(recent.pop(index))
                 break
     part, new_cache = None, None
-    if _covers(cached, i0, i1):
+    if _covers(mix_cache, i0, i1):
         c0, st = cached
         part = {k: st[k][i0 - c0 : i1 - c0] for k in sorted(st)}
     elif separate and not cloud_on():  # with the cloud the whole song is on its way; the excerpt plays as is
@@ -191,7 +241,14 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     if track.extra is not None:
         song = song + track.extra[i0:i1]
     if stretch:
-        audio_key = (id(pcm), id(cached), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
+        audio_key = (id(pcm), id(mix_cache), id(track.extra), sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms)
+        # Finish the disk entry before audio takes exclusive access. A speed change
+        # can then discard RAM immediately without losing the previous render.
+        stream = disk is not None and job.work is not None and not starter and not bounded
+        if stream and full_audio is None:
+            full_audio = _render_to_cache(job, disk, length, song, part, clock, sr, lo_t, i1 / sr, s)
+            if full_audio is not None:
+                audio_memo.pop("miss", None)
         if full_audio is not None:
             song, part = full_audio
         elif short_audio is not None:
@@ -206,10 +263,10 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
                     recent.append((full_key, i0, i1, first, (song, part, pcm, cached, track.extra), size))
                     while len(recent) > 3 or sum(row[-1] for row in recent) > STARTER_CACHE_LIMIT:
                         recent.pop(0)
-            elif disk is not None:
+            elif disk is not None and not stream:
                 cache_write = disk, song, part
         # Retain source references so an identity cannot be recycled while the memo is in use.
-        if not starter and new_cache is None:
+        if not starter and not prefix and new_cache is None:
             audio_memo["audio"] = (audio_key, song, part, pcm, cached, track.extra)
             if bounded:
                 loops.pop(audio_key, None)
@@ -217,6 +274,13 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
                 while len(loops) > 3 or sum(row[1].nbytes * (1 + len(row[2])) for row in loops.values()) > STARTER_CACHE_LIMIT:
                     loops.pop(next(iter(loops)))
     job.check_cancel()
+    if prefix:
+        # The final windows use zero padding and flush. Discard them entirely.
+        i1 -= round(.4 * sr)
+        keep = round(i1 / s.speed)
+        song = song[:keep]
+        part = {k: v[:keep] for k, v in part.items()}
+        starter = True
     out, click, offset, clipped = rd.preview_mix(song, sr, win, lazy=True)
 
     # Stems play at the output positions of the song samples they came from.
@@ -226,6 +290,11 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     state = PreviewState(lo_t - offset * s.speed, (s.speed, s.semis, clicks, edits, track.cut_fade_ms),
                          new_cache if new_cache is not None else cached, track.extra, clock, origin - offset, (i0, i1),
                          clipped, starter, cache_write, training=s.training, loop_span=bounded)
+    state.original_only = original_only
+    state.prefix = bool(prefix)
+    if disk is not None and not starter and "guitar" in stems_out:
+        state.lead_path = disk.with_suffix(".lead.npy")
+        state.lead_frames = len(song)
     if prepared_lead is True:
         prepared_lead = None
         if state.stem_cache and "guitar" in stems_out:
@@ -249,6 +318,49 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
         if lead_key in recent_lead:
             state.lead = recent_lead[lead_key][1]
     return track, out, stems_out, sr, state.source_at(0.0), new_cache, clipped, state
+
+
+def _render_to_cache(job, path, length, song, parts, clock, sr, start, end, settings):
+    """Stretch one continuous signal at a time, retaining just the base and current stem."""
+    names = tuple(parts)
+    total = len(names) + 1
+
+    def populate(put):
+        def render(batch):
+            job.check_cancel()
+            if clock:
+                return clock.audio(batch, sr, start, end, settings.semis, check_cancel=job.check_cancel)
+            return rd.stretch_many(batch, sr, settings.speed, settings.semis, check_cancel=job.check_cancel)
+
+        job.report(_("Сборка отрывка"), 0, total)
+        residual = song.copy() if parts else song
+        for stem in parts.values():
+            job.check_cancel()
+            residual -= stem
+        # Keep the same subtraction and addition order as the serial renderer.
+        # Parallelise independent signals only when both fit in the DSP budget.
+        workers, budget = rd._dsp_budget(True, False)
+        width = 2 if not clock and workers >= 2 and 2 * (song.nbytes + length * song.strides[0]) <= budget else 1
+        tracks = [residual, *parts.values()]
+        del residual
+        for first in range(0, total, width):
+            outputs = render(tracks[first:first + width])
+            tracks[0] = None
+            for index, audio in enumerate(outputs, first):
+                if index == 0:
+                    base = audio
+                    continue
+                job.report(_("Сборка отрывка"), index, total)
+                put(index, audio)
+                for i in range(0, length, 262144):
+                    job.check_cancel()
+                    base[i:i + 262144] += audio[i:i + 262144]
+            del outputs, audio
+        put(0, base)
+        job.report(_("Сборка отрывка"), total, total)
+
+    if playback_cache.store(path, (total, length, song.shape[1]), populate, job.check_cancel):
+        return playback_cache.read(path, names, song.shape[1], length)
 
 
 def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cancel=None, *, urgent=False):

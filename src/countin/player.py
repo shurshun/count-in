@@ -99,7 +99,7 @@ class Player:
         self.stream = stream
         Player.streams += 1
 
-    def replace_buffer(self, base, stems, map_sample, *, source_clock=None, lead=None, reset_laps=False):
+    def replace_buffer(self, base, stems, map_sample, *, source_clock=None, lead=None, reset_laps=False, continuous=False):
         """Swap at the next frame the callback will submit, while queued audio drains normally."""
         with self._fill_lock, self._transport_lock:
             previous, previous_stems = self.src
@@ -109,7 +109,7 @@ class Player:
                 return False
             length = min(round(self.sr * .035), len(previous) - old_pos, len(base) - pos)
             self._fade = None
-            if length > 0:
+            if length > 0 and not continuous:
                 old = self._segment(previous, previous_stems, old_pos, old_pos + length, self.ticks)
                 self._fade = pos, old, np.linspace(0, 1, length, dtype=np.float32)[:, None]
             self.src, self.pos, self.done = (base, stems), pos, False

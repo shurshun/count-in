@@ -129,7 +129,7 @@ def _decode(kind, value, frames, sr):
 
 def analyze(job, kind, source, sr, key=None):
     if kind == "stems":
-        return kind, stem_peaks(job, source)
+        key = getattr(source, "generation", None)
     from . import songs
     import hashlib
     import json
@@ -139,14 +139,32 @@ def analyze(job, kind, source, sr, key=None):
         path = songs._analysis_path(f"practice-v1-{kind}-{token}")
         job.check_cancel()
         try:
-            return kind, _decode(kind, json.loads(path.read_text("utf-8")), len(source), sr)
+            data = json.loads(path.read_text("utf-8"))
+            if kind == "stems":
+                if not isinstance(data, dict) or data.keys() != source.keys():
+                    raise ValueError
+                result = {}
+                for name, audio in source.items():
+                    peaks = np.frombuffer(bytes.fromhex(data[name]), dtype="<f4")
+                    n = len(audio)
+                    if len(peaks) != len(range(0, n, max(1, n // 4096))) or not np.isfinite(peaks).all():
+                        raise ValueError
+                    result[name] = peaks
+                return kind, result
+            return kind, _decode(kind, data, len(source), sr)
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             pass
-    result = {"colour": bands, "chords": chords, "tuning": guitar_floor}[kind](job, source, sr)
+    if kind == "stems":
+        result = stem_peaks(job, source)
+    else:
+        result = {"colour": bands, "chords": chords, "tuning": guitar_floor}[kind](job, source, sr)
     if key:
         job.check_cancel()
         try:
-            songs._write(path, result.tobytes().hex() if kind == "colour" else result)
+            data = result.tobytes().hex() if kind == "colour" else result
+            if kind == "stems":
+                data = {name: peaks.astype("<f4", copy=False).tobytes().hex() for name, peaks in result.items()}
+            songs._write(path, data)
         except OSError:
             pass  # Caching is optional on read-only or full volumes.
     return kind, result
