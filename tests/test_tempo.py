@@ -85,7 +85,6 @@ def test_mixed_meter_click_wav_and_midi_use_the_same_source_beats(tmp_path):
 
 
 def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
     from countin import gui
@@ -138,7 +137,6 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
 
 
 def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEvent, QSettings
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QPushButton
