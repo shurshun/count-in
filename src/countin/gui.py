@@ -3103,6 +3103,8 @@ class Window(QMainWindow):
         clock_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         if sys.platform == "darwin":
             clock_font.setFamily("Menlo")
+        elif sys.platform == "win32":
+            clock_font.setFamily("Consolas")
         self.lcd_time.setStyleSheet(f'font-family:"{clock_font.family()}"')
         self.lcd_time.setTextFormat(Qt.PlainText)
         lcd.setToolTip(_("Время воспроизведения. Отрицательное значение показывает, сколько осталось до начала песни."))
