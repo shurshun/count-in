@@ -46,7 +46,7 @@
 
 <main class="guide">
   <h1>How to use Count-In</h1>
-  <p class="lead">Open a song in Count-In 0.12.7 and press Space. Check that the orange “1” lands on the first downbeat. Drag across the waveform and choose Actions… → Play in a Loop to practise a passage on repeat.</p>
+  <p class="lead">Open a song in Count-In 0.12.8 and press Space. Check that the orange “1” lands on the first downbeat. Drag across the waveform and choose Actions… → Play in a Loop to practise a passage on repeat.</p>
   <figure><img src="/guide/img/window-en.png" alt="Count-In window with a selected pause" width="2460" height="1840"></figure>
   <ul class="toc">
     <li><a href="#s1">First downbeat and tempo</a></li>
@@ -122,13 +122,16 @@
       <li>Choose Play in a Loop. Press L to toggle repeat. Drag the ends of the loop above the waveform to adjust its length.</li>
       <li>Open Loops… to choose Current Loop Speed… or Remove Current Loop. To delete a named loop from the list, use Delete Saved Loop…</li>
       <li>To practise the same passage later, choose Save Named Loop…, give it a name and set its speed. Recall it from Loops…</li>
-      <li>Turn on Trainer above the waveform. Every two passes, the speed increases by five percentage points until it reaches 100%.</li>
+      <li>Click Trainer above the waveform. It uses the selection first, then the current loop. With neither, it repeats the whole song.</li>
+      <li>Set Start to 85% and Target to 100%, for example. With a step of 5 and two passes per speed, you play twice each at 85%, 90%, 95% and 100%. You can add a rest and a count-in before each pass.</li>
+      <li>Click Start. The toolbar button shows your current speed and target. Click it again to edit the settings or stop training.</li>
+      <li>For multiple passages, open Practice → Practice routine. Add each passage with its speed and repeat count, drag the rows into order and click Start practice.</li>
     </ul>
   </section>
   <section id="s6">
     <h2>Speed, pitch and editing</h2>
     <ul>
-      <li>Below the waveform, choose 75%, 85%, 90% or 100%. Click the percentage to enter any value from 50 to 100. The − and + buttons change speed by one percentage point while preserving pitch.</li>
+      <li>Below the waveform, choose 75%, 85%, 90% or 100%, or enter a number from 50 to 150. The − and + buttons change speed by one percentage point without changing pitch.</li>
       <li>To slow down just the solo, leave the song at 100%, select the solo, choose Actions… → Section Speed… and set it to 85%. This works even with repeat off.</li>
       <li>Removing a loop keeps the section speed. To remove the slowdown, right-click the block showing the percentage and choose Reset Section Speed.</li>
       <li>To skip an intro or a passage in the middle, select it and choose Cut Selection. The original file stays intact. Select a little audio on both sides of the cut and choose Preview Cut Join or Restore Cut Audio.</li>
@@ -163,7 +166,8 @@
     <h2>Mixer and backing tracks</h2>
     <ul>
       <li>To play the guitar part yourself, choose Presets → Guitar practice. If the stems are not ready, wait for separation to finish. Switch between A · Original and B · Mix to compare the two by ear.</li>
-      <li>Use the mixer sliders to adjust each instrument up to +6 dB. Click the track’s M button to mute it. Click again to restore its previous level.</li>
+      <li>Mixer sliders boost instruments by up to 6 dB. Click a track’s M button to mute it and click again to restore its previous level.</li>
+      <li>Open Practice → Track EQ to adjust bass, mids and treble. Use Practice → Mix snapshots to save a named mix for later.</li>
       <li>The S button plays only its own part. Several parts can be soloed at once. Solo does not change the saved file.</li>
       <li>Reset Mute &amp; Solo clears all M and S buttons while keeping your levels and balance.</li>
       <li>Double-click a volume slider to return to 0 dB or a balance control to centre it. Hold Shift for fine balance adjustments.</li>
@@ -188,7 +192,10 @@
     <h2>Rehearsal mode and setlists</h2>
     <ul>
       <li>Press F11 to enter rehearsal mode. Press Esc or click Back to exit. In View, enable Frequency colours or Stem waveforms to see more detail.</li>
-      <li>In View, turn on Chords or Guitar tuning estimate. The app shows chords where detection is confident and estimates tuning from low notes. Check both by ear.</li>
+      <li>Use Settings → Interface → Show chords or View → Chords. Both controls share the same saved preference.</li>
+      <li>Use File → Library to find a song and File → Set lists to arrange songs in order. Open Practice for your practice history and the mini player.</li>
+      <li>In Practice → Shortcuts and MIDI pedal, assign controls for playback, looping, speed and song changes. For a pedal, choose the MIDI input, CC or Note, and the command number.</li>
+      <li>To record your part, put on headphones, select a passage and choose Practice → Record takes. Select the input and click Record. Recording uses the original speed and pitch. Compare takes with the mix or on their own. Takes stay on your computer.</li>
       <li>Open or drop several songs at once and they become a set list. The N and P keys open the next and the previous song.</li>
       <li>A page-turner pedal sends PageDown and PageUp. PageDown starts and stops playback, PageUp plays again.</li>
     </ul>

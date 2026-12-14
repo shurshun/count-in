@@ -32,25 +32,32 @@ class Metrics:
                 self.gaps += gap > .05
             self.last = now
 
-    def summary(self, live_dry=0):
+    def readings(self, live_dry=0):
         elapsed = max(.001, time.monotonic() - self.start[0])
         cpu = (time.process_time() - self.start[1]) * 100 / elapsed
+        return elapsed, cpu, _peak(), self.underruns + live_dry, 1000 * self._p95()
+
+    def summary(self, live_dry=0):
+        elapsed, cpu, peak, dry, p95 = self.readings(live_dry)
         workers = _workers() if self.enabled else {}
         extra = ""
         if workers:
             seconds = sum(max(0, t - self.baseline.get(pid, (0., 0))[0]) for pid, (t, _) in workers.items())
             rss = sum(size for _, size in workers.values()) // 2**20
             extra = f"Workers ({len(workers)}): CPU {100 * seconds / elapsed:.0f}%, RSS {rss} MiB\n"
-        return (f"CPU {cpu:.0f}% (1 core=100%), peak RSS {_peak()} MiB, "
-                f"underruns {self.underruns + live_dry}\n"
-                f"{extra}UI p95 {1000 * self._p95():.1f}ms, max {1000 * self.frame:.0f}ms, >50ms {self.gaps}")
+            for i, (pid, (cpu_s, size)) in enumerate(workers.items(), 1):
+                used = max(0, cpu_s - self.baseline.get(pid, (0., 0))[0])
+                extra += f"Worker {i}: CPU {100 * used / elapsed:.1f}%, RSS {size // 2**20} MiB\n"
+        return (f"CPU {cpu:.0f}% (1 core=100%), peak RSS {peak} MiB, "
+                f"underruns {dry}\n"
+                f"{extra}UI p95 {p95:.1f}ms, max {1000 * self.frame:.0f}ms, >50ms {self.gaps}")
 
     def _p95(self):
         frames = sorted(self.frames)
         return frames[(len(frames) * 95 - 1) // 100] if frames else 0.
 
-    def report(self):
-        return self.summary() + "\n" + ", ".join(tuple(self.events))
+    def report(self, live_dry=0):
+        return self.summary(live_dry) + "\n" + ", ".join(tuple(self.events))
 
 
 def _workers():

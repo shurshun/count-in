@@ -43,6 +43,7 @@ class Overview(QWidget):
     """The whole song with section labels above the draggable waveform overview."""
 
     markerClicked = Signal(int)
+    markerMoved = Signal(int, float)
     MARKER_HEIGHT = 20
 
     def __init__(self, wave: "Wave", height: int):
@@ -176,6 +177,7 @@ class Overview(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and (hit := self._marker_at(e.position())) is not None:
+            self.marker_press_x = e.position().x()
             self.pressed_marker = hit[1]
             return
         t, wv = self.t_of(e.position().x()), self.wave
@@ -195,7 +197,9 @@ class Overview(QWidget):
         if self.pressed_marker is not None:
             marker, self.pressed_marker = self.pressed_marker, None
             hit = self._marker_at(e.position())
-            if hit is not None and hit[1] == marker:
+            if abs(e.position().x() - self.marker_press_x) >= 5:
+                self.markerMoved.emit(marker, self.t_of(e.position().x()))
+            elif hit is not None and hit[1] == marker:
                 self.markerClicked.emit(marker)
             return
         self.grab_dt = None
@@ -337,6 +341,7 @@ class Wave(QWidget):
         for lane in getattr(self, "edit_lanes", ()):
             lane.sync()
         self.playhead_layer.sync()
+        self.place_selection_bar()
         if self.overview is not None:
             self.overview.update()
         super().update(*args)
@@ -416,8 +421,28 @@ class Wave(QWidget):
             for label in self.tip_lines:
                 label.setVisible(not fits)
 
+    def place_selection_bar(self):
+        bar = getattr(self, "selection_bar", None)
+        if bar is None:
+            return
+        if not self.sel or self.v1 <= self.v0 or self.sel[1] < self.v0 or self.sel[0] > self.v1:
+            bar.hide()
+            return
+        if bar.isHidden():
+            bar.adjustSize()
+        if self.width() < bar.width()+12 or self.height() < bar.height()+self.RULER+8:
+            bar.hide()
+            return
+        middle = (max(0., self.x_of(self.sel[0])) + min(self.width(), self.x_of(self.sel[1]))) / 2
+        top = min(31, max(4, (self.height()-bar.height()-self.RULER)//3))
+        bar.move(max(6, min(self.width()-bar.width()-6, int(middle-bar.width()/2))), top)
+        if bar.isHidden():
+            bar.show()
+            bar.raise_()
+
     def resizeEvent(self, e):
         self.playhead_layer.setGeometry(self.rect())
+        self.place_selection_bar()
         self.playhead_layer.sync()
         self._place_overlay()
         super().resizeEvent(e)

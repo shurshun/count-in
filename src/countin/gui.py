@@ -56,7 +56,7 @@ from .editor_controls import EditLane, GainSlider, GainLabel, GainEdit, Meter, C
 from .i18n import _
 from .help import HELP, TIPS
 from .tempo_lane import TempoLane
-from . import practice_view
+from . import practice_view, studio
 from .core import practice
 from .core.stems import balanced
 from .core import analyze as an
@@ -502,7 +502,19 @@ def _album_art(track, check_cancel):
     return None
 
 
-def analyze_job(job: Job, track: Track, default_meter="4/4"):
+def preload_song(job, path):
+    from .core import stemcache
+    revision = source_revision(path)
+    info = io.probe(path, check_cancel=job.check_cancel)
+    if not 0 < info.duration * info.sr * info.channels * 4 <= 96 * 1024**2:
+        return None
+    key, keys = stemcache.source_keys(path, job.check_cancel)
+    audio, info = io.decode(path, check_cancel=job.check_cancel)
+    if revision == source_revision(path):
+        return path, revision, key, keys, audio, info
+
+
+def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
     job.report(_("Открываю: {name}", name=track.path.name))
@@ -511,8 +523,12 @@ def analyze_job(job: Job, track: Track, default_meter="4/4"):
         before = source_revision(track.path)
         from .core import stemcache
 
-        key, stem_cache_key = stemcache.source_keys(track.path, job.check_cancel)
-        pcm, info = io.decode(track.path, check_cancel=job.check_cancel)
+        if preload and preload[:2] == (track.path, before):
+            key, stem_cache_key, pcm, info = preload[2:]
+            metrics.record("setlist-hit")
+        else:
+            key, stem_cache_key = stemcache.source_keys(track.path, job.check_cancel)
+            pcm, info = io.decode(track.path, check_cancel=job.check_cancel)
         track.info = info
         sr = info.sr
         track.duration = len(pcm) / sr
@@ -1923,7 +1939,7 @@ class SongPreferences(QWidget):
         self.copy = QPushButton(objectName="small", autoDefault=False, clicked=self._copy)
         self.copy.setEnabled(ready)
         self.note = QLabel(objectName="field", wordWrap=True)
-        self.speed = QSpinBox(minimum=50, maximum=100, suffix="%", keyboardTracking=False)
+        self.speed = QSpinBox(minimum=50, maximum=150, suffix="%", keyboardTracking=False)
         self.speed.setAccessibleName(_("Скорость"))
         playback, grid = card(_("Воспроизведение"))
         self.presets = {}
@@ -2014,7 +2030,7 @@ class SongPreferences(QWidget):
 
 
 def song_defaults():
-    return {"speed": default_int("speed", 100, 50, 100),
+    return {"speed": default_int("speed", 100, 50, 150),
             "count_enabled": pref_bool(DEFAULTS + "count_enabled", True),
             "click_all": pref_bool(DEFAULTS + "click_all", False), "fill": pref_bool(FILL_KEY, True),
             "part/click": default_int("part/click", 0, MUTE, BOOST),
@@ -2082,6 +2098,12 @@ class PrefsDialog(QDialog):
         self.lang_note = QLabel(_("Язык сменится после перезапуска программы"), objectName="field")
         self.lang_note.hide()
         g2.addWidget(self.lang_note, g2.rowCount(), 1)
+        chords = parent.views["chords"]
+        chord_label = _("Показывать аккорды")
+        self.show_chords = Switch(chord_label, checked=chords.isChecked())
+        self.show_chords.toggled.connect(chords.setChecked)
+        chords.toggled.connect(self.show_chords.setChecked)
+        row(g2, chord_label, self.show_chords)
 
         updates, update_grid = card(_("Обновления"))
         channel = QComboBox()
@@ -2162,6 +2184,16 @@ class PrefsDialog(QDialog):
             if metrics.enabled and counters.isVisible():
                 counters.setText(metrics.summary(parent.player.dry if parent.play_start is not None else 0))
 
+        copy_metrics = QPushButton(_("Копировать отчёт"))
+        copy_metrics.clicked.connect(lambda: QApplication.clipboard().setText(
+            metrics.report(parent.player.dry if parent.play_start is not None else 0)))
+        diagnostics.toggled.connect(copy_metrics.setEnabled)
+        copy_metrics.setEnabled(metrics.enabled)
+        performance_grid.addWidget(copy_metrics, 3, 0)
+        inspect = QPushButton(_("Диагностика звука"), enabled=metrics.enabled)
+        inspect.clicked.connect(lambda: studio.sound_metrics(parent, self))
+        diagnostics.toggled.connect(inspect.setEnabled)
+        performance_grid.addWidget(inspect, 3, 1)
         monitor = QTimer(self, interval=1000, timeout=refresh_metrics)
         diagnostics.toggled.connect(counters.setVisible)
         diagnostics.toggled.connect(lambda on: monitor.start() if on else monitor.stop())
@@ -2301,6 +2333,11 @@ class Window(QMainWindow):
         self.job_pool.setMaxThreadCount(1)
         self.preview_pool = QThreadPool()
         self.preview_pool.setMaxThreadCount(1)
+        if sys.platform == "win32":
+            # Keep CPU-bound background Qt workers below the audio callback and UI.
+            from PySide6.QtCore import QThread
+            for pool in (self.preview_pool, self.analysis_pool):
+                pool.setThreadPriority(QThread.LowPriority)
         self.preview_task: Job | None = None
         self.preview_audio = {}
         self.full_preview_timer = QTimer(self, singleShot=True, interval=SPECULATIVE_DELAY_MS,
@@ -2333,6 +2370,12 @@ class Window(QMainWindow):
         self.player = Player()
         self.play_start = None
         self.ready_preview: PreviewState | None = None
+        self.started_at = self.resume_library = None
+        self.prefetch = self.preloaded = None
+        self.routine = []
+        self.routine_saved = None
+        self.routine_advancing = False
+        self.train_step, self.train_limit, self.train_laps, self.train_rest = 5, 100, TRAINER_LAPS, 0
         self.speed = 100  # playback and export speed in percent
         self.semis = 0  # transposition in semitones
         self.trainer_laps = 0  # loop passes counted for the speed trainer
@@ -2460,6 +2503,7 @@ class Window(QMainWindow):
         edit = mb.addMenu(_("Правка"))
         edit.addAction(_("Отменить"), QKeySequence.Undo, self._undo)
         edit.addAction(_("Повторить"), QKeySequence.Redo, lambda: self._undo(redo=True))
+        edit.addAction(_("История правок"), lambda: studio.changes(self))
         edit.addSeparator()
         self.select_end_a = edit.addAction(_("Выделить до конца песни"), QKeySequence("Shift+End"), self._select_to_end)
         self.select_end_a.setEnabled(False)
@@ -2482,7 +2526,8 @@ class Window(QMainWindow):
         play.addAction(_("Играть сначала") + "\tPgUp", self._replay)
         play.addAction(_("Добавить метку части") + "\tM", self._add_marker)
         play.addAction(_("Перейти к такту…"), QKeySequence("Ctrl+G"), self._goto_bar)
-        self.trainer_a = play.addAction(_("Тренажёр скорости (+5% каждые два круга)"))
+        studio.menu(self, file, play)
+        self.trainer_a = play.addAction(_("Тренажёр скорости"))
         self.trainer_a.setCheckable(True)
         self.trainer_a.toggled.connect(self._reset_trainer)
         play.addAction(_("Медленнее"), QKeySequence("Ctrl+["), lambda: self._set_speed(self.speed - 5))
@@ -2498,10 +2543,10 @@ class Window(QMainWindow):
         self.stage_a = view.addAction(_("Режим репетиции"), QKeySequence("F11"), self._rehearse)
         self.views = {}
         for key, text in (("colour", _("Волна по частотам")), ("chords", _("Аккорды")),
-                          ("stems", _("Волны инструментов")), ("tuning", _("Подсказка строя гитары"))):
+                          ("stems", _("Волны инструментов"))):
             option = view.addAction(text)
             option.setCheckable(True)
-            option.setChecked(pref_bool("view/" + key, key == "tuning"))
+            option.setChecked(pref_bool("view/" + key, False))
             option.toggled.connect(lambda on, k=key: self._practice_toggle(k, on))
             self.views[key] = option
 
@@ -2575,9 +2620,7 @@ class Window(QMainWindow):
         self.key_l.setStyleSheet("font-size:26px;font-weight:650")
         self.key_l.setToolTip(_("Тональность оценена по спектру всей песни, проверьте её на слух"))
         key_box.addWidget(self.key_l)
-        self.tuning = QLabel(_("Тональность"), objectName="subtitle", alignment=Qt.AlignCenter)
-        self.tuning.setToolTip(_("Возможный строй по низким нотам гитары. Проверьте на слух."))
-        key_box.addWidget(self.tuning)
+        key_box.addWidget(QLabel(_("Тональность"), objectName="subtitle", alignment=Qt.AlignCenter))
         info.addWidget(key, 0, Qt.AlignVCenter)
         output_card, output = self._panel()
         self.out_pct = QLabel(objectName="unit")
@@ -2862,7 +2905,7 @@ class Window(QMainWindow):
         h.addWidget(presets)
         h.addSpacing(10)
         h.addWidget(glyph_button("minus", _("Медленнее на 1%"), lambda: self._set_speed(self.speed - 1), "round"))
-        self.speed_spin = QSpinBox(minimum=50, maximum=100, value=self.speed, suffix="%",
+        self.speed_spin = QSpinBox(minimum=50, maximum=150, value=self.speed, suffix="%",
                                    keyboardTracking=False, accessibleName=_("Скорость"))
         self.speed_spin.setAlignment(Qt.AlignCenter)
         self.speed_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -2972,6 +3015,15 @@ class Window(QMainWindow):
         self._song_changed()
         self.wave.update()
 
+    def _move_marker(self, i, at):
+        t = self.current
+        if t and 0 <= i < len(t.markers) and not self.job:
+            self._snap_undo()
+            markers = list(t.markers)
+            markers[i] = (min(t.duration, max(0., at)), markers[i][1])
+            self._set_markers(markers)
+            self._snap_undo()
+
     def _add_marker(self):
         """A named section at the play position: keys 1–9 jump to the first nine."""
         t, at = self.current, self._here()
@@ -3043,8 +3095,8 @@ class Window(QMainWindow):
         self._restart_preview()
 
     def _set_speed(self, pct: int):
-        """Playback and export speed in percent, 50..100; a playing preview carries on at the new speed."""
-        pct = int(np.clip(pct, 50, 100))
+        """Playback and export speed in percent, 50..150; a playing preview carries on at the new speed."""
+        pct = int(np.clip(pct, 50, 150))
         with QSignalBlocker(self.speed_spin):
             self.speed_spin.setValue(pct)
         for speed, button in self.speed_presets.items():
@@ -3369,9 +3421,11 @@ class Window(QMainWindow):
         primary = QHBoxLayout(group)
         primary.setContentsMargins(4, 3, 4, 3)
         primary.setSpacing(2)
-        trainer = QPushButton(_("Тренажёр"), objectName="tool", checkable=True, toolTip=self.trainer_a.text())
-        trainer.clicked.connect(lambda on: self.trainer_a.setChecked(on))
-        self.trainer_a.toggled.connect(trainer.setChecked)
+        trainer = self.trainer_b = QPushButton(_("Тренажёр"), objectName="tool", checkable=True,
+                                               toolTip=_("Настроить тренажёр…"), accessibleName=self.trainer_a.text())
+        trainer.clicked.connect(self._show_trainer)
+        trainer.setContextMenuPolicy(Qt.CustomContextMenu)
+        trainer.customContextMenuRequested.connect(self._show_trainer)
         self.add_marker_b.setText(_("Метка"))
         for button, kind in ((self.saved_loops_b, "loop"), (trainer, "trainer"), (self.add_marker_b, "flag")):
             button.setProperty("glyph", kind)
@@ -3387,17 +3441,27 @@ class Window(QMainWindow):
         for button in (self.import_gp_b, self.remove_gp_b, self.add_marker_b):
             tools_row.addWidget(button)
         edit_tools.addWidget(annotations)
-        self.quick_actions = QWidget()
+        self.quick_actions = self.wave.selection_bar = QFrame(self.wave, objectName="selectionBar")
+        self.quick_actions.setStyleSheet("""
+            QFrame#selectionBar {background:palette(window);border:1px solid palette(highlight);border-radius:14px;}
+            QFrame#selectionBar QPushButton {background:transparent;border:0;border-radius:10px;
+                font-size:13px;padding:6px 9px;font-weight:550;}
+            QFrame#selectionBar QPushButton:hover {background:rgba(60,150,240,0.23);}
+        """)
         quick = QHBoxLayout(self.quick_actions)
-        quick.setContentsMargins(0, 0, 0, 0)
-        for title, fn, tip in ((_("Петля"), lambda: self._activate_loop(self.wave.sel), _("Повторять выделенный участок.")),
-                               ("Tap Tempo", lambda: self._tap_span(self.current, self.wave.sel), _("Настучать темп выделенного участка пробелом.")),
-                               (_("Скорость…"), self._selection_speed, _("Изменить скорость только выделенного участка.")),
-                               ("×", self.wave.clear_selection, _("Снять выделение"))):
-            action = QPushButton(title, objectName="tool", clicked=fn, toolTip=tip)
+        quick.setContentsMargins(5, 4, 5, 4)
+        quick.setSpacing(1)
+        for title, key, tip in ((_("Петля"), "loop", _("Повторять выделенный участок.")),
+                                (_("Скорость…"), "speed", _("Изменить скорость только выделенного участка.")),
+                                ("Tap Tempo", "tap", _("Настучать темп выделенного участка пробелом.")),
+                                (_("Пауза"), "pause", _("Сделать паузой с хай-хэтом")),
+                                (_("Вырезать"), "cut", _("Вырезать выделение")),
+                                (_("Экспорт"), "save", _("Экспортировать выделение…")),
+                                ("×", "clear", _("Снять выделение"))):
+            action = QPushButton(title, toolTip=tip)
+            action.clicked.connect(lambda checked=False, command=key: self._selection_menu(command=command))
             quick.addWidget(action)
         self.quick_actions.hide()
-        edit_tools.addWidget(self.quick_actions)
         edit_tools.addWidget(self.selection_time)
         edit_tools.addStretch()
         for b in (glyph_button("minus", _("Отдалить"), lambda: self._zoom(2.0)),
@@ -3707,6 +3771,7 @@ class Window(QMainWindow):
         overview = Overview(self.wave, 46)
         overview.setToolTip(_("Щёлкните для перехода или перетащите рамку, чтобы прокрутить волну."))
         overview.markerClicked.connect(self._goto_marker)
+        overview.markerMoved.connect(self._move_marker)
         top.addWidget(overview)
         self.transport = self._transport()
         self.transport_strip = self._tool_strip(self.transport)
@@ -3751,17 +3816,20 @@ class Window(QMainWindow):
             label = _("Анализ темпа")
         elif self.job:
             label = self._stage or _("Подготовка")
-        elif self.play_start is not None:
-            label = _("Воспроизведение")
         elif self.sep_job:
             label = self.sep_stage or _("Дорожки")
-        elif self.preview_task or self.lead_job:
-            label = _("Подготовка")
-        elif self.ready_preview:
-            label = _("Готово")
         else:
-            label = ""
-        self.activity.setText(self.activity.fontMetrics().elidedText(label, Qt.ElideRight, 190))
+            task = (self.preview_task or self.lead_job or self.mix_task or self.practice_task
+                    or self.playback_cache_job or self.click_job)
+            if task:
+                label = task.stage or _("Подготовка")
+            elif self.prefetch:
+                label = _("Подготовка")
+            else:
+                label = ""
+        text = self.activity.fontMetrics().elidedText(label, Qt.ElideRight, 190) if label else ""
+        if text != self.activity.text():
+            self.activity.setText(text)
 
     def _build_status(self):
         sb = QStatusBar()
@@ -3814,6 +3882,7 @@ class Window(QMainWindow):
         run_dialog(PrefsDialog(self))
 
     def _change_resource_mode(self, enabled):
+        self.preloaded = None
         self._stop()
         self.conserve_resources = enabled
         QSettings().setValue(RESOURCE_MODE_KEY, enabled)
@@ -4084,7 +4153,8 @@ class Window(QMainWindow):
         self.subtitle.setText("")
         self.bpm_spin.setToolTip(_("Открываю трек…"))
         self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
-        self.analysis_job = Job(analyze_job, t, self.meter_seg.value())
+        upcoming, self.preloaded = self.preloaded, None
+        self.analysis_job = Job(analyze_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
         self.analysis_job.signals.decoded.connect(self._decoded)
         self.analysis_job.signals.artwork.connect(self._set_artwork)
         self.analysis_job.signals.done.connect(self._analyzed)
@@ -4093,6 +4163,7 @@ class Window(QMainWindow):
 
     def _set_artwork(self, track, image):
         if track is self.current:
+            studio.remember_cover(track.path, image)
             pix = QPixmap.fromImage(image)
             pix.setDevicePixelRatio(2.)
             self.song_card.setStyleSheet(practice_view.art_color(image))
@@ -4162,6 +4233,7 @@ class Window(QMainWindow):
         self.beat_note.setVisible(bool(message))
 
         self._restore_song(t)
+        studio.history(self)
         for pan in self.pans.values():
             pan.setEnabled(pcm.shape[1] == 2)
         self.player.pans = self._active_pans()
@@ -4184,6 +4256,9 @@ class Window(QMainWindow):
             self._prepare_lead()
         self._auto_zones()
         self._queue_preview()
+        pending, self.resume_library = self.resume_library, None
+        if pending and pending[0] == t.path and pending[1] is not None:
+            self._go_to(pending[1])
 
     def _show_detector(self):
         """Tempo, the "1", confidence and the key; with a transposition the key it now plays in."""
@@ -4220,7 +4295,7 @@ class Window(QMainWindow):
                      for z in t.zones or [] if z.kept)
         return (t.bpm, t.bpm_manual, t.t0, kept,
                 tuple(t.dismissed_times), tuple(t.markers), tuple(t.sections), t.edits, t.cut_fade_ms, t.saved_loops,
-                t.guitar_import, self.loop, self.loop_rate, self.loop_on, t.legacy_guitar_import)
+                t.guitar_import, *self._stored_loop(), t.legacy_guitar_import)
 
     def _snap_undo(self):
         if not (self.current and self.current.analysis):
@@ -4274,8 +4349,11 @@ class Window(QMainWindow):
         if not (t and t.key):
             return
         kept = [z for z in t.zones or [] if z.kept]
+        span, rate, _on = self._stored_loop()
         state = {
             "channel_visibility": self.channel_overrides.copy(),
+            "eq": self.player.eq,
+            "trainer": [self.train_step, self.train_limit, self.train_laps, self.train_rest],
             "rhythm_version": 1, "sections": [vars(s) for s in t.sections],
             "dismissed_times": t.dismissed_times,
             "bpm": t.bpm, "bpm_manual": t.bpm_manual, "t0": t.t0,
@@ -4291,7 +4369,7 @@ class Window(QMainWindow):
             "fill_build": self.fill_build.value(), "threshold": self.threshold.value(),
             "zones": [{k: v for k, v in vars(z).items() if k != "count_in"} for z in kept],
             "pause_count_ins": [i for i, z in enumerate(kept) if z.count_in], "dismissed": sorted(t.dismissed),
-            "loop": list(self.loop) if self.loop else None, "loop_rate": self.loop_rate,
+            "loop": list(span) if span else None, "loop_rate": rate,
             "loop_count": self.loop_count_a.isChecked(), "suppress_lead": self.suppress_lead.isChecked(),
             "saved_loops": [vars(loop) for loop in t.saved_loops],
             "cut_fade_ms": t.cut_fade_ms, "markers": [list(m) for m in t.markers],
@@ -4319,6 +4397,13 @@ class Window(QMainWindow):
             return
         self.restoring = True
         try:
+            if isinstance(d.get("eq"), dict):
+                self.player.eq = {k:tuple(v) for k,v in d["eq"].items() if k in self.parts and k != "click"
+                                  and isinstance(v, list) and len(v)==3 and all(type(n) is int and -12<=n<=12 for n in v)}
+            config = d.get("trainer")
+            if isinstance(config,list) and len(config)==4 and all(
+                    type(v) is int and a<=v<=b for v,(a,b) in zip(config,[(1,30),(50,150),(1,100),(0,30)])):
+                self.train_step, self.train_limit, self.train_laps, self.train_rest = config
             t.bpm, t.bpm_manual, t.t0 = float(d["bpm"]), bool(d.get("bpm_manual")), float(d["t0"])
             for seg, k in ((self.style_seg, "style"), (self.bars_seg, "bars"), (self.meter_seg, "meter")):
                 if d.get(k) in seg.values:
@@ -4699,6 +4784,13 @@ class Window(QMainWindow):
         cancel.setFocus()
         if run_dialog(dialog) != QDialog.Accepted or t is not self.current or self.job:
             return
+        if not imported and t.key and t.markers:
+            try:
+                songs._write(songs.folder() / "recovery" / f"{t.key}-{time.time_ns()}.json",
+                             {"markers": t.markers, "sections": [vars(x) for x in t.sections], "t0": t.t0})
+            except OSError as exc:
+                QMessageBox.warning(self, "Guitar Pro", str(exc))
+                return
         self.section_i, self.tempo_span = 0, None
         self._set_map(list(imported.sections if imported else t.proposed),
                       t0=imported.first if imported else t.analysis.first_downbeat,
@@ -4854,7 +4946,17 @@ class Window(QMainWindow):
         t = self.current
         if not (t and t.analysis and self.pcm is not None):
             return
-        span = self.wave.sel or (self.loop if self.loop_on else None) or self.tempo_span
+        span = self.wave.sel or (self.loop if self.loop_on else None)
+        if not span and self.lane.selection is not None:
+            group = sorted(self.lane.selection)
+            if group and group[-1] - group[0] + 1 != len(group):
+                self.status.setText(_("Для Tap Tempo выберите соседние участки"))
+                return
+            if group and group[-1] < len(t.sections):
+                span = (t.sections[group[0]].start, t.sections[group[-1]+1].start
+                        if group[-1]+1 < len(t.sections) else t.duration)
+        elif not span:
+            span = self.tempo_span
         if not span:
             at = self._here()
             at = t.t0 if at is None else max(0, at)
@@ -5064,6 +5166,7 @@ class Window(QMainWindow):
         lead_meter = t.sections[tempo.index(t.sections, t.t0)].meter if t and t.sections else self.meter_seg.value()
         return Settings(
             style=self.style_seg.value(), bars=self.bars_seg.value(), meter=lead_meter,
+            eq=self.player.eq.copy(), train_step=self.train_step, train_limit=self.train_limit,
             pattern=self.pattern, volume_db=float(self.volume.value()),
             levels=levels, pans=self.player.pans, pre_roll="trim" if self.trim.isChecked() else "keep", fmt=export_format(),
             click_bus_db=float("-inf") if self.parts["click"].value() == MUTE else self.parts["click"].value(),
@@ -5087,18 +5190,65 @@ class Window(QMainWindow):
                 s.training = (*self.loop, self.trainer_steps)
         return s
 
+    def _show_trainer(self):
+        # Only Start and Stop change the active state, never the click that opens the dialog.
+        self._sync_trainer()
+        studio.trainer(self)
+
+    def _sync_trainer(self, clock=None):
+        active = self.trainer_a.isChecked() and self.loop_on and self.loop is not None
+        self.trainer_b.setChecked(active)
+        if active:
+            if clock is None:
+                clock = edit_clock(self.current, self._playback_settings())
+            speed = round(clock.rate_at(self.loop[0]) * 100)
+            self.trainer_b.setText(f"{speed} → {self.train_limit}%")
+        else:
+            self.trainer_b.setText(_("Тренажёр"))
+
     def _reset_trainer(self, _on: bool = False):
         self.player.laps = 0
         if self.trainer_steps:
             self.trainer_steps = 0
             self._refresh()
             self._restart_preview()
+        else:
+            if self.loop_on and self.play_start is not None and self.train_rest:
+                self._apply_loop()
+            self._sync_trainer()
+
+    def _routine_step(self):
+        if not self.routine:
+            return
+        self.routine_advancing = True
+        try:
+            self._stop()
+            a, b, speed = self.routine[0]
+            self._activate_loop((a,b), speed / 100)
+        finally:
+            self.routine_advancing = False
+        if not self.want_play and self.play_start is None:
+            self._end_routine()
+
+    def _stored_loop(self):
+        return self.routine_saved[:3] if self.routine_saved else (self.loop, self.loop_rate, self.loop_on)
+
+    def _end_routine(self):
+        if self.routine_saved is None:
+            return
+        self.loop, self.loop_rate, self.loop_on, trainer = self.routine_saved
+        self.routine_saved = None
+        self.routine.clear()
+        self.player.single_lap = False
+        self.trainer_a.setChecked(trainer)
+        self._apply_loop()
+        self._refresh()
 
     def _advance_trainer(self):
         self.player.laps = 0
         t = self.current
         before = edit_clock(t, self._playback_settings())
-        if not any(rate < 1 - 1e-8 for _, _, rate in before.slices(*self.loop)):
+        if not any(rate < self.train_limit / 100 - 1e-8 for _, _, rate in before.slices(*self.loop)):
             return
         self.trainer_steps += 1
         self._refresh()
@@ -5156,6 +5306,8 @@ class Window(QMainWindow):
         self.wave.fill_bars = self.fill_bars.value()
         self.wave.threshold_db = float(self.threshold.value())
         self.wave.ref_db = t.ref_db
+        if self.trainer_a.isChecked():
+            self._sync_trainer(clock)
         if self.wave.current_zone is not None and self.wave.current_zone >= len(self.wave.zones):
             self.wave.current_zone = None
         self._nav_changed()
@@ -5191,6 +5343,7 @@ class Window(QMainWindow):
         self.import_gp_b.setEnabled(self.import_gp_a.isEnabled())
         self._enable_tempo_reset()
         self.add_marker_b.setEnabled(ready and not busy)
+        self.trainer_b.setEnabled(ready and not busy)
         self.open_b.setEnabled(not busy)
         self.downloads_b.setEnabled(not busy)
         self.downloads_a.setEnabled(not busy)
@@ -5292,6 +5445,11 @@ class Window(QMainWindow):
         self.status.setText(_("Отменено"))
 
     def _reset_track(self):
+        self.player.eq = {}
+        self.train_step, self.train_limit, self.train_laps, self.train_rest = 5, 100, TRAINER_LAPS, 0
+        self.routine = []
+        self.routine_saved = None
+        self.routine_advancing = False
         """Forgets the current track: its audio, stems, waveform and pauses."""
         for editor in self.findChildren(GainEdit):
             editor.hide()
@@ -5499,7 +5657,62 @@ class Window(QMainWindow):
                if remaining is not None else _("Прошло {m}:{s:02d}", m=elapsed // 60, s=elapsed % 60))
         self.show_busy(title, _("Воспроизведение начнётся после подготовки звука."), fraction, eta)
 
+    def _cancel_prefetch(self):
+        if self.prefetch is not None:
+            self.prefetch.cancelled.set()
+            self.prefetch = None
+
+    def _prefetch_next(self):
+        t = self.current
+        if (self.conserve_resources or self.prefetch or self.preview_task or self.job or self.sep_job
+                or self.play_start is None or not t or self.player.dry or self.ready_preview.starter):
+            return
+        if self.loop_on and self.loop and self.trainer_a.isChecked():
+            if t.extra is not None or self.suppress_lead.isChecked():
+                return
+            settings = preview_settings(self._playback_settings())
+            before = edit_clock(t, settings)
+            if not any(rate < self.train_limit/100 - 1e-8 for _,_,rate in before.slices(*self.loop)):
+                return
+            seconds = (self.loop[1]-self.loop[0]+6)*2
+            signals = 1+len(self._full_stems() or {})
+            if seconds*self.sr*self.pcm.shape[1]*4*signals > STARTER_CACHE_LIMIT:
+                return
+            settings.training = (*self.loop, self.trainer_steps+1)
+            snapshot = replace(t, zones=[replace(z) for z in t.zones] if t.zones is not None else None)
+            memo = {}
+            task = Job(preview_job, snapshot, settings, self.pcm, self.sr, self.stem_cache, False, None, memo,
+                       work=AudioWork(), stage="trainer", priority=6)
+        elif not self.loop_on and t.path in self.setlist and self.preloaded is None:
+            i = self.setlist.index(t.path)+1
+            if i >= len(self.setlist):
+                return
+            task = Job(preload_song, self.setlist[i])
+        else:
+            return
+        self.prefetch = task
+        task.signals.done.connect(self._prefetch_done)
+        task.signals.failed.connect(self._prefetch_done)
+        self.preview_pool.start(task, -1)
+
+    def _prefetch_done(self, result):
+        task = self.prefetch
+        if not task or self.sender() is not task.signals:
+            return
+        self.prefetch = None
+        if not result or isinstance(result, str):
+            return
+        if task.fn is preload_song:
+            self.preloaded = result
+        elif task.args[2] is self.pcm and task.args[4] is self.stem_cache:
+            # Only share complete immutable audio. The usual cache key rechecks edits and rate.
+            entries = task.args[7].get("loops")
+            if entries and not self.preview_task:
+                self.preview_audio["loops"] = entries
+                metrics.record("trainer-ready")
+
     def _cancel_preview(self):
+        self._cancel_prefetch()
         self.full_preview_timer.stop()
         self.playback_cache_timer.stop()
         self.playback_cache_pending = None
@@ -5689,6 +5902,7 @@ class Window(QMainWindow):
                 self.lead_preview = state if lead is not None else None
                 self._apply_loop()
                 self._preview_published(state)
+                self._prefetch_next()
                 return
             if state.starter:
                 self._queue_preview(full=True)
@@ -5729,21 +5943,28 @@ class Window(QMainWindow):
         self.want_play = False
         self._clear_audio_wait()
         try:
+            self.player.single_lap = bool(self.routine)
             self.player.play(base, stems, sr, start=sample, source_clock=state)
         except Exception as e:  # no output device, unsupported channel count
             log.exception("audio output failed")
             self.status.setText(_("Не удалось воспроизвести: {e}", e=e))
             self.ready_preview = None
             self._release_audio()
+            self._end_routine()
             return
         self.play_start = state.source_at(0.0)
+        self.started_at = time.monotonic()
+        self.started_rate = round((self.loop_rate or self.speed/100)*100)
         metrics.record("play", metrics.play)
         metrics.play = metrics.last = None
         if resume is not None and preroll:
             self._jump(resume, preroll)
         self._apply_loop(start_intro=bool(preroll and resume is not None and self.loop
                                          and abs(resume - self.loop[0]) < .001))
-        self.play_timer.start()
+        self._dry_at_check = self._late_frames = 0
+        self._frame_at = time.monotonic()
+        self.play_timer.start(80 if self.isMinimized() and self.audition_end is None else 16)
+        self._prefetch_next()
         self._enable()
         self._prepare_lead()
 
@@ -5811,15 +6032,15 @@ class Window(QMainWindow):
             self.practice_timer.start()
             return
         stems = self._full_stems()
-        for kind in ("stems", "tuning", "chords", "colour"):
+        for kind in ("stems", "chords", "colour"):
             if not self.views[kind].isChecked() or kind in self.practice_data:
                 continue
             source = self.pcm
-            if kind in ("tuning", "stems"):
-                if not stems or (kind == "tuning" and "guitar" not in stems):
+            if kind == "stems":
+                if not stems:
                     continue
-                source = stems if kind == "stems" else stems["guitar"]
-            key = getattr(stems, "generation", None) if kind == "tuning" else self.current.key
+                source = stems
+            key = self.current.key
             task = self.practice_task = Job(practice.analyze, kind, source, self.sr, key,
                                             work=self._local_work(), stage=_("Анализ для репетиции"), priority=5)
             task.signals.done.connect(self._practice_ready)
@@ -5855,7 +6076,6 @@ class Window(QMainWindow):
         self.wave.chords.reset()
         self.wave.spectrum = None
         self.wave._cache = (None, None)
-        self.tuning.setText(_("Тональность"))
         for mini in self.minis.values():
             mini.set_data(None)
             mini.hide()
@@ -5876,11 +6096,6 @@ class Window(QMainWindow):
             w.spectrum = spectrum
             w._cache = (None, None)
             w.update()
-        floor = self.practice_data.get("tuning")
-        if self.views["tuning"].isChecked() and floor is not None:
-            self.tuning.setText(practice.tuning_label(floor, self.semis))
-        else:
-            self.tuning.setText(_("Тональность"))
         for name, mini in self.minis.items():
             data = (self.practice_data.get("stems") or {}).get(name)
             if mini.data is not data:
@@ -5935,6 +6150,7 @@ class Window(QMainWindow):
         self.player.original = original
 
     def _preset(self, target):
+        self.player.eq = {}
         self.ab.setChecked(False)
         self._clear_mixer()
         self.suppress_lead.setChecked(False)
@@ -5944,6 +6160,7 @@ class Window(QMainWindow):
             self.pans[name].setValue(0)
             slider.setValue(MUTE if target == name else 0)
         self._sync_channels()
+        self._song_changed()
 
     def _active_pans(self):
         stereo = self.pcm is not None and self.pcm.shape[1] == 2
@@ -6025,6 +6242,14 @@ class Window(QMainWindow):
             # Some CPUs cannot render the whole track within the starter's playing time.
             # Give the next overlapping excerpt precedence over the speculative full render.
             self._queue_preview(cursor=self._playable((state.input_span[1] - self.sr) / self.sr))
+        if self.routine and self.loop_on and self.player.laps and not self.want_play:
+            self.routine.pop(0)
+            if self.routine:
+                self._routine_step()
+            else:
+                self._stop()
+                self.status.setText(_("Репетиция завершена"))
+            return
         if self.player.done:
             if (self.ready_preview.starter and self.preview_task is not None
                     and self.ready_preview.input_span[1] < len(self.pcm) - 1):
@@ -6032,7 +6257,7 @@ class Window(QMainWindow):
             self._stop()
             return
         if (self.audition_end is None and self.trainer_a.isChecked() and self.loop_on and self.loop
-                and self.player.laps >= TRAINER_LAPS and not self.job and not self.want_play
+                and self.player.laps >= self.train_laps and not self.job and not self.want_play
                 and not self.preview_task
                 and (state.training[2] if state.training else 0) == self.trainer_steps):
             self._advance_trainer()
@@ -6051,6 +6276,20 @@ class Window(QMainWindow):
         else:
             w.playhead_layer.sync()
         now = time.monotonic()
+        if self.conserve_resources and not self.isMinimized() and self.audition_end is None:
+            if now - getattr(self, "_budget_check", 0) >= 2:
+                self._budget_check = now
+                dry = self.player.dry
+                slow = dry > getattr(self, "_dry_at_check", 0) or getattr(self, "_late_frames", 0) >= 3
+                self._dry_at_check, self._late_frames = dry, 0
+                if slow:
+                    self._ease_until = now + 12
+                interval = 33 if now < getattr(self, "_ease_until", 0) else 16
+                if interval != self.play_timer.interval():
+                    self.play_timer.setInterval(interval)
+            if now - getattr(self, "_frame_at", now) > .055:
+                self._late_frames = getattr(self, "_late_frames", 0) + 1
+            self._frame_at = now
         if now - getattr(self, "_last_meter", 0) >= (.10 if self.conserve_resources else .05):
             self._last_meter = now
             self._show_peaks(now)
@@ -6059,7 +6298,10 @@ class Window(QMainWindow):
             self._nav_changed()
 
     def _stop(self):
+        self._cancel_prefetch()
         if self.play_start is not None:
+            if self.started_at is not None:
+                studio.history(self)
             if metrics.enabled:
                 metrics.underruns += self.player.dry
                 metrics.record(f"underruns={self.player.dry}")
@@ -6076,10 +6318,14 @@ class Window(QMainWindow):
             self.click_job = None
             self.click_pool.clear()
         if self.play_start is None:
+            if not self.routine_advancing:
+                self._end_routine()
             return
         self.player.stop()
         self._release_audio()
         self.play_start = None
+        if not self.routine_advancing:
+            self._end_routine()
         self.play_timer.stop()
         self.practice_timer.start()
         self.wave.cursor_t = None
@@ -6113,7 +6359,7 @@ class Window(QMainWindow):
     def _write(self):
         """Writes what the export dialog chose; waits for the background separation when it needs the stems."""
         s, what = self.settings(), self.export
-        if self._wait_for_stems(self._write, bool(s.levels or s.pans) or s.fill or s.suppress_lead or bool(what and what["parts"])):
+        if self._wait_for_stems(self._write, bool(s.levels or s.pans or s.eq) or s.fill or s.suppress_lead or bool(what and what["parts"])):
             return
         info = self.info or io.probe(self.current.path)
         out = target_path(self.current.path, s, info) if what is None else multitrack_dir(self.current.path, s, info)
@@ -6434,7 +6680,7 @@ class Window(QMainWindow):
         return False
 
     def _needs_parts(self, settings):
-        return bool(settings.levels or settings.pans or settings.suppress_lead or self.player.solo - {"click"})
+        return bool(settings.levels or settings.pans or settings.eq or settings.suppress_lead or self.player.solo - {"click"})
 
     def _request_parts(self):
         if self.restoring or self.pcm is None or self._full_stems() is not None or self.job:
@@ -6699,9 +6945,7 @@ class Window(QMainWindow):
     def _span_selected(self, show_menu: bool):
         span = self.wave.sel
         self.selection_actions.setEnabled(span is not None)
-        self.quick_actions.setVisible(bool(span))
-        for b in (self.import_gp_b, self.remove_gp_b, self.reset_tempo_map_b, self.add_marker_b):
-            b.setVisible(not span)
+        self.wave.place_selection_bar()
         self.zoom_selection_a.setEnabled(span is not None)
         self.selection_time.setText(f"{fmt_short(span[0])} – {fmt_short(span[1])}" if span else "")
         self.wave.update()
@@ -6808,7 +7052,7 @@ class Window(QMainWindow):
             if t is self.current and not self.job:
                 self._run(save_job, t, s, self.stem_cache, span, out, self.pcm, self.lead_estimate, on_done=self._saved)
 
-        if not self._wait_for_stems(save_selection, bool(s.levels or s.pans) or s.suppress_lead):
+        if not self._wait_for_stems(save_selection, bool(s.levels or s.pans or s.eq) or s.suppress_lead):
             save_selection()
 
     def _selection_speed(self, span=None):
@@ -6822,7 +7066,7 @@ class Window(QMainWindow):
         if ok and t is self.current:
             self._set_audio_edits(timeline.with_edit(t.edits, a, b, value / 100))
 
-    def _selection_menu(self, *, include_loop=False):
+    def _selection_menu(self, *, include_loop=False, command=None):
         t, span = self.current, self.wave.sel
         if not (t and t.analysis and span):
             return
@@ -6863,7 +7107,13 @@ class Window(QMainWindow):
         overlaps = [e for e in t.edits if e.start < b and a < e.end]
         uncut.setEnabled(any(e.speed is None for e in overlaps))
         reset_speed.setEnabled(any(e.speed is not None for e in overlaps))
-        chosen = menu.exec(QCursor.pos())
+        if command is None:
+            chosen = menu.exec(QCursor.pos())
+        else:
+            chosen = {"loop": loop, "speed": speed, "tap": tap, "pause": pause,
+                      "cut": cut, "save": save, "clear": clear}[command]
+            if not chosen.isEnabled() or self.job:
+                return
         if chosen is loop:
             self._activate_loop(span)
         elif chosen is named_loop:
@@ -7037,7 +7287,8 @@ class Window(QMainWindow):
             menu.addAction(_("Сохранённых петель пока нет")).setEnabled(False)
 
     def _loop_speed_pct(self, track: Track, span: tuple[float, float]) -> int:
-        rate = self.loop_rate if self.loop_rate is not None else edit_clock(track, self.settings()).rate_at(span[0])
+        rate = (self.loop_rate if span == self.loop and self.loop_rate is not None
+                else edit_clock(track, self.settings()).rate_at(span[0]))
         return round(rate * 100)
 
     def _add_current_loop_actions(self, menu: QMenu):
@@ -7316,9 +7567,15 @@ class Window(QMainWindow):
                 hit = (hi if i == 0 else lo)[:len(lead) - at]
                 lead[at:at + len(hit)] += gain * hit
             intro = lead
+        if loop and self.trainer_a.isChecked() and self.train_rest:
+            intro = np.pad(intro if intro is not None else np.empty(0, np.float32),
+                           (self.train_rest*self.player.sr, 0))
         self.player.set_loop(loop, intro, start_intro, clamp_position=clamp_position)
         self.wave.loop = (*self.loop, self.loop_on) if self.loop else None
         self.loop_b.setChecked(self.loop_on)
+        if not self.loop_on and self.trainer_a.isChecked():
+            self.trainer_steps = 0
+            self.trainer_a.setChecked(False)
         self._song_changed()
         self.loop_b.setEnabled(self.loop is not None)
         self.wave.update()
@@ -7342,14 +7599,16 @@ class Window(QMainWindow):
     def _separate_now(self, s) -> bool:
         """Whether a preview separates its own excerpt: whenever a part is turned down. During the whole-song
         separation the excerpt goes ahead of it in the separation process, so playback starts in seconds."""
-        return bool(s.levels or s.pans)
+        return bool(s.levels or s.pans or s.eq)
 
     def _reveal(self):
         if self.last_saved:
             reveal(self.last_saved)
 
     def closeEvent(self, e):
+        self.controls.close()
         self._flush_song()
+        self.preloaded = None
         self._practice_clear()
         QSettings().setValue(GEOMETRY_KEY, self.saveGeometry())
         if self.manual_split:

@@ -56,7 +56,8 @@ def store(path, shape, populate, check_cancel):
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if shutil.disk_usage(path.parent).free < shape[0] * size + 64 * 1024**2:
+        free = shutil.disk_usage(path.parent).free
+        if free < shape[0] * size + 64 * 1024**2:
             return False
         with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
             temporary = stream.name
@@ -89,8 +90,10 @@ def store(path, shape, populate, check_cancel):
             except OSError:
                 continue
         remaining = sum(size for _, size, _ in files)
+        # Keep some space for exports on a nearly full system drive.
+        budget = min(LIMIT, max(shape[0] * size, (free + remaining - shape[0] * size)//4))
         for _, size, other in sorted(files):
-            if remaining <= LIMIT:
+            if remaining <= budget:
                 break
             if other != path:
                 try:
