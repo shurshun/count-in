@@ -44,10 +44,17 @@ def bands(x: np.ndarray, sr: int) -> np.ndarray:
     """Mono signal to its average power per band in dB, over frames within GATE_DB of the loud ones."""
     hop = FRAME // 2
     n = 1 + max(0, len(x) - FRAME) // hop
-    frames = np.lib.stride_tricks.sliding_window_view(np.pad(x, (0, FRAME)), FRAME)[::hop][:n]
-    rms = np.sqrt(np.mean(frames**2, axis=1)) + 1e-12
-    loud = 20 * np.log10(rms) > 20 * np.log10(np.percentile(rms, 95)) - GATE_DB
-    power = np.mean(np.abs(np.fft.rfft(frames[loud] * np.hanning(FRAME), axis=1)) ** 2, axis=0)
+    if len(x) < FRAME:
+        x = np.pad(x, (0, FRAME - len(x)))
+    frames = np.lib.stride_tricks.sliding_window_view(x, FRAME)[::hop][:n]
+    rms = np.sqrt(np.einsum("ij,ij->i", frames, frames) / FRAME) + 1e-12
+    loud = np.flatnonzero(rms > np.percentile(rms, 95) * 10 ** (-GATE_DB / 20))
+    power = np.zeros(FRAME // 2 + 1)
+    window = np.hanning(FRAME)
+    for i in range(0, len(loud), 64):
+        block = frames[loud[i:i+64]] * window
+        power += np.sum(np.abs(np.fft.rfft(block, axis=1)) ** 2, axis=0)
+    power /= max(1, len(loud))
     f = np.fft.rfftfreq(FRAME, 1 / sr)
     edges = np.stack([CENTERS * 2 ** (-1 / 6), CENTERS * 2 ** (1 / 6)], axis=1)
     return np.array([10 * np.log10(power[(f >= lo) & (f < hi)].mean() + 1e-20) for lo, hi in edges])
@@ -78,7 +85,7 @@ def fit(source_db: np.ndarray, target_db: np.ndarray, sr: int, max_moves: int = 
     s, t = source_db, target_db
     ok = (s > s.max() - FLOOR_DB) & (t > t.max() - FLOOR_DB)
     diff = np.convolve(np.pad(t - s, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
-    level = float(diff[ok].mean())
+    level = float(diff[ok].mean()) if ok.any() else 0.
     r = np.where(ok, diff - level, 0.0)
     resp = lambda m: np.where(ok, response_db(m, CENTERS, sr), 0.0)
     moves: list[Move] = []
@@ -129,3 +136,44 @@ def offset(x: np.ndarray, ref: np.ndarray, sr: int, max_s: float = 60.0) -> int:
     lim = int(max_s * 1000)
     lags = np.r_[np.arange(0, min(lim, len(er)) + 1), np.arange(-min(lim, len(ex) - 1), 0)]
     return int(lags[np.argmax(c[lags])]) * b
+
+
+GRAPHIC = {
+    5: (100, 250, 630, 1600, 4000),
+    6: (100, 200, 400, 800, 1600, 3200),
+    7: (100, 200, 400, 800, 1600, 3200, 6400),
+    8: (80, 160, 315, 630, 1250, 2500, 5000, 8000),
+}
+
+
+def graphic(source, target, backing, sr, centres, cap):
+    """Fit fixed controls jointly, accounting for overlap and the energy of the backing."""
+    hz = np.asarray(centres, float)
+    if not (5 <= len(hz) <= 8 and np.all(np.isfinite(hz)) and np.all(np.diff(hz) > 0)
+            and hz[0] >= 40 and hz[-1] < sr / 2):
+        raise ValueError("EQ frequencies must be increasing and below Nyquist")
+    if any(not np.isfinite(x).all() for x in (source, target, backing) if x is not None):
+        raise ValueError("Invalid band levels")
+    if backing.max() < -75 and source is None:
+        raise ValueError("Insufficient backing")
+    valid = (target > target.max() - 40) & (CENTERS < sr/2)
+    if source is not None:
+        valid &= source > source.max() - 40
+    if valid.sum() < 3 or target.max() < -75 or (source is not None and source.max() < -75):
+        raise ValueError("Insufficient guitar signal")
+    margin = target - backing
+    mask = np.clip((np.median(margin[valid]) - margin) * .18, -2., 2.)
+    if backing.max() < -75:
+        mask.fill(0)
+    if source is None:
+        source = target.copy()
+    diff = target - source
+    level = float(np.median(diff[valid]))
+    goal = diff - level + mask
+    matrix = np.column_stack([response_db(Move(f, 1., 1.4), CENTERS, sr) for f in hz])
+    design = matrix[valid]
+    gains = np.linalg.solve(design.T @ design + .35 * np.eye(len(hz)), design.T @ goal[valid])
+    gains = np.clip(np.round(gains * 2) / 2, -cap, cap)
+    moves = [Move(float(f), float(g), 1.4) for f, g in zip(hz, gains)]
+    response = sum(response_db(m, CENTERS, sr) for m in moves)
+    return Result(moves, level, source, target, valid, float(np.max(abs((goal - response)[valid]))))

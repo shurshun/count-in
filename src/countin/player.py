@@ -5,6 +5,7 @@ import time
 from collections import deque
 from .core import render as rd
 from .core.stems import balanced
+from .core.tone import filtered
 
 log = logging.getLogger("countin")
 
@@ -26,6 +27,7 @@ class Player:
     streams = 0  # open streams of all players
 
     def __init__(self):
+        self.eq = {}
         self.stream = None
         self.dry = self.bad = 0
         self.master_peak = (0., 0.)
@@ -43,6 +45,7 @@ class Player:
         self.loop_intro: np.ndarray | None = None
         self.loop_intro_pos: int | None = None
         self.ticks: list[tuple[int, np.ndarray]] = []  # clicks mixed live: (output sample, mono hit)
+        self.single_lap = False
         self.laps = 0  # times the loop came round
         self.low_latency = False
         self.frames_played = 0
@@ -180,7 +183,15 @@ class Player:
             lo, hi = max(a, off), min(b, off + len(st))
             if lo >= hi:
                 continue
-            if solo:
+            if not original and (eq := self.eq.get(k)) and (k in solo if solo else g):
+                raw = st[lo-off:hi-off]
+                coloured = filtered(st, self.sr, eq, lo-off, hi-off)
+                gain = balanced(g or 1., pans.get(k), x.shape[1])
+                if solo:
+                    x[lo-a:hi-a] += gain * coloured
+                else:
+                    x[lo-a:hi-a] += gain * coloured - raw
+            elif solo:
                 if k in solo:
                     x[lo - a : hi - a] += balanced(g or 1., pans.get(k), x.shape[1]) * st[lo - off : hi - off]
             elif g != 1.0 or pans.get(k):
@@ -195,7 +206,9 @@ class Player:
             lo, hi = max(a, off), min(b, off + len(st))
             if gain and lo < hi:
                 gain = balanced(gain, pans.get('guitar'), x.shape[1])
-                x[lo - a:hi - a] -= gain * st[lo - off:hi - off]
+                eq = self.eq.get("guitar")
+                segment = filtered(st, self.sr, eq, lo-off, hi-off) if eq else st[lo-off:hi-off]
+                x[lo - a:hi - a] -= gain * segment
         bus, off = stems.get("click", (None, 0))
         if ticks or isinstance(bus, rd.ClickBus):
             gain = self._click_gain(solo, x.shape[1])
@@ -274,6 +287,8 @@ class Player:
                 pos, ticks = loop[0], []
                 cursor = 0 if intro is not None else None
                 wraps += 1
+                if self.single_lap:
+                    pos, cursor, done = b, None, True
             elif b >= len(base):
                 done = True
         x = out[:n]

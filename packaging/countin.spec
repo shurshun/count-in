@@ -52,7 +52,8 @@ if sys.platform == "darwin":
     app = BUNDLE(coll, name="Count-In.app", bundle_identifier="local.countin.dev" if is_dev else "local.countin",
                  icon=str(icons / "light" / "macos" / "Count-In.icns"),
                  # The CLI is the last EXE, so PyInstaller would mark the bundle background-only.
-                 info_plist={"NSHighResolutionCapable": True, "LSBackgroundOnly": False, "LSMinimumSystemVersion": "14.0",
+                 info_plist={"NSMicrophoneUsageDescription": "Record your guitar when you start a take.",
+                             "NSHighResolutionCapable": True, "LSBackgroundOnly": False, "LSMinimumSystemVersion": "14.0",
                              "CFBundleName": "Count-In Dev" if is_dev else "Count-In",
                              "CFBundleDisplayName": "Count-In Dev" if is_dev else "Count-In",
                              "CFBundleShortVersionString": re.match(r"[\d.]*\d", version).group(),  # 0.10.0rc1 -> 0.10.0

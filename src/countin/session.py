@@ -87,11 +87,14 @@ class Settings:
     fill_bars: int | None = None  # None keeps individual count-in flags from older songs.
 
     pans: dict[str, int] = field(default_factory=dict)
+    eq: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    train_step: int = 5
+    train_limit: int = 100
     click_bus_db: float = 0.
     click_pan: int = 0
 
 
 def preview_settings(s: Settings) -> Settings:
     """Remove export settings and live mixer controls from the playback render identity."""
-    return replace(s, levels={}, pans={}, click_bus_db=0., click_pan=0, threshold=0., fmt=None, out_root=None, group=None,
+    return replace(s, levels={}, pans={}, eq={}, click_bus_db=0., click_pan=0, threshold=0., fmt=None, out_root=None, group=None,
                    pre_roll="keep", split=False, normalize=False, suppress_lead=False)

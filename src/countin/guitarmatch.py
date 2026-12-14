@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QThreadPool
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QComboBox, QLineEdit, QFormLayout, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .core import eqmatch as eq
@@ -194,6 +194,8 @@ class GuitarMatchDialog(QDialog):
         ctl.addStretch()
         v.addLayout(ctl)
 
+        self.graphic_b = QPushButton(_("Место в миксе · EQ 5–8 полос…"), clicked=self._graphic)
+        ctl.addWidget(self.graphic_b)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([_("Тип"), _("Частота"), _("Усиление"), _("Q"), _("Ширина")])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -264,9 +266,30 @@ class GuitarMatchDialog(QDialog):
         self.note.setText(_("Не получилось: {e}", e=msg))
         self._enable()
 
+    def _graphic(self):
+        if self.job:
+            return
+        self.player.stop()
+        span = self.window_.wave.sel if self.window_.current is self.track else None
+        start, stop = (round(x * self.sr) for x in span) if span else (0, len(self.guitar))
+        if self.aligned is not None:
+            start, stop = max(start, self.take_start), min(stop, self.take_stop)
+            if stop <= start:
+                self.note.setText(_("Дубль не пересекается с выделением."))
+                return
+        signals = (self.guitar, self.backing, self.aligned)
+        self._start(_spectra, signals, start, stop, self.sr, done=self._graphic_ready)
+
+    def _graphic_ready(self, levels):
+        self.job = None
+        self._enable()
+        self.note.clear()
+        graphic_dialog(self, levels, self.sr)
+
     def _loaded(self, res):
         self.job = None
         self.take, self.aligned, d, *self.levels = res
+        self.take_start, self.take_stop = max(0, d), d+len(self.take)
         self.rendered = None
         self.file_l.setText(_("{name} · сдвиг относительно песни {s:+.2f} с", name=self.path.name, s=d / self.sr))
         self._refit()
@@ -401,6 +424,7 @@ class GuitarMatchDialog(QDialog):
 
     def _enable(self):
         busy = self.job is not None
+        self.graphic_b.setEnabled(not busy)
         ready = self.result is not None and not busy
         for w in (self.play_b, self.copy_b, self.save_b, self.add_b, self.count, self.cap):
             w.setEnabled(ready or (w is self.play_b and self.player.stream is not None))
@@ -411,3 +435,93 @@ class GuitarMatchDialog(QDialog):
         if self.job:
             self.job.cancelled.set()
         super().closeEvent(e)
+
+
+def _spectra(job, signals, start, stop, sr):
+    levels = []
+    for x in signals:
+        job.report(_("Сравниваю с гитарой из песни"))
+        levels.append(eq.bands(eq.mono(x[start:stop]), sr) if x is not None else None)
+    return levels
+
+
+def pedal_levels(job, track, pcm, guitar, sr, a, b):
+    return _spectra(job, (guitar[a:b], pcm[a:b]-guitar[a:b], None), 0, b-a, sr)
+
+
+def graphic_dialog(parent, levels, sr):
+    ref, backing, take = levels
+    from .studio import panel, fader
+    dialog, layout = panel(parent, _("Гитара в миксе"), 655)
+    text = (_("По оригинальной гитаре и минусовке. Без вашего дубля это ориентир для проверки на слух.")
+            if take is None else _("Сравниваем ваш дубль с оригиналом с учётом частот минусовки."))
+    layout.addWidget(QLabel(text, wordWrap=True))
+    form = QFormLayout()
+    layout.addLayout(form)
+    size = QComboBox()
+    size.addItems(["5", "6", "7", "8"])
+    if hasattr(parent, "count"):
+        size.setCurrentText(str(max(5, parent.count.value())))
+    field = QLineEdit()
+    form.addRow(_("Полос"), size)
+    form.addRow(_("Частоты педали, Гц"), field)
+    bands = QHBoxLayout()
+    layout.addLayout(bands)
+    sliders = []
+    for i in range(8):
+        column = QWidget()
+        box = QHBoxLayout(column)
+        box.setContentsMargins(0,0,0,0)
+        column.setMinimumHeight(210)
+        slider, label = fader(box, "", -12, 12, 2)
+        slider.setAttribute(Qt.WA_TransparentForMouseEvents)
+        slider.setFocusPolicy(Qt.NoFocus)
+        bands.addWidget(column)
+        sliders.append((column,slider,label))
+    layout.addSpacing(10)
+    output = []
+    tip = QLabel(wordWrap=True)
+    layout.addWidget(tip)
+    copy = QPushButton(_("Копировать настройки"))
+    layout.addWidget(copy)
+
+    def update():
+        output.clear()
+        for column, slider, label in sliders:
+            column.hide()
+        copy.setEnabled(False)
+        try:
+            freqs = list(map(float, field.text().replace(",", " ").split()))
+            if len(freqs) != int(size.currentText()):
+                raise ValueError
+            result = eq.graphic(take, ref, backing, sr, freqs, 2 if take is None else 6)
+        except ValueError:
+            tip.setText(_("Проверьте частоты по возрастанию и выберите фрагмент, где слышна гитара."))
+            return
+        db = _("дБ")
+        for i, m in enumerate(result.moves):
+            margin = np.interp(m.freq, eq.CENTERS, ref - backing)
+            margin_label = f"{margin:+.1f} {db}" if backing.max() >= -75 else "—"
+            column,slider,label = sliders[i]
+            label.setText(f"{m.freq:g} Hz")
+            slider.setAccessibleName(label.text())
+            slider.setValue(round(m.gain_db*2))
+            column.setToolTip(_("Гитара − фон")+" · "+margin_label)
+            column.show()
+            output.append(f"{m.freq:g} Hz  {m.gain_db:+.1f} {db}")
+        strongest = sorted((m for m in result.moves if m.gain_db), key=lambda m: -abs(m.gain_db))[:2]
+        hint = (_("Начните с этих полос") + " · " + "   /   ".join(
+            f"{m.freq:g} Hz  {m.gain_db:+.1f} {db}" for m in strongest)
+            if strongest else _("Начните с ровного эквалайзера."))
+        tip.setText(hint + "\n" + _("Плюс — прибавьте полосу, минус — убавьте. Частоты можно изменить под свою педаль. Сравните при одинаковой громкости."))
+        copy.setEnabled(True)
+
+    def preset():
+        field.setText(" ".join(map(str, eq.GRAPHIC[int(size.currentText())])))
+
+    field.textChanged.connect(update)
+    size.currentIndexChanged.connect(preset)
+    copy.setObjectName("go")
+    copy.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join(output)))
+    preset()
+    dialog.exec()

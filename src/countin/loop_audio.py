@@ -12,8 +12,8 @@ def audible_edits(t: Track, s: Settings) -> tuple[timeline.Edit, ...]:
     if s.training:
         start, end, steps = s.training
         for a, b, rate in timeline.Timeline(t.duration, s.speed, edits).slices(start, end):
-            if rate < 1:
-                edits = timeline.with_edit(edits, a, b, min(1., rate + steps * .05))
+            if rate < s.train_limit / 100:
+                edits = timeline.with_edit(edits, a, b, min(s.train_limit / 100, rate + steps * s.train_step / 100))
     return edits
 
 
