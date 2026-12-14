@@ -147,16 +147,21 @@ def equalizer(w):
     row(layout, QLabel(_("Пресет")), presets, None, QLabel("±12 dB", objectName="secondary"))
     presets_db = [(0,0,0),(-5,0,0),(0,1,3),(0,-3,0),(0,0,-4)]
     bypassed = set()
+    loading = False
 
     def select(i):
+        nonlocal loading
+        loading = True
         name = names[i]
         for slider, gain in zip(values, eq.get(name, (0,0,0))):
-            with QSignalBlocker(slider):
-                slider.setValue(gain)
+            slider.setValue(gain)
+        loading = False
         presets.setCurrentIndex(0)
         enabled.setChecked(name not in bypassed)
 
     def edit():
+        if loading:
+            return
         eq[names[tabs.checkedId()]] = tuple(x.value() for x in values)
         presets.setCurrentIndex(0)
 
@@ -184,7 +189,7 @@ def equalizer(w):
         for gains in w.player.eq.values():
             tone.kernel(w.sr, gains)
         w._song_changed()
-        if w.player.eq and w._full_stems() is None:
+        if w.player.eq and not w._activate_mix() and w._full_stems() is None:
             w._request_parts()
 
 
