@@ -138,7 +138,6 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
 
 def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypatch):
     from PySide6.QtCore import QEvent, QSettings
-    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QPushButton
     import soundfile as sf
 
@@ -175,10 +174,9 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
         window.resize(1250, 850)
         window.show()
         window.open_files([path])
-        for _ in range(300):
-            if window.pcm is not None or window.current.error:
-                break
-            QTest.qWait(10)
+        # Wait for the worker, then deliver its queued result to the GUI.
+        assert window.analysis_pool.waitForDone(15_000), "analysis timed out"
+        app.processEvents()
         assert window.pcm is not None, window.current.error
         return window
 
