@@ -29,7 +29,7 @@
   .guide figure { margin: 18px 0 0; }
   .guide figure img { display: block; max-width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border);
                       box-shadow: var(--shadow); background: var(--card); }
-  .guide figure.small img { max-width: 360px; }
+  .guide figure.small img { max-width: min(100%, 360px); }
   .guide figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
 </style>
 </head>
@@ -47,7 +47,7 @@
 <main class="guide">
   <h1>{{heading}}</h1>
   <p class="lead">{{lead}}</p>
-  <figure><img src="/guide/img/window{{sfx}}.png" alt="{{window_alt}}" width="1329" height="908"></figure>
+  <figure><img src="/guide/img/window{{sfx}}.png" alt="{{window_alt}}" width="2460" height="1840"></figure>
   <ul class="toc">
 {{toc}}
   </ul>
