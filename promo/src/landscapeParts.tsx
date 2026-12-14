@@ -2,7 +2,7 @@ import React from "react";
 import { AbsoluteFill, Easing, Img, interpolate, staticFile } from "remotion";
 import { C, EndCard, FONT, ONE, Soundtrack, T, clamp, f } from "./shared";
 import { Intro } from "./intro";
-import { FOCUS } from "./zoom";
+import { useFocusPoints } from "./zoom";
 import { Flash, Footer, Header, useLine } from "./verticalParts";
 
 // Parts of the 16:9 site video: the frame (intro, scene, end card), the focus point, the ring, the lens image.
@@ -12,7 +12,8 @@ export const useFocus = () => {
   const l = useLine();
   const { frame, at, i } = l;
   const p = interpolate(frame, [f(at[i]), f(at[i]) + 14], [0, 1], { ...clamp, easing: Easing.bezier(0.2, 0.8, 0.2, 1) });
-  const prev = FOCUS[Math.max(0, i - 1)], cur = FOCUS[i];
+  const points = useFocusPoints();
+  const prev = points[Math.max(0, i - 1)], cur = points[i];
   const mix = (k: number) => prev[k] + (cur[k] - prev[k]) * p;
   const [l0, r0] = l.line.text.split(l.line.accent!).map((t) => t.trim());
   return { ...l, fx: mix(0), fy: mix(1), z: mix(2), show: (prev[2] > 1 ? 1 : 0) * (1 - p) + (cur[2] > 1 ? 1 : 0) * p,
