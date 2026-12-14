@@ -369,6 +369,13 @@ def test_mixer_strips_follow_the_audio_mix(wave_window):
 
 
 def test_gain_edit_is_inline_and_preserves_selection(wave_window, qt_app):
+    if wave_window.testAttribute(Qt.WA_DontShowOnScreen):
+        # Focus transfer needs a real active window, independent of its size.
+        wave_window.hide()
+        wave_window.setAttribute(Qt.WA_DontShowOnScreen, False)
+        wave_window.show()
+        wave_window.activateWindow()
+        assert QTest.qWaitForWindowActive(wave_window)
     w = wave_window
     w.wave.sel = 2., 6.
     w._span_selected(False)
