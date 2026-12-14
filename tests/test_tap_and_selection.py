@@ -465,7 +465,7 @@ def test_click_strip_routes_all_lanes_without_separation(wave_window):
     p = w.player
     sr = 44100
     song = np.full((sr, 2), .05, np.float32)
-    clicks = [gui.rd.Click(i / 4, True, lane=lane) for i, lane in enumerate(("count", "click", "fill"))]
+    clicks = [gui.rd.Click(i / 4, True, lane=lane) for i, lane in enumerate(("count", "metronome", "pause"))]
     base, bus, *_ = gui.rd.preview_mix(song, sr, clicks)
     p.src = base, {"click": (bus, 0)}
     p.loop_intro = np.full(24, .2, np.float32)

@@ -58,3 +58,18 @@ def test_continuous_playback_matches_uninterrupted_render(tmp_path, monkeypatch,
     assert not run(replace(settings, speed=1.), prefix_at=0.)[-1].prefix
     monkeypatch.setattr(render, "stretch_many", lambda *_a, **_kw: pytest.fail("recomputed cached mix"))
     assert not run(settings, prefix_at=0.)[-1].prefix
+
+
+def test_prefix_matches_render_range_when_duration_rounds_down(tmp_path, monkeypatch):
+    sr, frames = 44100, 1454384
+    duration = frames / sr
+    assert int(duration * sr) == frames - 1
+    monkeypatch.setattr(render, "_dsp_budget", lambda *_: (2, 512 << 20))
+    assert preview._prefix_frames(frames, sr, .85, 0., 2, 1)
+    song = gui.Track(tmp_path / "song.wav", duration=duration, bpm=120., t0=0.)
+    settings = gui.Settings("even", 1, "4/4", None, 0., speed=.85, fill=False)
+    job = Job(None, work=AudioWork())
+    with job.local_work("test"):
+        *_, state = preview.preview_job(job, song, settings, np.zeros((frames, 2), np.float32),
+                                        sr, None, False, prefix_at=0.)
+    assert not state.prefix and state.input_span == (0, frames - 1)

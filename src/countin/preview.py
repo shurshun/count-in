@@ -190,7 +190,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     if (prefix_at is not None and stretch and not (clock or bounded or separate or i0)
             and track.extra is None and full_audio is None and prepared_lead is None
             and (not mix_cache or names)):
-        prefix = _prefix_frames(len(pcm), sr, s.speed, prefix_at, pcm.shape[1], 1 + len(names))
+        prefix = _prefix_frames(i1 - i0, sr, s.speed, prefix_at, pcm.shape[1], 1 + len(names))
         if prefix:
             i1 = prefix
             end = prefix / sr
