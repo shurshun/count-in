@@ -26,6 +26,22 @@ def combined(backing, take, db):
     return np.clip(backing[:len(take)] + take[:,None] * 10**(db/20), -1, 1)
 
 
+def save_take(folder, capture, sr, length):
+    folder.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=folder, suffix=".part", prefix="take-", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        audio = aligned(capture.input[:capture.pos], capture.delay or 0, length)
+        sf.write(tmp, audio, sr, format="WAV", subtype="FLOAT")
+        if sf.info(tmp).frames != length:
+            raise OSError(_("Не удалось сохранить дубль"))
+        path = tmp.with_suffix(".wav")
+        tmp.replace(path)
+        return path
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class Capture:
     def __init__(self, backing, sr, trim, volume):
         self.backing, self.sr = backing, sr
@@ -60,7 +76,7 @@ def record_dialog(w):
         return
     folder = songs.folder().parent/"takes"/track.key/f"{sr}-{a}-{b}"
     from .studio import panel, meter, row as add_row, clock
-    from PySide6.QtWidgets import QListWidget, QListWidgetItem
+    from PySide6.QtWidgets import QListWidget, QListWidgetItem, QMessageBox
     from PySide6.QtCore import Qt
     dialog, layout = panel(w, _("Запись дублей"), 625)
     layout.addWidget(QLabel(_("Исходный темп и тон · {a:.1f}–{b:.1f} с. Используйте наушники. Дубли остаются на этом компьютере.",a=a/sr,b=b/sr),wordWrap=True))
@@ -126,6 +142,9 @@ def record_dialog(w):
             player.sr = sr
             player.eq, player.gains, player.pans = w.player.eq, w.player.gains, w.player.pans
             player.solo = w.player.solo.copy()
+            if w.player.suppress_lead and w.lead_estimate and w.lead_estimate[0] is st.get("guitar"):
+                player.suppress_lead = True
+                player.lead = (w.lead_estimate[1], 0, st["guitar"])
             backing = player._mix_segment(w.pcm, source, a, b, [], False)
         return backing
 
@@ -150,19 +169,21 @@ def record_dialog(w):
         idle()
         if capture is None:
             return
-        c, capture = capture, None
-        n = min(len(c.backing), c.pos - max(0,c.delay or 0))
-        if n <= 0:
-            return
-        try:
-            folder.mkdir(parents=True,exist_ok=True)
-            with NamedTemporaryFile(dir=folder,suffix=".wav",prefix="take-",delete=False) as f:
-                path = Path(f.name)
-            sf.write(path, aligned(c.input[:c.pos],c.delay or 0,n),sr,subtype="FLOAT")
+        n = min(len(capture.backing), capture.pos - max(0, capture.delay or 0))
+        while n > 0:
+            try:
+                path = save_take(folder, capture, sr, n)
+            except (OSError, RuntimeError) as exc:
+                choice = QMessageBox.critical(
+                    dialog if dialog.isVisible() else w, _("Не удалось сохранить дубль"), str(exc),
+                    QMessageBox.Retry | QMessageBox.Discard, QMessageBox.Retry)
+                if choice == QMessageBox.Discard:
+                    break
+                continue
             append_take(path)
-            status.setText(_("Есть пропуски звука. Проверьте дубль.") if c.overrun else str(path.name))
-        except (OSError, RuntimeError) as exc:
-            status.setText(str(exc))
+            status.setText(_("Есть пропуски звука. Проверьте дубль.") if capture.overrun else str(path.name))
+            break
+        capture = None
 
     def tick():
         if stream is not None and not stream.active:
@@ -205,7 +226,7 @@ def record_dialog(w):
             take, rate = sf.read(takes.currentItem().data(Qt.UserRole), dtype="float32")
             if rate != sr or take.ndim != 1 or len(take)>b-a:
                 raise ValueError(_("Проверьте файл дубля"))
-            audio = combined(prepare(),take,volume.value()) if mix else take[:,None]
+            audio = combined(prepare(),take,volume.value()) if mix else np.clip(take[:,None] * 10**(volume.value()/20), -1, 1)
             if save:
                 name, _filter = QFileDialog.getSaveFileName(dialog,"WAV",track.path.stem+"-take.wav","WAV (*.wav)")
                 if name:

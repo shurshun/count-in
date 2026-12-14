@@ -5583,6 +5583,8 @@ class Window(QMainWindow):
             self._refresh()
             self._restart_preview()
         else:
+            if self.loop_on and self.play_start is not None and self.train_rest:
+                self._apply_loop()
             self._sync_trainer()
 
     def _routine_step(self):
@@ -6540,6 +6542,7 @@ class Window(QMainWindow):
             self.pans[name].setValue(0)
             slider.setValue(MUTE if target == name else 0)
         self._sync_channels()
+        self._song_changed()
 
     def _active_pans(self):
         stereo = self.pcm is not None and self.pcm.shape[1] == 2

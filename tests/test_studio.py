@@ -73,6 +73,24 @@ def test_recording_duplex_alignment():
     assert aligned(y,-1,80)[1]==y[0]
 
 
+def test_retry_take_after_failed_save(tmp_path):
+    import soundfile as sf
+    from countin.takes import save_take
+
+    capture = Capture(np.zeros((8, 2), np.float32), 44100, 0, 1)
+    capture.pos, capture.delay = 10, 2
+    capture.input[3] = .75
+    folder = tmp_path / "takes"
+    folder.touch()
+    with pytest.raises(OSError):
+        save_take(folder, capture, 44100, 8)
+    folder.unlink()
+    path = save_take(folder, capture, 44100, 8)
+    data, rate = sf.read(path)
+    assert rate == 44100 and list(folder.iterdir()) == [path]
+    np.testing.assert_array_equal(data, capture.input[2:10])
+
+
 def test_silent_backing_and_exact_loop_end():
     ref = np.zeros_like(eqmatch.CENTERS)
     with pytest.raises(ValueError):

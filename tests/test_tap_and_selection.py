@@ -1149,7 +1149,10 @@ def test_practice_eq_keeps_edits_between_channels_and_cancels(wave_window, monke
     trainer = next(a for a in w.findChildren(QAction) if a.text() == gui._("Настроить тренажёр…"))
     assert trainer.menuRole() == QAction.NoRole
 
+    readings = []
+
     def adjust(accept):
+        from PySide6.QtWidgets import QLabel
         d = QApplication.activeModalWidget()
         try:
             group = d.findChild(QButtonGroup)
@@ -1158,6 +1161,7 @@ def test_practice_eq_keeps_edits_between_channels_and_cancels(wave_window, monke
             group.button(1).click()
             sliders[2].setValue(-4)
             group.button(0).click()
+            readings.append([label.text() for label in d.findChildren(QLabel, "reading")])
         finally:
             d.accept() if accept else d.reject()
 
@@ -1167,6 +1171,7 @@ def test_practice_eq_keeps_edits_between_channels_and_cancels(wave_window, monke
     QTimer.singleShot(15, lambda: adjust(True))
     studio.equalizer(w)
     assert w.player.eq == {"guitar": (3,0,0), "vocals": (0,0,-4)}
+    assert readings == [["+3", "0", "0"]] * 2
 
 
 def test_practice_selection_toolbar_tracks_wave(wave_window):

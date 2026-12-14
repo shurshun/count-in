@@ -9,6 +9,7 @@ LANGUAGES = {"system": "Как в системе", "en": "English", "ru": "Ру�
 _lang = "ru"
 
 EN = {
+    "Не удалось сохранить дубль": "Could not save the take",
     "CPU · 100% на одно ядро": "CPU · 100% per core",
     "Библиотека": "Library",
     "Вернуть": "Redo",
@@ -949,7 +950,7 @@ EN = {
     "Щёлкните по названию части на мини-волне, чтобы перейти к её началу. Клавиши 1–9 переходят к первым девяти меткам.": "Click a section name in the overview to jump to its start. Keys 1–9 jump to the first nine markers.",
     "Правый щелчок по названию метки на линейке переименовывает или убирает её.": "A right-click on a marker's name on the ruler renames or removes it.",
     "В мультитреке метки попадают в темповую карту tempo.mid, и DAW показывает их на своей линейке.": "In a multitrack the markers go into the tempo map tempo.mid, and the DAW shows them on its ruler.",
-    "Ползунки микшера меняют громкость инструментов до +6 дБ. Кнопка M выключает дорожку и возвращает её прежний уровень при повторном нажатии.": "Mixer sliders boost instruments by up to 6 dB. Press M to mute a track and press again to restore its previous level.",
+    "Ползунки микшера меняют громкость инструментов до +6 дБ. Кнопка M выключает дорожку и возвращает её прежний уровень при повторном нажатии.": "Mixer sliders boost instruments by up to 6 dB. Click a track’s M button to mute it and click again to restore its previous level.",
     "Откройте «Репетиция → Эквалайзер дорожек…» для настройки низких, средних и высоких частот. В «Репетиция → Варианты микса…» сохраните настройки под именем, чтобы вернуться к ним позже.": "Open Practice → Track EQ to adjust bass, mids and treble. Use Practice → Mix snapshots to save a named mix for later.",
     "Кнопка S оставляет в прослушивании только свою дорожку. Соло можно включить у нескольких дорожек сразу. На сохранённый файл оно не влияет.": "The S button plays only its own part. Several parts can be soloed at once. Solo does not change the saved file.",
     "Память песни и отмена": "Song memory and undo",
