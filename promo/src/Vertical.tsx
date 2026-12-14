@@ -1,6 +1,6 @@
 import { AbsoluteFill, Easing, Img, interpolate, staticFile } from "remotion";
 import { C, EndCard, FONT, ONE, Soundtrack, T, clamp, f } from "./shared";
-import { FOCUS } from "./zoom";
+import { useFocusPoints } from "./zoom";
 import { LangContext, type Lang } from "./text";
 import { Intro } from "./intro";
 import { Flash, Footer, Header, pop, useBeat, useLine } from "./verticalParts";
@@ -19,7 +19,8 @@ const VerticalScene = () => {
   const winH = (WIN * H) / W;
 
   const p = interpolate(frame, [f(at[i]), f(at[i]) + 14], [0, 1], { ...clamp, easing: Easing.bezier(0.2, 0.8, 0.2, 1) });
-  const prev = FOCUS[Math.max(0, i - 1)], cur = FOCUS[i];
+  const points = useFocusPoints();
+  const prev = points[Math.max(0, i - 1)], cur = points[i];
   const mix = (k: number) => prev[k] + (cur[k] - prev[k]) * p;
   const [fx, fy, z] = [mix(0), mix(1), mix(2)];
 
