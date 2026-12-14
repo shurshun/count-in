@@ -5,6 +5,7 @@ import numpy as np
 from dataclasses import dataclass, replace
 from .core import playback_cache, render as rd, timeline
 from .i18n import _
+from .diagnostics import metrics
 from .jobs import Job
 from .loop_audio import audible_edits, clicks_for, edited_clicks
 from .separation import _covers, _stems
@@ -178,6 +179,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     memo = loops.get(full_key, audio_memo.get("audio"))
     if memo is not None and memo[0] == full_key:
         full_audio = memo[1:3]
+        metrics.record("audio-ram-hit")
     if stretch and full_audio is None and track.key and track.extra is None and not separate:
         disk = playback_cache.entry(track.key, (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names),
                                     cached if names else None, audio_memo, job.check_cancel)
@@ -185,6 +187,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
                   if clock else round((i1 - i0) / s.speed))
         if audio_memo.get("miss") != disk:
             full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
+            metrics.record("audio-disk-hit" if full_audio is not None else "audio-disk-miss")
             audio_memo["miss"] = disk if full_audio is None else None
     prefix = None
     if (prefix_at is not None and stretch and not (clock or bounded or separate or i0)
@@ -336,7 +339,9 @@ def _render_to_cache(job, path, length, song, parts, clock, sr, start, end, sett
         residual = song.copy() if parts else song
         for stem in parts.values():
             job.check_cancel()
-            residual -= stem
+            for offset in range(0, len(song), 262144):
+                job.check_cancel()
+                residual[offset:offset+262144] -= stem[offset:offset+262144]
         # Keep the same subtraction and addition order as the serial renderer.
         # Parallelise independent signals only when both fit in the DSP budget.
         workers, budget = rd._dsp_budget(True, False)

@@ -1038,3 +1038,270 @@ def test_practice_editor_and_rehearsal(wave_window, tmp_path, monkeypatch, qt_ap
     assert w.wave.playhead_layer.bar_rect.isEmpty()
     w._practice_clear()
     assert not w.player.pans and not w.player.original
+
+
+def test_chord_switch_follows_view_menu_and_cancels_analysis(wave_window, qt_app):
+    w = wave_window
+    w.conserve_resources = False
+    action = w.views["chords"]
+    dialog = gui.PrefsDialog(w)
+    try:
+        dialog.menu.button(1).click()
+        dialog.show()
+        qt_app.processEvents()
+        switch = dialog.show_chords
+        assert switch.isVisible() and not switch.isChecked()
+        QTest.mouseClick(switch, Qt.LeftButton)
+        assert action.isChecked() and not w.wave.chords.isHidden()
+        task = w.practice_task
+        assert task is not None and task.args[0] == "chords"
+        QTest.mouseClick(switch, Qt.LeftButton)
+        assert not action.isChecked() and w.wave.chords.isHidden()
+        assert task.cancelled.is_set() and w.practice_task is None
+        assert QSettings().value("view/chords", type=bool) is False
+        action.trigger()
+        assert switch.isChecked() and not w.wave.chords.isHidden()
+        assert QSettings().value("view/chords", type=bool) is True
+        action.trigger()
+        assert not switch.isChecked() and w.wave.chords.isHidden()
+    finally:
+        dialog.close()
+        dialog.pool.waitForDone()
+        dialog.deleteLater()
+
+
+def test_practice_menu_and_song_settings(wave_window, tmp_path, monkeypatch):
+    from countin import studio
+    w = wave_window
+    w.current.key = "studio"
+    w.current.stem_cache_key = "local-key"
+    studio.history(w)
+    assert studio.stored("library", {})[str(w.current.path)]["stems"] == ["local-key"]
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    w._set_speed(135)
+    w.player.eq = {"guitar":(-3,2,1)}
+    w.train_step, w.train_limit, w.train_laps, w.train_rest = 3,130,5,2
+    w._save_song()
+    w.player.eq = {}
+    w.train_limit = 100
+    w._restore_song(w.current)
+    assert w.settings().speed == 1.35
+    assert w.settings().eq == {"guitar":(-3,2,1)}
+    assert (w.train_step,w.train_limit,w.train_laps,w.train_rest)==(3,130,5,2)
+    for fn in (studio.trainer, studio.equalizer, studio.routine, studio.library, studio.setlists, studio.journal):
+        QTimer.singleShot(5, lambda: QApplication.activeModalWidget().reject())
+        fn(w)
+
+
+def test_group_tap_uses_highlighted_sections(wave_window,monkeypatch):
+    w = wave_window
+    w.current.sections = [tempo.Section(at,120.,"4/4",at) for at in (0,10,20,30)]
+    w.tempo_span = (0,10)
+    w.lane.selection = {1,2}
+    spans=[]
+    monkeypatch.setattr(w, "_tap_span", lambda t,span: spans.append(span))
+    w._tap()
+    assert spans==[(10,30)]
+    w.lane.selection = {0,2}
+    w._tap()
+    assert len(spans)==1
+    w.wave.sel = (4,6)
+    w._tap()
+    assert spans[-1]==(4,6)
+
+
+def test_controls_and_studio_dialogs(wave_window, tmp_path, monkeypatch, qt_app):
+    from countin import studio, controls
+    w = wave_window
+    w.current.key = "studio-controls"
+    monkeypatch.setattr(songs, "folder",lambda:tmp_path)
+    assert controls.pedal([0x91, 12, 67]) == (("Note",12),True)
+    assert controls.pedal([0x91, 12, 0]) == (("Note",12),False)
+    assert controls.pedal([0xb0, 25, 127]) == (("CC",25),True)
+    assert controls.pedal([0xb0, 25, 0]) == (("CC",25),False)
+    w.controls.apply({"slower":["Ctrl+Alt+8","CC",42]})
+    w.controls.trigger("slower")
+    assert w.speed==99
+    controls.mini(w)
+    qt_app.processEvents()
+    assert w.mini_player.isVisible()
+    w.mini_player.close()
+    w.parts["guitar"].setValue(-6)
+    mix = studio.snapshot(w)
+    w.parts["guitar"].setValue(-2)
+    monkeypatch.setattr(w, "_request_parts",lambda: None)
+    studio.apply_mix(w, mix)
+    assert w.parts["guitar"].value()==-6
+    for fn in (lambda: studio.mixes(w), lambda: studio.changes(w)):
+        QTimer.singleShot(10, lambda: QApplication.activeModalWidget().reject())
+        fn()
+
+
+def test_practice_eq_keeps_edits_between_channels_and_cancels(wave_window, monkeypatch):
+    from PySide6.QtWidgets import QButtonGroup, QSlider
+    from countin import studio
+
+    w = wave_window
+    w.sr = 44100
+    monkeypatch.setattr(w, "_request_parts", lambda: None)
+    assert "tuning" not in w.views
+    from PySide6.QtGui import QAction
+    trainer = next(a for a in w.findChildren(QAction) if a.text() == gui._("Настроить тренажёр…"))
+    assert trainer.menuRole() == QAction.NoRole
+
+    def adjust(accept):
+        d = QApplication.activeModalWidget()
+        try:
+            group = d.findChild(QButtonGroup)
+            sliders = d.findChildren(QSlider)
+            sliders[0].setValue(3)
+            group.button(1).click()
+            sliders[2].setValue(-4)
+            group.button(0).click()
+        finally:
+            d.accept() if accept else d.reject()
+
+    QTimer.singleShot(15, lambda: adjust(False))
+    studio.equalizer(w)
+    assert w.player.eq == {}
+    QTimer.singleShot(15, lambda: adjust(True))
+    studio.equalizer(w)
+    assert w.player.eq == {"guitar": (3,0,0), "vocals": (0,0,-4)}
+
+
+def test_practice_selection_toolbar_tracks_wave(wave_window):
+    from PySide6.QtWidgets import QPushButton
+
+    w = wave_window
+    w.resize(1280,720)
+    QTest.qWait(100)
+    w.wave.sel = 2., 6.
+    w._span_selected(False)
+    assert w.quick_actions.isVisible()
+    assert w.wave.rect().contains(w.quick_actions.geometry())
+    clear = next(b for b in w.quick_actions.findChildren(QPushButton) if b.text() == "×")
+    clear.click()
+    assert w.wave.sel is None and w.quick_actions.isHidden()
+
+
+def test_routine_restore(wave_window,monkeypatch,tmp_path):
+    w = wave_window
+    monkeypatch.setattr(songs,"folder",lambda:tmp_path)
+    w.current.key = "routine"
+    w.loop,w.loop_rate,w.loop_on = (0.,4.), .9, False
+    before = w._edit_state()
+    w.routine_saved = (*w._stored_loop(),False)
+    w.routine = [(10.,13.,75),(10.,13.,80)]
+    def play(*args,**kwargs):
+        w.want_play = True
+    monkeypatch.setattr(w,"_play_at",play)
+    w._routine_step()
+    assert w.loop == (10.,13.) and w.loop_rate == .75
+    assert w._edit_state() == before
+    w._save_song()
+    w._stop()
+    assert w.loop == (0.,4.) and w.loop_rate == .9 and not w.loop_on
+    assert not w.routine and not w.routine_saved
+    w._restore_song(w.current)
+    assert w.loop == (0.,4.)
+
+
+def test_trainer_button_configures_starts_edits_and_stops(wave_window, qt_app, monkeypatch):
+    from PySide6.QtWidgets import QSpinBox, QPushButton
+    w = wave_window
+    starts = []
+    monkeypatch.setattr(w, "_play_at", lambda start, preroll: starts.append((start, preroll)))
+    monkeypatch.setattr(w, "_restart_preview", lambda: None)
+    dialogs = []
+
+    def click(command, speed=None):
+        def respond():
+            d = qt_app.activeModalWidget()
+            if d is None:
+                return
+            fields = d.findChildren(QSpinBox)
+            dialogs.append((d.windowTitle(), fields[0].value()))
+            if speed is not None:
+                fields[0].setValue(speed)
+            button = next((b for b in d.findChildren(QPushButton) if b.text() == gui._(command)), None)
+            if button:
+                button.click()
+            else:
+                d.reject()
+
+        before = len(dialogs)
+        QTimer.singleShot(0, respond)
+        QTest.mouseClick(w.trainer_b, Qt.LeftButton)
+        assert len(dialogs) == before + 1 and dialogs[-1][0] == gui._("Тренажёр скорости")
+
+    click("Отмена")
+    assert not w.trainer_b.isChecked() and not starts and w.loop is None
+    w.loop, w.loop_rate = (1., 4.), .7
+    click("Отмена")
+    assert dialogs[-1][1] == 70
+    w.wave.sel = (5., 9.)
+    click("Начать", 85)
+    assert dialogs[-1][1] == 100
+    assert w.loop == (5., 9.) and w.loop_on and starts == [(5., True)]
+    assert w.trainer_a.isChecked() and w.trainer_b.isChecked()
+    assert w.trainer_b.text() == "85 → 100%"
+    w._advance_trainer()
+    assert w.trainer_b.text() == "90 → 100%"
+    click("Отмена")
+    assert w.trainer_b.isChecked() and w.trainer_steps == 1 and len(starts) == 1
+    click("Применить", 80)
+    assert w.loop_rate == .8 and len(starts) == 2 and w.trainer_steps == 0
+    click("Остановить тренировку")
+    assert not w.trainer_a.isChecked() and not w.trainer_b.isChecked() and not w.loop_on
+    assert w.loop == (5., 9.) and w.trainer_b.text() == gui._("Тренажёр")
+    w.wave.sel = w.loop = w.loop_rate = None
+    click("Начать")
+    assert w.loop == (0., w.current.duration) and starts[-1] == (0., True)
+    w._remove_current_loop()
+    assert not w.trainer_a.isChecked() and not w.trainer_b.isChecked()
+
+
+def test_activity_only_reports_work(wave_window, qt_app):
+    w = wave_window
+    w.ready_preview = object()
+    try:
+        w._activity()
+        assert not w.activity.text()
+        w.play_start = 0.
+        w._activity()
+        assert not w.activity.text()
+        before = w.version_l.geometry()
+        w.practice_task = gui.Job(lambda job: None, stage=gui._("Анализ для репетиции"))
+        w._activity()
+        qt_app.processEvents()
+        assert w.activity.text() and w.version_l.geometry() == before
+        w.practice_task = None
+        w._activity()
+        assert not w.activity.text()
+    finally:
+        w.play_start = w.ready_preview = w.practice_task = None
+
+
+def test_prefetch_next_speed(wave_window,qt_app):
+    w = wave_window
+    w.sr = 44100
+    w.pcm = np.zeros((45*w.sr,2),np.float32)
+    w.loop_on, w.loop, w.loop_rate = True, (3.,5.), .85
+    w.trainer_a.setChecked(True)
+    w.conserve_resources=True
+    w.ready_preview=SimpleNamespace(starter=False)
+    w.play_start=0.
+    try:
+        w._prefetch_next()
+        assert w.prefetch is None
+        w.conserve_resources=False
+        w._prefetch_next()
+        assert w.prefetch is not None
+        assert w.preview_pool.waitForDone(8000)
+        qt_app.processEvents()
+        assert w.prefetch is None
+        entries=w.preview_audio["loops"]
+        assert len(entries)==1
+        assert next(iter(entries))[8][0].speed == pytest.approx(.9)
+    finally:
+        w.play_start=w.ready_preview=None

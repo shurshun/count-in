@@ -1,6 +1,7 @@
 import numpy as np
 from dataclasses import replace
 from pathlib import Path
+from .core.tone import mix_eq
 from tempfile import TemporaryDirectory
 from .core import io, render as rd, tempo, zones as zn
 from .i18n import _
@@ -61,7 +62,7 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if s.levels or s.pans or s.suppress_lead:
+    if s.levels or s.pans or s.eq or s.suppress_lead:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name)))
         st = full[1]
@@ -78,6 +79,8 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         guitar = st["guitar"]
         estimate = lead[1] if lead is not None and lead[0] is guitar else cached_lead(guitar, sr, job.check_cancel)
         mix, part = mix - estimate[i:j], {**part, "guitar": part["guitar"] - estimate[i:j]}
+    if s.eq:
+        mix, part = mix_eq(mix, part, sr, s.eq, job.check_cancel)
     if s.levels or s.pans:
         mix = stems.attenuate(mix, part, s.levels, s.pans)
     if t.extra is not None and len(t.extra) == len(pcm):
@@ -85,6 +88,9 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
     job.report(_("{name}: запись", name=t.path.name))
     if s.speed != 1.0 or s.semis:
         job.report(_("{name}: замедление", name=t.path.name))
+    if s.click_pan and not s.split and mix.shape[1] == 1:
+        # Panning a click requires two output channels even for a mono recording.
+        mix = np.repeat(mix, 2, axis=1)
     click_mix = dict(volume_db=s.click_bus_db, click_pan=0 if s.split else s.click_pan)
     if span:
         a, b = clock.output_at(start), clock.output_at(end)
@@ -136,7 +142,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if what["parts"] or s.levels or s.pans or s.suppress_lead:
+    if what["parts"] or s.levels or s.pans or s.eq or s.suppress_lead:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name)))
         st = full[1]
@@ -157,6 +163,8 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     g = daw.grid(song_grid_beats(t), t.bars, t.zones if s.fill else None, t.t0, 60.0 / t.bpm, s.meter,
                  earliest)
     folder = multitrack_dir(t.path, s, info)
+    if s.eq:
+        pcm, st = mix_eq(pcm, st, info.sr, s.eq, job.check_cancel)
     backing = stems.attenuate(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
     name = t.path.stem
     if what.get("clickwav") and name.casefold() == "click":

@@ -8,6 +8,22 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.8", "2026-12-14", [
+        ("**Speed trainer.** Click Trainer above the waveform. Pick a starting speed, target, step, passes and rest time. The button shows your speed and goal. Click it again to adjust or stop training.",
+         "**Тренажёр скорости.** Нажми «Тренажёр» над волной. Задай начальную скорость, цель, шаг, число повторов и перерыв. Кнопка показывает текущую скорость и цель. Нажми ещё раз, чтобы изменить настройки или остановиться."),
+        ("**Practice routines.** Put several passages in a queue and set the speeds and repeat count for each. Playback speed now goes up to 150%.",
+         "**Сценарии репетиций.** Собери очередь из нескольких фрагментов. Для каждого задай скорость и число повторов. Теперь песню можно ускорить до 150%."),
+        ("**Library and set lists.** Find recent songs by title or artist, save a set for a gig and see how much time you spent practising each song.",
+         "**Библиотека и сет-листы.** Находи песни по названию или исполнителю, сохраняй программу концерта и смотри, сколько времени занимался с каждой песней."),
+        ("**Track EQ and mix snapshots.** Adjust bass, mids and treble for each instrument. Save different mixes for the same song and switch between them.",
+         "**Эквалайзер и варианты микса.** Настраивай низкие, средние и высокие частоты каждого инструмента. Сохраняй несколько вариантов микса для одной песни и переключайся между ними."),
+        ("**Record takes.** Record your part at the original speed and pitch. Listen to the take alone or with the backing track and export a WAV file.",
+         "**Запись дублей.** Записывай свою партию в исходном темпе и тональности песни. Слушай дубль отдельно или с минусовкой и сохраняй в WAV."),
+        ("**Hands-free practice.** Assign keyboard shortcuts or MIDI pedal commands to playback, looping, speed and song changes. Use the mini player to keep controls close while reading a score.",
+         "**Управление с педали.** Назначь клавиши или команды MIDI-педали для запуска, повтора, смены скорости и перехода между песнями. В мини-плеере кнопки остаются под рукой, пока читаешь ноты."),
+        ("**Waveform and status.** Edit a selection with the toolbar above it. Toggle chords in Settings or View. The indicator next to the version appears only during background work.",
+         "**Волна и статус.** Действия с фрагментом появились прямо над выделением. Аккорды можно скрыть в настройках или в меню «Вид». Рядом с версией видны только активные фоновые задачи."),
+    ]),
     ("0.12.7", "2026-12-14", [
         ("**Practice view.** See the cover, song details and key at a glance. The playback clock pulses with "
          "the count-in. Use the View menu to choose the practice overlays.",
