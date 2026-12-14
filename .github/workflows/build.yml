@@ -1,4 +1,4 @@
-name: build-dev
+name: build
 
 # PRs check every code change; tags publish a release. Docs, the site and the promo video skip the build.
 on:
@@ -137,7 +137,7 @@ jobs:
           - os: windows-latest
             name: Count-In-windows-x64
             cli: dist/Count-In/countin
-          - os: macos-15
+          - os: macos-26
             name: Count-In-macos-arm64
             cli: dist/Count-In.app/Contents/MacOS/countin
     runs-on: ${{ matrix.os }}
@@ -315,7 +315,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          url=$(gh workflow run build.yml --ref v-dev-macos-1 -f sign_dev_run="$GITHUB_RUN_ID")
+          url=$(gh workflow run build.yml --ref v-dev-macos-rc1 -f sign_dev_run="$GITHUB_RUN_ID")
           id=${url##*/}
           [[ "$id" =~ ^[0-9]+$ ]]
           echo "Signing run: $url"
@@ -419,15 +419,15 @@ jobs:
   sign-macos:
     if: >-
       ${{ !cancelled() && (
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-1' && inputs.sign_dev_run != '') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-rc1' && inputs.sign_dev_run != '') ||
         (startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
          (needs.build.result == 'success' || needs.reuse.outputs.run != ''))) }}
     needs: [reuse, build]
-    runs-on: macos-15
+    runs-on: macos-26
     environment: release
     env:
-      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-1' && inputs.sign_dev_run || '' }}
-      APP: ${{ github.ref == 'refs/tags/v-dev-macos-1' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
+      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-rc1' && inputs.sign_dev_run || '' }}
+      APP: ${{ github.ref == 'refs/tags/v-dev-macos-rc1' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
     permissions:
       contents: read
       actions: read
