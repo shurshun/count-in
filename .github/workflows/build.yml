@@ -3,7 +3,7 @@ name: build
 # PRs check every code change; tags publish a release. Docs, the site and the promo video skip the build.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v-dev-macos-*"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "promo/**"]
   workflow_dispatch:
@@ -20,6 +20,10 @@ on:
         description: "Publish both dev builds on the public dev prerelease"
         type: boolean
         default: false
+      sign_dev_run:
+        description: "Internal: source Dev run for the pinned signing workflow"
+        type: string
+        required: false
 
 env:
   DEV_RELEASE_TAG: dev-0.10.0-1
@@ -123,7 +127,7 @@ jobs:
 
     # Tags without a PR build to reuse and manual runs always build; a failed check builds too.
     if: >-
-      ${{ !cancelled() &&
+      ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
           (needs.dev-number.result == 'success' || needs.dev-number.result == 'skipped') &&
           needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
     strategy:
@@ -133,7 +137,7 @@ jobs:
           - os: windows-latest
             name: Count-In-windows-x64
             cli: dist/Count-In/countin
-          - os: macos-15
+          - os: macos-26
             name: Count-In-macos-arm64
             cli: dist/Count-In.app/Contents/MacOS/countin
     runs-on: ${{ matrix.os }}
@@ -293,9 +297,48 @@ jobs:
           path: ${{ matrix.name }}.zip
           archive: false
 
-  publish-dev:
+  # Keep signing credentials on a reviewed tag. The Dev branch only requests a signature.
+  request-dev-signature:
     if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10' && inputs.publish_dev }}
     needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      run: ${{ steps.sign.outputs.run }}
+    steps:
+      - id: sign
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url=$(gh workflow run build.yml --ref v-dev-macos-rc1 -f sign_dev_run="$GITHUB_RUN_ID")
+          id=${url##*/}
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "Signing run: $url"
+          for attempt in 1 2 3; do
+            while :; do
+              state=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.conclusion // .status')
+              case "$state" in
+                success) echo "run=$id" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                queued|in_progress|waiting|pending|requested) sleep 45 ;;
+                *) break ;;
+              esac
+            done
+            # Retry only a signing job that GitHub cancelled before assigning a host.
+            job=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq '.jobs[] | select(.name=="sign-macos" and .conclusion=="cancelled" and (.runner_id // 0)==0) | .id')
+            [[ "$attempt" -lt 3 && "$job" =~ ^[0-9]+$ ]] || exit 1
+            gh run rerun "$id" --job "$job"
+            sleep 30
+          done
+          exit 1
+
+  publish-dev:
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.request-dev-signature.result == 'success' && needs.request-dev-signature.outputs.run != '' }}
+    needs: [build, request-dev-signature]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -311,9 +354,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: Count-In-*.zip
+          pattern: Count-In-windows-x64.zip
           merge-multiple: true
           skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-macos
+          run-id: ${{ needs.request-dev-signature.outputs.run }}
+          github-token: ${{ github.token }}
       - name: Publish verified dev archives
         run: |
           set -euo pipefail
@@ -369,22 +417,54 @@ jobs:
   # Signs, notarizes and staples the macOS bundle, built here or reused from the PR run. The signing secrets live
   # in the `release` environment, which only v* tags may use, so PR builds stay unsigned.
   sign-macos:
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-rc1' && inputs.sign_dev_run != '') ||
+        (startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
+         (needs.build.result == 'success' || needs.reuse.outputs.run != ''))) }}
     needs: [reuse, build]
-    runs-on: macos-15
+    runs-on: macos-26
     environment: release
+    env:
+      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-rc1' && inputs.sign_dev_run || '' }}
+      APP: ${{ github.ref == 'refs/tags/v-dev-macos-rc1' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
     permissions:
       contents: read
       actions: read
     steps:
+      - name: Verify the requesting Dev run
+        if: env.DEV_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DEV_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_repository.full_name == $repo and .head_branch == "dev-0.10" and
+              .event == "workflow_dispatch" and .path == ".github/workflows/build.yml" and
+              .status == "in_progress"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name == "request-dev-signature" and .status == "in_progress")' >/dev/null
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: Count-In-macos-arm64.zip
-          run-id: ${{ needs.reuse.outputs.run || github.run_id }}
+          run-id: ${{ env.DEV_RUN || needs.reuse.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           skip-decompress: true
+
+      - name: Check bundle before signing
+        run: |
+          set -euo pipefail
+          ditto -x -k Count-In-macos-arm64.zip unpacked
+          expected=local.countin
+          if [[ -n "$DEV_RUN" ]]; then expected=local.countin.dev; fi
+          [[ -d "$APP" && ! -L "$APP" ]]
+          [[ "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" == "$expected" ]]
 
       - name: import the certificate
         env:
@@ -406,8 +486,7 @@ jobs:
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          ditto -x -k Count-In-macos-arm64.zip unpacked
-          packaging/sign_macos.sh unpacked/Count-In.app "$MACOS_SIGN_IDENTITY"
+          packaging/sign_macos.sh "$APP" "$MACOS_SIGN_IDENTITY"
 
       # notarytool exits 0 on a rejected submission, so the status gets checked and Apple's log printed.
       - name: notarize and staple
@@ -419,17 +498,18 @@ jobs:
           key="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$NOTARY_KEY_P8" > "$key"
           auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
-          ditto -c -k --keepParent unpacked/Count-In.app notarize.zip
+          ditto -c -k --keepParent "$APP" notarize.zip
           xcrun notarytool submit notarize.zip "${auth[@]}" --wait --timeout 1h --output-format json > result.json
           cat result.json
           if [ "$(jq -r .status result.json)" != Accepted ]; then
             xcrun notarytool log "$(jq -r .id result.json)" "${auth[@]}"
             exit 1
           fi
-          xcrun stapler staple unpacked/Count-In.app
-          spctl --assess --type execute -vv unpacked/Count-In.app
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute -vv "$APP"
           mkdir signed
-          ditto -c -k --zlibCompressionLevel 1 --keepParent unpacked/Count-In.app signed/Count-In-macos-arm64.zip
+          ditto -c -k --zlibCompressionLevel 1 --keepParent "$APP" signed/Count-In-macos-arm64.zip
 
       - name: remove the keychain and the key
         if: always()
@@ -445,7 +525,7 @@ jobs:
 
   release:
     # On a tag the changes check is skipped, and a skipped ancestor would skip this job too; check build directly.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.sign-macos.result == 'success' && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') && needs.sign-macos.result == 'success' && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
     needs: [reuse, build, sign-macos]
     runs-on: ubuntu-latest
     permissions:
