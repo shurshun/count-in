@@ -70,9 +70,10 @@ def quiet_bars(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, t
     return quiet_from_levels(*pause_levels(pcm, sr, bars, reference_db), threshold_db)
 
 
-def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float) -> tuple[list[float], list[float]]:
+def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, *, mix=None) -> tuple[list[float], list[float]]:
     def measure(a, b):
-        x = pcm[int(a * sr):int(b * sr)]
+        span = slice(int(a * sr), int(b * sr))
+        x = mix(span) if mix else pcm[span]
         return level_db(x) - reference_db if len(x) else float("inf")
 
     return ([measure(bar.start, _head_end(bar)) for bar in bars],

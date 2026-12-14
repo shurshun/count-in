@@ -24,7 +24,7 @@ GUIDE = Path(__file__).resolve().parent / "guide" / "img"  # shots for the user 
 
 def card_of(widget):
     """The card frame a control sits in."""
-    while widget is not None and widget.objectName() != "card":
+    while widget is not None and widget.objectName() not in ("card", "console"):
         widget = widget.parentWidget()
     return widget
 
@@ -104,7 +104,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
 
     w = gui.Window()
     w.models_warm = True
-    w._start_separation = lambda *_args: None
+    w._start_separation = lambda *_args, **_kwargs: None
     w._auto_zones = lambda: None
     w.resize(1230, 920)
     w.show()
@@ -144,7 +144,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
                 w.zone_timer.stop()
                 app.processEvents()
                 w.grab().save(str(OUT / f"main-light-{name}{sfx}.png"))
-            widgets = (w.lane, w.style_seg, w.click_voice, w.fill, w.guitar, w.speed_l, w.vocals, w.import_gp_b)
+            widgets = (w.lane, w.style_seg, w.click_voice, w.fill, w.guitar, w.speed_spin, w.vocals, w.import_gp_b)
             centers = [widget.mapTo(w, widget.rect().center()) for widget in widgets]
             centers[0] = w.lane.mapTo(w, w.lane._badge(0)[0].center().toPoint())
             marker = w.wave.mapTo(w, QPoint(round(w.wave.x_of(w.current.t0)), 24))

@@ -9,6 +9,17 @@ from countin import gui
 from countin.core import analyze, daw, songs, tempo, timeline, zones
 
 
+def test_no_count_in_starts_from_audio_with_no_clicks(tmp_path):
+    sr = 8000
+    pcm = np.full((6 * sr, 2), .125, np.float32)
+    track = gui.Track(tmp_path / "intro.wav", duration=6., bpm=120., t0=2.)
+    settings = gui.Settings("even", 2, "4/4", None, 0., count_enabled=False, fill=False)
+    assert gui.clicks_for(track, settings) == []
+    _, base, _, _, _, _, _, state = gui.preview_job(gui.Job(None), track, settings, pcm, sr, None, False)
+    assert state.source_at(0.) == 0.
+    assert len(base) == len(pcm)
+
+
 def test_short_preview_from_song_start_keeps_the_full_slow_count_in(tmp_path):
     sr = 8000
     pcm = np.zeros((20 * sr, 2), np.float32)
@@ -36,7 +47,6 @@ def test_short_preview_after_a_cut_exposes_only_its_real_audio(tmp_path):
 
 
 def test_play_after_waveform_seek_reuses_ready_audio(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, QSettings, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -135,6 +145,16 @@ def test_pause_count_in_uses_next_tempo_and_meter_in_preview_and_export(tmp_path
     assert [(c.time, c.voice) for c in clicks if 2. <= c.time < 4.] == expected
     assert [(c.time, c.accent) for c in clicks if 2.5 <= c.time < 4.] == [(t, t == 2.5) for t in np.arange(2.5, 4., .25)]
     assert [(c.time, c.voice) for c in clicks if 4. <= c.time < 5.5] == [(4., "cowbell"), (4.75, "cowbell")]
+
+    from dataclasses import replace
+    custom = replace(settings, fill_db=-6, fill_voice="cowbell", fill_bars=0)
+    fill = [c for c in gui.song_clicks_for(track, custom) if 2 <= c.time < 4]
+    assert len(fill) == 4 and all(c.voice == "cowbell" for c in fill)
+    assert fill[0].gain == pytest.approx(next(c.gain for c in clicks if c.time == 2.) * 10 ** (-6 / 20))
+    zone.count_in = False
+    forced = gui.song_clicks_for(track, replace(settings, bars=2, fill_bars=1))
+    assert [(c.time, c.voice) for c in forced if 2. <= c.time < 4.] == expected
+    zone.count_in = True
 
     job = gui.Job(None)
     _, base, stems, _, _, _, _, state = gui.preview_job(job, track, settings, pcm, sr, None, False)

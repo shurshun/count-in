@@ -61,7 +61,7 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if s.levels or s.suppress_lead:
+    if s.levels or s.pans or s.suppress_lead:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name)))
         st = full[1]
@@ -78,13 +78,14 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         guitar = st["guitar"]
         estimate = lead[1] if lead is not None and lead[0] is guitar else cached_lead(guitar, sr, job.check_cancel)
         mix, part = mix - estimate[i:j], {**part, "guitar": part["guitar"] - estimate[i:j]}
-    if s.levels:
-        mix = stems.attenuate(mix, part, s.levels)
+    if s.levels or s.pans:
+        mix = stems.attenuate(mix, part, s.levels, s.pans)
     if t.extra is not None and len(t.extra) == len(pcm):
         mix = mix + t.extra[i:j]
     job.report(_("{name}: запись", name=t.path.name))
     if s.speed != 1.0 or s.semis:
         job.report(_("{name}: замедление", name=t.path.name))
+    click_mix = dict(volume_db=s.click_bus_db, click_pan=0 if s.split else s.click_pan)
     if span:
         a, b = clock.output_at(start), clock.output_at(end)
         if round(b * sr) - round(a * sr) < 1:
@@ -92,16 +93,16 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         entry = clock.source_at(a)
         section = t.sections[tempo.index(t.sections, entry)] if t.sections else None
         meter, period = (section.meter, section.period) if section else (s.meter, 60 / t.bpm)
-        clicks = count_pattern(s, 0., period / clock.rate_at(entry), meter)
+        clicks = count_pattern(s, 0., period / clock.rate_at(entry), meter) if s.count_enabled else []
         origin = round(a * sr) / sr
         clicks.extend(replace(c, time=c.time - origin) for c in song_clicks_for(t, s, clock) if a <= c.time < b)
         mix, = clock.audio([mix], sr, start, end, s.semis)
-        r = rd.render(mix, sr, clicks, 0.)
+        r = rd.render(mix, sr, clicks, 0., **click_mix)
     elif t.edits:
         mix, = clock.audio([mix], sr, 0, clock.duration, s.semis)
-        r = rd.render(mix, sr, edited_clicks(t, s, clock), edited_downbeat(t, clock), s.pre_roll)
+        r = rd.render(mix, sr, edited_clicks(t, s, clock), edited_downbeat(t, clock), s.pre_roll, **click_mix)
     else:
-        r = rd.render(mix, sr, clicks_for(t, s), t.t0, s.pre_roll, speed=s.speed, semis=s.semis)
+        r = rd.render(mix, sr, clicks_for(t, s), t.t0, s.pre_roll, speed=s.speed, semis=s.semis, **click_mix)
     out = destination or target_path(t.path, s, info)
     out.parent.mkdir(parents=True, exist_ok=True)
     pcm_out = r.pcm
@@ -135,7 +136,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if what["parts"] or s.levels or s.suppress_lead:
+    if what["parts"] or s.levels or s.pans or s.suppress_lead:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name)))
         st = full[1]
@@ -156,7 +157,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     g = daw.grid(song_grid_beats(t), t.bars, t.zones if s.fill else None, t.t0, 60.0 / t.bpm, s.meter,
                  earliest)
     folder = multitrack_dir(t.path, s, info)
-    backing = stems.attenuate(pcm, st, s.levels) if st and s.levels else pcm
+    backing = stems.attenuate(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
     name = t.path.stem
     if what.get("clickwav") and name.casefold() == "click":
         name += "_backing"
@@ -169,7 +170,10 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
         if what.get("clickwav"):
             start, end, speed = (clock.output_at(g.start), clock.length, 1.0) if clock else (g.start, t.duration, s.speed)
             n = round(max(end - start, 0) / speed * info.sr) + info.sr
-            daw.write_wav(stage / "click.wav", rd.click_track(clicks, info.sr, start, n, speed=speed)[:, None], info.sr)
+            click = rd.click_track(clicks, info.sr, start, n, volume_db=s.click_bus_db, speed=speed)[:, None]
+            if s.click_pan:
+                click = click * stems.balanced(1., s.click_pan, 2)
+            daw.write_wav(stage / "click.wav", click, info.sr)
         if what["click"]:
             daw.write_clicks(stage / "click.mid", g, clicks, s.meter, 1.0 if clock else s.speed, clock=clock)
         if what["tempo"]:

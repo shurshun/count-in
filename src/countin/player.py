@@ -4,8 +4,19 @@ import threading
 import time
 from collections import deque
 from .core import render as rd
+from .core.stems import balanced
 
 log = logging.getLogger("countin")
+
+
+def stereo_peak(block):
+    """Peak amplitudes before limiting. Mono sources drive both meters."""
+    left = block[:, 0]
+    l_peak = max(float(left.max()), -float(left.min()))
+    if block.shape[1] == 1:
+        return l_peak, l_peak
+    right = block[:, 1]
+    return l_peak, max(float(right.max()), -float(right.min()))
 
 
 class Player:
@@ -17,11 +28,16 @@ class Player:
     def __init__(self):
         self.stream = None
         self.dry = self.bad = 0
-        self.master_peak = 0.
+        self.master_peak = (0., 0.)
+        self.click_peak = (0., 0.)
+        self.click_pan = 0
         self.src: tuple[np.ndarray, dict] = (np.zeros((0, 2), np.float32), {})
         self.pos = 0
         self.done = False
         self.gains: dict[str, float] = {}
+        self.pans = {}
+        self.original = False
+        self._last_original = False
         self.volume = 1.0  # speaker level only; the saved file never sees it
         self.loop: tuple[int, int] | None = None  # output samples [start, end) played round
         self.loop_intro: np.ndarray | None = None
@@ -49,6 +65,7 @@ class Player:
             self.stop()
         with self._transport_lock:
             self.src, self.sr, self.pos, self.done, self.ticks = (base, stems), sr, max(0, start), False, []
+            self._last_original = self.original
             self.frames_played = 0
             self.loop_intro_pos = None
             self._fade = None
@@ -57,7 +74,7 @@ class Player:
             self._transport_revision += 1
         if self.stream is not None:
             return
-        self.master_peak = 0.
+        self.master_peak = (0., 0.)
         self.dry = self.bad = 0
 
         # PortAudio reads the devices and the system default once; reload them, so a switched or plugged-in
@@ -82,7 +99,7 @@ class Player:
         self.stream = stream
         Player.streams += 1
 
-    def replace_buffer(self, base, stems, map_sample, *, source_clock=None, lead=None, reset_laps=False):
+    def replace_buffer(self, base, stems, map_sample, *, source_clock=None, lead=None, reset_laps=False, continuous=False):
         """Swap at the next frame the callback will submit, while queued audio drains normally."""
         with self._fill_lock, self._transport_lock:
             previous, previous_stems = self.src
@@ -92,7 +109,7 @@ class Player:
                 return False
             length = min(round(self.sr * .035), len(previous) - old_pos, len(base) - pos)
             self._fade = None
-            if length > 0:
+            if length > 0 and not continuous:
                 old = self._segment(previous, previous_stems, old_pos, old_pos + length, self.ticks)
                 self._fade = pos, old, np.linspace(0, 1, length, dtype=np.float32)[:, None]
             self.src, self.pos, self.done = (base, stems), pos, False
@@ -133,24 +150,43 @@ class Player:
             self._transport_revision += 1
 
     def _segment(self, base: np.ndarray, stems: dict, a: int, b: int, ticks) -> np.ndarray:
-        solo = self.solo & stems.keys()
+        original = self.original
+        x = self._mix_segment(base, stems, a, b, ticks, original)
+        if original != self._last_original:
+            # Crossfade only at the A/B switch. Both sides share the same source clock.
+            n = min(b - a, max(2, int(self.sr * .006)))
+            if n:
+                old = self._mix_segment(base, stems, a, a + n, ticks, not original)
+                x[:n] = old + (x[:n] - old) * np.linspace(0., 1., n, dtype=np.float32)[:, None]
+            self._last_original = original
+        return x
+
+    def _mix_segment(self, base, stems, a, b, ticks, original):
+        solo = set() if original else self.solo & stems.keys()
+        pans = self.pans
         gains = self.gains
-        x = np.zeros_like(base[a:b]) if solo else base[a:b].copy()
+        if solo:
+            x = np.zeros((b - a, base.shape[1]), np.float32)
+        elif isinstance(base, rd.Preroll):
+            x = base.block(a, b)
+        else:
+            x = base[a:b].copy()
         for k, (st, off) in stems.items():
-            g = gains.get(k, 1.0)
             if k == "click" and isinstance(st, rd.ClickBus):
-                if (not solo and g) or k in solo:
-                    st.mix(x, a - off)
                 continue
+            if original and k != "click":
+                continue
+            g = gains.get(k, 1.0)
             lo, hi = max(a, off), min(b, off + len(st))
             if lo >= hi:
                 continue
             if solo:
                 if k in solo:
-                    x[lo - a : hi - a] += (g or 1.0) * st[lo - off : hi - off]
-            elif g != 1.0:
+                    x[lo - a : hi - a] += balanced(g or 1., pans.get(k), x.shape[1]) * st[lo - off : hi - off]
+            elif g != 1.0 or pans.get(k):
+                g = balanced(g, pans.get(k), x.shape[1])
                 x[lo - a : hi - a] -= (1.0 - g) * st[lo - off : hi - off]
-        if (self.suppress_lead and (lead := self.lead) is not None and "guitar" in stems
+        if (not original and self.suppress_lead and (lead := self.lead) is not None and "guitar" in stems
                 and lead[2] is stems["guitar"][0] and (not solo or "guitar" in solo)):
             st, off, _guitar = lead
             gain = gains.get("guitar", 1.0)
@@ -158,12 +194,32 @@ class Player:
                 gain = gain or 1.0
             lo, hi = max(a, off), min(b, off + len(st))
             if gain and lo < hi:
+                gain = balanced(gain, pans.get('guitar'), x.shape[1])
                 x[lo - a:hi - a] -= gain * st[lo - off:hi - off]
-        for p, hit in ticks:
-            lo, hi = max(a, p), min(b, p + len(hit))
-            if lo < hi:
-                x[lo - a : hi - a] += hit[lo - p : hi - p, None]
+        bus, off = stems.get("click", (None, 0))
+        if ticks or isinstance(bus, rd.ClickBus):
+            gain = self._click_gain(solo, x.shape[1])
+            if gain is not None:
+                peak = bus.mix(x, a - off, gain) if isinstance(bus, rd.ClickBus) else 0.
+                for p, hit in ticks:
+                    lo, hi = max(a, p), min(b, p + len(hit))
+                    if lo < hi:
+                        samples = hit[lo-p:hi-p]
+                        x[lo-a:hi-a] += samples[:, None] * gain
+                        peak = max(peak, float(np.max(np.abs(samples))))
+                self._meter_click(peak, gain)
         return x
+
+    def _click_gain(self, solo, channels):
+        if solo and "click" not in solo:
+            return None
+        level = self.gains.get("click", 1.) or float("click" in solo)
+        return balanced(level, self.click_pan, channels) if level else None
+
+    def _meter_click(self, peak, gain):
+        if peak:
+            left, right = gain if isinstance(gain, np.ndarray) else (gain, gain)
+            self.click_peak = (max(self.click_peak[0], peak * left), max(self.click_peak[1], peak * right))
 
     def _fill(self, out, frames, timing, status):
         dac = time.monotonic() + timing.outputBufferDacTime - timing.currentTime if timing is not None else None
@@ -171,6 +227,7 @@ class Player:
             self._fill_block(out, frames, status, dac)
 
     def _fill_block(self, out, frames, status, dac):
+        self.click_peak = (0., 0.)
         if status.output_underflow:
             self.dry += 1
         with self._transport_lock:
@@ -188,8 +245,11 @@ class Player:
                 size = min(frames - n, len(intro) - cursor)
                 if dac is not None and source_clock is not None and size:
                     blocks.append((dac + n / self.sr, size / self.sr, pos / self.sr, source_clock, False))
-                gain = self.gains.get("click", 1.) if not self.solo or "click" in self.solo else 0.
-                out[n:n + size] = gain * intro[cursor:cursor + size, None]
+                gain = self._click_gain(set() if self.original else self.solo, out.shape[1])
+                if gain is not None and size:
+                    samples = intro[cursor:cursor + size]
+                    out[n:n + size] = gain * samples[:, None]
+                    self._meter_click(float(np.max(np.abs(samples))), gain)
                 n += size
                 cursor = cursor + size if cursor + size < len(intro) else None
                 continue
@@ -249,7 +309,7 @@ class Player:
             self.bad += 1
             np.nan_to_num(x, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
         if x.size:
-            self.master_peak = max(float(x.max()), -float(x.min()))
+            self.master_peak = stereo_peak(x)
         np.clip(x, -1.0, 1.0, out=x)
 
     def position(self) -> float:
