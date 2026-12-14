@@ -7445,6 +7445,7 @@ def main() -> int:
     if os.environ.get("COUNTIN_SMOKE"):
         QTimer.singleShot(2000, lambda: app.exit(1 if app.windowIcon().isNull() else 0))
     else:
+        w.check_updates()
         QTimer.singleShot(400, lambda: ensure_assets(w))
 
         # What's New opens once after an update; a fresh install has nothing to compare with

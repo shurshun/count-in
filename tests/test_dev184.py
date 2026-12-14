@@ -66,6 +66,10 @@ def test_cancelled_write_and_low_disk(tmp_path, monkeypatch):
     with pytest.raises(Cancelled):
         playback_cache.store(path, (2, 32, 2), write, stop)
     assert not list(tmp_path.iterdir())
+    from types import SimpleNamespace
+    monkeypatch.setattr(playback_cache.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    assert not playback_cache.store(path, (2, 32, 2), write, stop)
+    assert not list(tmp_path.iterdir())
     monkeypatch.setattr(playback_cache, "LIMIT", 1)
     assert not playback_cache.store(path, (2, 32, 2), write, stop)
 

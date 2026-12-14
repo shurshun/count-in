@@ -23,9 +23,9 @@ RELEASES = [
          "начинается с готового начала песни, пока программа обрабатывает запись целиком. Программа сохраняет "
          "подготовленный звук для повторного использования."),
         ("**Song settings.** Set defaults for new songs and keep individual settings for each recording. "
-         "Remove a Guitar Pro import in one step to restore the detected tempo grid.",
+         "Remove a Guitar Pro import in one step to restore the previous tempo grid.",
          "**Настройки песни.** Задай значения по умолчанию для новых песен и сохраняй отдельные настройки "
-         "для каждой записи. Импорт Guitar Pro можно удалить целиком и вернуть автоматическую сетку темпа."),
+         "для каждой записи. Импорт Guitar Pro можно удалить целиком и вернуть прежнюю сетку темпа."),
     ]),
     ("0.12.6", "2026-12-13", [
         ("**Short loops.** When you slow down a loop, Count-In processes the section with a little audio "
