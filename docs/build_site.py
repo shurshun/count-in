@@ -147,22 +147,22 @@ def _module(name: str):
 # Screenshots shown under a help section, by its Russian title: (file, small)
 GUIDE_IMAGES = {
     "Первая доля и темп": [("tempo", True)],
-    "Отсчёт": [("count", True)],
+    "Отсчёт и метроном": [("count", True)],
     "Прослушивание и навигация": [("wave", False)],
-    "Бэктрек": [("backing", False), ("busy", False)],
+    "Микшер и бэктрек": [("backing", False), ("busy", False)],
 }
 
 GUIDE = {
     "en": {"out": "guide/index.html", "url": "https://count-in.app/guide/", "home": "/", "sfx": "-en",
            "title": "Count-In guide — count-in, pauses and backing tracks",
            "description": "How to use Count-In: set the first downbeat and tempo, choose a count-in, loop a passage, change speed and key, fill pauses with a hi-hat and turn parts down for a backing track.",
-           "heading": "How to use Count-In", "lead": "Open a song, check the orange “1”, pick a count-in and save. Everything else is optional; this page walks through it.",
+           "heading": "How to use Count-In", "lead": "Open a song in Count-In 0.12.8 and press Space. Check that the orange “1” lands on the first downbeat. Drag across the waveform and choose Actions… → Play in a Loop to practise a passage on repeat.",
            "window_alt": "Count-In window with a selected pause",
            "other_lang": "ru", "other_url": "/ru/guide/", "other_label": "RU", "theme_label": "Switch theme"},
     "ru": {"out": "ru/guide/index.html", "url": "https://count-in.app/ru/guide/", "home": "/ru/", "sfx": "",
            "title": "Справка Count-In — отсчёт, паузы и минусовки",
            "description": "Как работать с Count-In: первая доля и темп, отсчёт, петля, скорость и тон, хай-хэт в паузах и минусовки без гитары и вокала.",
-           "heading": "Как работать с Count-In", "lead": "Откройте песню, проверьте оранжевую «1», выберите отсчёт и сохраните. Остальное по желанию, и всё это описано ниже.",
+           "heading": "Как работать с Count-In", "lead": "Откройте песню в Count-In 0.12.8 и нажмите пробел. Проверьте, совпадает ли оранжевая «1» с первой сильной долей. Чтобы повторять фрагмент, выделите его на волне и выберите «Действия… → Играть по кругу».",
            "window_alt": "Окно Count-In с выбранной паузой",
            "other_lang": "en", "other_url": "/guide/", "other_label": "EN", "theme_label": "Сменить тему"},
 }

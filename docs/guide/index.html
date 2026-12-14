@@ -29,7 +29,7 @@
   .guide figure { margin: 18px 0 0; }
   .guide figure img { display: block; max-width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border);
                       box-shadow: var(--shadow); background: var(--card); }
-  .guide figure.small img { max-width: 360px; }
+  .guide figure.small img { max-width: min(100%, 360px); }
   .guide figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; }
 </style>
 </head>
@@ -46,59 +46,57 @@
 
 <main class="guide">
   <h1>How to use Count-In</h1>
-  <p class="lead">Open a song, check the orange “1”, pick a count-in and save. Everything else is optional; this page walks through it.</p>
-  <figure><img src="/guide/img/window-en.png" alt="Count-In window with a selected pause" width="1329" height="908"></figure>
+  <p class="lead">Open a song in Count-In 0.12.8 and press Space. Check that the orange “1” lands on the first downbeat. Drag across the waveform and choose Actions… → Play in a Loop to practise a passage on repeat.</p>
+  <figure><img src="/guide/img/window-en.png" alt="Count-In window with a selected pause" width="2460" height="1840"></figure>
   <ul class="toc">
     <li><a href="#s1">First downbeat and tempo</a></li>
-    <li><a href="#s2">Tap tempo</a></li>
-    <li><a href="#s3">Count-in</a></li>
+    <li><a href="#s2">Tap Tempo</a></li>
+    <li><a href="#s3">Count-in and metronome</a></li>
     <li><a href="#s4">Playback and navigation</a></li>
     <li><a href="#s5">Loop and speed trainer</a></li>
-    <li><a href="#s6">Speed and key</a></li>
-    <li><a href="#s7">Section markers</a></li>
+    <li><a href="#s6">Speed, pitch and editing</a></li>
+    <li><a href="#s7">Markers and Guitar Pro</a></li>
     <li><a href="#s8">Pauses</a></li>
-    <li><a href="#s9">Backing track</a></li>
-    <li><a href="#s10">Song memory and undo</a></li>
-    <li><a href="#s11">Set list and pedal</a></li>
+    <li><a href="#s9">Mixer and backing tracks</a></li>
+    <li><a href="#s10">Song settings and undo</a></li>
+    <li><a href="#s11">Rehearsal mode and setlists</a></li>
     <li><a href="#s12">Saving</a></li>
     <li><a href="#s13">Keys</a></li>
-    <li><a href="#s14">Models</a></li>
-    <li><a href="#s15">If something goes wrong</a></li>
+    <li><a href="#s14">Performance and cache</a></li>
+    <li><a href="#s15">Updates and help</a></li>
   </ul>
   <section id="s1">
     <h2>First downbeat and tempo</h2>
     <ul>
       <li>The orange “1” marks the first beat of the first full bar. When a song starts with a pickup, the count-in ends before it.</li>
-      <li>If the detector got it wrong, drag the marker. It snaps to the detected beats; ⌥ turns snapping off.</li>
-      <li>The arrows next to the time move the “1” one beat earlier or later.</li>
-      <li>The tempo track above the waveform shows the sections. Click a BPM and meter badge to edit the section or open its Tap Tempo.</li>
-      <li>×2 and ÷2 help when the detector counted twice as fast or slow.</li>
-      <li>The orange “The detector found another “1”” banner shows up when it is unsure. Click it to take the other candidate.</li>
-      <li>The line above the waveform shows the detected tempo, the place of the “1” and the song's key. The key is estimated from the spectrum, so check it by ear.</li>
-      <li>The round arrows in the card bring back the tempo and the “1” the detector found.</li>
+      <li>If you see a warning by the tempo, listen to the opening. Drag “1” to the downbeat. Hold Option on Mac or Alt on Windows to move it without snapping to the grid.</li>
+      <li>If you hear 140 BPM but see 70, click ×2. Use ÷2 for the reverse correction.</li>
+      <li>Click the BPM and time signature above the waveform to edit that section. To define a new section, drag across the waveform and choose Actions… → Edit tempo and meter…</li>
+      <li>Editing the grid moves beats and clicks. To slow down the recording, use the percentage below the waveform.</li>
+      <li>Reset Section restores the detected grid for one passage. Reset Tempo Track restores it for the whole song, including the first downbeat. Markers and audio edits stay in place.</li>
     </ul>
     <figure class="small"><img src="/guide/img/tempo-en.png" alt="First downbeat and tempo" loading="lazy"></figure>
   </section>
   <section id="s2">
-    <h2>Tap tempo</h2>
+    <h2>Tap Tempo</h2>
     <ul>
-      <li>Tap Tempo loops the selected passage. The click joins after two beats without a tap.</li>
-      <li>Tap Space along with the beat, at least three times. The taps are timed by the computer clock, so the tempo is right to a tenth of a BPM.</li>
-      <li>Stop, and two beats after your last tap the song carries on with a click at the tapped tempo and phase. You hear at once whether it matches the song.</li>
-      <li>If the click drifts from the song, tap again. A gap of more than two seconds starts over.</li>
-      <li>Apply writes the tapped BPM to the selected passage. Tempo-track edits are saved with the song.</li>
+      <li>Select a passage and choose Actions… → Tap tempo for this selection. You can also open Tap Tempo from a tempo section above the waveform. The passage plays on repeat.</li>
+      <li>The main Tap Tempo button uses the waveform selection first, then an active loop, then the remembered tempo range. To target a specific section, click its badge without holding any keys and open Tap Tempo there. Selecting a group with Ctrl, ⌘ or Shift leaves the remembered range unchanged.</li>
+      <li>If none of these ranges is set, you hear up to four bars starting at the beginning of the current bar. Outside the grid, for example before the first bar, playback starts at the playhead and lasts up to eight beats.</li>
+      <li>Tap the space bar in time at least three times. Stop tapping for two beats to hear the click. Check that it stays in time with the recording.</li>
+      <li>If the click drifts, tap again. ÷2 and ×2 change both the BPM and the click immediately. Click Apply to keep the tempo for this passage.</li>
     </ul>
   </section>
   <section id="s3">
-    <h2>Count-in</h2>
+    <h2>Count-in and metronome</h2>
     <ul>
+      <li>Turn on Count-in and choose one or two bars. The timer counts down to the start and pulses on each beat.</li>
       <li>“Even” clicks on every beat. “Build-up” switches to eighths over the second half of the last bar and gets louder with every hit. MIDI takes the pattern from your file.</li>
-      <li>“Click through the whole song” starts the metronome after the count-in. With pause fill enabled, the pause click takes over inside each pause.</li>
-      <li>The count-in lasts one or two bars; the meter is 4/4, 3/4 or 6/8.</li>
-      <li>Count-in and metronome have separate sounds and levels. Both default to closed hi-hat at 0 dB.</li>
-      <li>“Count-in bar when starting mid-song” adds a bar of clicks before the point where playback starts and before each new loop pass. It never reaches the saved file.</li>
+      <li>Enable When starting mid-song to hear a count-in before the chosen position. For repeats, enable Playback → Count In Before Each Loop.</li>
+      <li>Turn on Metronome to hear a click throughout the song. During a pause with a fill, the fill replaces the metronome.</li>
+      <li>Set the sound and volume separately for the count-in and metronome. Right-click the metronome sound selector for more sounds.</li>
     </ul>
-    <figure class="small"><img src="/guide/img/count-en.png" alt="Count-in" loading="lazy"></figure>
+    <figure class="small"><img src="/guide/img/count-en.png" alt="Count-in and metronome" loading="lazy"></figure>
   </section>
   <section id="s4">
     <h2>Playback and navigation</h2>
@@ -108,7 +106,7 @@
       <li>While the song plays, a click on the waveform or the overview moves the sound there at once.</li>
       <li>The ◀◀ and ▶▶ buttons and the ← and → keys jump to the previous and next pause and play from the bar before it. Home goes back to the count-in.</li>
       <li>The overview under the waveform shows the whole song, the pauses and the visible part. Drag the frame to scroll; a click outside it moves the view there.</li>
-      <li>The mouse wheel zooms; dragging and sideways trackpad scrolling pan the waveform.</li>
+      <li>Use the mouse wheel to zoom. Drag the outline on the overview or scroll horizontally on a trackpad to move through the song.</li>
       <li>The ruler under the waveform counts bars. Go to Bar… in the Playback menu (⌘G, Ctrl+G on Windows) puts the playhead on the bar with that number.</li>
       <li>Play Again (PageUp) goes back to the loop start, the playhead or the count-in.</li>
       <li>Click the speaker at the top right to mute playback. Click again to restore the previous volume. This does not affect the exported file.</li>
@@ -118,69 +116,86 @@
   <section id="s5">
     <h2>Loop and speed trainer</h2>
     <ul>
-      <li>Drag the waveform with the left mouse button to select a beat-aligned range. Hold Option/Alt during the drag for free selection. Escape clears the selection.</li>
+      <li>Drag across the waveform, then adjust the blue handles. They snap to beats. Hold Option/Alt to move freely. Click outside the selection or press Esc to clear it.</li>
       <li>Hold the pointer near an edge to scroll as you select. Select to End of Song (Shift+End) selects from the playhead to the end of the recording.</li>
-      <li>Drag the blue selection handles or the loop handles on the bottom strip. They snap to beats. Hold Option/Alt to move them freely. Right-click inside the selection to open its actions.</li>
-      <li>Enter selection bounds in seconds or as bar:beat. Use the actions menu to zoom in, export the selection with a count-in, or audition a cut join.</li>
-      <li>Choose “Save Named Loop” to give the loop a name and a speed. Switch between saved loops using the Loops menu.</li>
-      <li>The L key and the loop button under the waveform turn it on and off.</li>
-      <li>The speed trainer adds 5 percentage points every two laps. Slow parts of the loop gradually reach 100%.</li>
+      <li>Right-click the selection or open Actions… Use Selection Bounds… to enter times or bar and beat numbers.</li>
+      <li>Choose Play in a Loop. Press L to toggle repeat. Drag the ends of the loop above the waveform to adjust its length.</li>
+      <li>Open Loops… to choose Current Loop Speed… or Remove Current Loop. To delete a named loop from the list, use Delete Saved Loop…</li>
+      <li>To practise the same passage later, choose Save Named Loop…, give it a name and set its speed. Recall it from Loops…</li>
+      <li>Click Trainer above the waveform. It uses the selection first, then the current loop. With neither, it repeats the whole song.</li>
+      <li>Set Start to 85% and Target to 100%, for example. With a step of 5 and two passes per speed, you play twice each at 85%, 90%, 95% and 100%. You can add a rest and a count-in before each pass.</li>
+      <li>Click Start. The toolbar button shows your current speed and target. Click it again to edit the settings or stop training.</li>
+      <li>For multiple passages, open Practice → Practice routine. Add each passage with its speed and repeat count, drag the rows into order and click Start practice.</li>
     </ul>
   </section>
   <section id="s6">
-    <h2>Speed and key</h2>
+    <h2>Speed, pitch and editing</h2>
     <ul>
-      <li>Speed under the waveform slows the song down to 50% in 5% steps with the pitch kept. The count-in and hi-hat follow the slower grid.</li>
-      <li>Below 80% the sound smears, which is fine for working out notes.</li>
+      <li>Below the waveform, choose 75%, 85%, 90% or 100%, or enter a number from 50 to 150. The − and + buttons change speed by one percentage point without changing pitch.</li>
+      <li>To slow down just the solo, leave the song at 100%, select the solo, choose Actions… → Section Speed… and set it to 85%. This works even with repeat off.</li>
+      <li>Removing a loop keeps the section speed. To remove the slowdown, right-click the block showing the percentage and choose Reset Section Speed.</li>
+      <li>To skip an intro or a passage in the middle, select it and choose Cut Selection. The original file stays intact. Select a little audio on both sides of the cut and choose Preview Cut Join or Restore Cut Audio.</li>
       <li>Key shifts the song by semitones, up to six up or down, with the tempo kept. −1 suits Eb tuning, −2 suits D.</li>
       <li>Speed and key apply to playback and to the saved file.</li>
     </ul>
   </section>
   <section id="s7">
-    <h2>Section markers</h2>
+    <h2>Markers and Guitar Pro</h2>
     <ul>
-      <li>Click + Marker or press M to add a marker at the playhead. Enter a name such as Verse or Solo.</li>
-      <li>Import Guitar Pro loads section names along with tempo and time signatures.</li>
+      <li>Press M at the start of a section and enter a name such as Verse or Solo.</li>
       <li>Click a section name in the overview to jump to its start. Keys 1–9 jump to the first nine markers.</li>
       <li>A right-click on a marker's name on the ruler renames or removes it.</li>
+      <li>Open the recording, click Guitar Pro… and select a .gp3, .gp4, .gp5, .gpx or .gp file. You can import section names along with tempo and time signatures.</li>
+      <li>Choose a bar in playback order. Click the start of that bar on the waveform or enter its time in seconds.</li>
+      <li>If markers drift towards the end, enable Use a second anchor. For Anchor 2, pick a later bar and locate its start in the recording. Align Bars to Recording adjusts the grid to detected downbeats while keeping both anchors fixed.</li>
+      <li>Remove Import… removes the entire import and restores the previous grid. Manual markers are kept. If an older import warns that all markers will be deleted, confirming restores the detected grid and clears all markers.</li>
       <li>In a multitrack the markers go into the tempo map tempo.mid, and the DAW shows them on its ruler.</li>
     </ul>
   </section>
   <section id="s8">
     <h2>Pauses</h2>
     <ul>
-      <li>A pause can play a hi-hat fill and end with a count-in in the next section’s tempo and meter.</li>
-      <li>With “Fill pauses with hi-hat” on, the app finds pauses by itself in the track without the parts you turned down. “Silence threshold” gets fitted to it automatically; move it and the pauses rebuild. Turning a part back on keeps the pauses.</li>
-      <li>Pause edges snap to beats. Hold Option/Alt to drag freely. The current pause is brighter.</li>
-      <li>The + button in “Pause fill” makes a pause of the bar under the playhead. For several bars, drag across the waveform and choose Make a Hi-Hat Pause.</li>
-      <li>The cross in its header, the − button in “Pause fill” or a right-click removes a pause.</li>
-      <li>A click on a pause header opens its own tempo and meter.</li>
-      <li>“Build-up at the end of a pause” turns the last bar of a pause into a lead-in to the entry, like the build-up count-in.</li>
+      <li>Right-click a bar and choose Make This Bar a Pause. For several bars, select the passage and choose Make a Hi-Hat Pause.</li>
+      <li>Drag the whole pause or pull either edge. The boundaries snap to beats. Hold Option/Alt to move freely.</li>
+      <li>Click the pause header to set its tempo and meter. To delete it, click the × in the corner or right-click and choose Remove Pause.</li>
+      <li>In Pauses, enable fills and choose an even or build-up pattern, a sound and a volume. Silence threshold controls automatic pause detection.</li>
+      <li>If the meter or tempo changes after a pause, add a count-in at the end. It replaces the last beats of the fill and cues the next section at its own tempo and meter.</li>
     </ul>
   </section>
   <section id="s9">
-    <h2>Backing track</h2>
+    <h2>Mixer and backing tracks</h2>
     <ul>
-      <li>Use the mixer sliders to adjust each instrument up to +6 dB. Click the track’s M button to mute it. Click again to restore its previous level.</li>
+      <li>To play the guitar part yourself, choose Presets → Guitar practice. If the stems are not ready, wait for separation to finish. Switch between A · Original and B · Mix to compare the two by ear.</li>
+      <li>Mixer sliders boost instruments by up to 6 dB. Press M to mute a track and press again to restore its previous level.</li>
+      <li>Open Practice → Track EQ to adjust bass, mids and treble. Use Practice → Mix snapshots to save a named mix for later.</li>
       <li>The S button plays only its own part. Several parts can be soloed at once. Solo does not change the saved file.</li>
-      <li>The song separates into parts in the background after it opens. Anything that needs the parts starts by itself once they are ready.</li>
-      <li>Levels can change while the song plays.</li>
-      <li>The floppy disk in the card header saves the current settings as defaults, the arrow next to it restores them.</li>
+      <li>Reset Mute &amp; Solo clears all M and S buttons while keeping your levels and balance.</li>
+      <li>Double-click a volume slider to return to 0 dB or a balance control to centre it. Hold Shift for fine balance adjustments.</li>
+      <li>The Click channel combines the count-in, metronome and pause fills. Pan it all the way left to hear all three in your left ear.</li>
+      <li>In Stems, Auto hides quiet channels. Click an instrument tile to show it again. Hiding a channel leaves its audio in the mix.</li>
+      <li>Reduce lead guitar tries to turn down the solo while keeping the rhythm guitar. This experimental feature depends on how the track was mixed.</li>
     </ul>
-    <figure><img src="/guide/img/backing-en.png" alt="Backing track" loading="lazy"></figure>
-    <figure><img src="/guide/img/busy-en.png" alt="Backing track" loading="lazy"></figure>
+    <figure><img src="/guide/img/backing-en.png" alt="Mixer and backing tracks" loading="lazy"></figure>
+    <figure><img src="/guide/img/busy-en.png" alt="Mixer and backing tracks" loading="lazy"></figure>
   </section>
   <section id="s10">
-    <h2>Song memory and undo</h2>
+    <h2>Song settings and undo</h2>
     <ul>
       <li>The app remembers what you set for each song (tempo, the “1”, count-in, part levels, speed, key, click, pauses, loop and markers) and brings it back the next time the song opens.</li>
+      <li>Open File → Settings… on Windows or Count-In → Settings… on Mac. In Songs, set speed, count-in, metronome and pause fills for new songs.</li>
+      <li>Copy from this song uses the current song’s settings as defaults for new songs. Use new song defaults applies those defaults to the open recording.</li>
       <li>⌘Z undoes a change of the tempo, the “1”, pauses and markers, and ⇧⌘Z redoes it. On Windows these are Ctrl+Z and Ctrl+Y.</li>
       <li>Recent songs are on the start screen and under File → Open Recent.</li>
     </ul>
   </section>
   <section id="s11">
-    <h2>Set list and pedal</h2>
+    <h2>Rehearsal mode and setlists</h2>
     <ul>
+      <li>Press F11 to enter rehearsal mode. Press Esc or click Back to exit. In View, enable Frequency colours or Stem waveforms to see more detail.</li>
+      <li>Use Settings → Interface → Show chords or View → Chords. Both controls share the same saved preference.</li>
+      <li>Use File → Library to find a song and File → Set lists to arrange songs in order. Open Practice for your practice history and the mini player.</li>
+      <li>In Practice → Shortcuts and MIDI pedal, assign controls for playback, looping, speed and song changes. For a pedal, choose the MIDI input, CC or Note, and the command number.</li>
+      <li>To record your part, put on headphones, select a passage and choose Practice → Record takes. Select the input and click Record. Recording uses the original speed and pitch. Compare takes with the mix or on their own. Takes stay on your computer.</li>
       <li>Open or drop several songs at once and they become a set list. The N and P keys open the next and the previous song.</li>
       <li>A page-turner pedal sends PageDown and PageUp. PageDown starts and stops playback, PageUp plays again.</li>
     </ul>
@@ -188,7 +203,8 @@
   <section id="s12">
     <h2>Saving</h2>
     <ul>
-      <li>“Save” writes the track with the count-in, the hi-hat in pauses and the chosen part levels.</li>
+      <li>Save exports your track levels and includes the count-in and pause fills if enabled.</li>
+      <li>To save a passage with a count-in, select it on the waveform and choose Actions… → Export Selection…</li>
       <li>Multitrack for a DAW writes a folder with the parts as WAV, the click grid and tempo map as MIDI and, if you like, the click as a WAV of its own. Every file starts on bar 1. Put them at the project start and the DAW bars match the song.</li>
       <li>By default the format matches the source. MP3 320 kbps, FLAC, ALAC and WAV are available; tags and cover art carry over.</li>
       <li>“Even loudness” brings the file to −14 LUFS, as on streaming services, so backing tracks from different albums play equally loud. Peaks stay at −1 dB at most.</li>
@@ -205,22 +221,28 @@
       <li>← and → jump to the previous and next pause.</li>
       <li>L toggles the loop, M adds a section marker, 1–9 jump to the markers.</li>
       <li>N and P open the next and the previous song of the set list.</li>
-      <li>⌘G goes to a bar, ⌘[ and ⌘] make it slower and faster.</li>
+      <li>⌘G opens Go to Bar. ⌘[ and ⌘] change speed by five percentage points.</li>
       <li>⌘Z undoes a change, ⇧⌘Z redoes it.</li>
       <li>⌘+ and ⌘− zoom the waveform, ⌘0 shows the whole track.</li>
       <li>On Windows, Ctrl works in place of ⌘, and Ctrl+Y redoes a change.</li>
     </ul>
   </section>
   <section id="s14">
-    <h2>Models</h2>
+    <h2>Performance and cache</h2>
     <ul>
+      <li>On slower computers, keep Settings → System → Reduce background work during playback enabled. Heavy audio preparation waits until playback stops. When you need to wait, the app shows progress and an estimated time if available.</li>
+      <li>Slowing down a song with the mixer active can take time on the first pass. When the settings match, playback reuses prepared audio.</li>
+      <li>In Settings → Cache, clear stems, playback audio or tempo analysis separately. Song edits stay intact. The app rebuilds the cleared data when needed.</li>
+      <li>If the panels do not fit, drag the divider below the playback controls. In Settings → Interface, choose a scale from 80% to 125%. Restart to apply the new scale.</li>
       <li>Analysis and separation need models, about 780 MB. The app downloads them once on first launch.</li>
       <li>An assets folder next to the app works too, so the models can travel with it on a flash drive.</li>
     </ul>
   </section>
   <section id="s15">
-    <h2>If something goes wrong</h2>
+    <h2>Updates and help</h2>
     <ul>
+      <li>Count-In checks for updates at startup. For regular releases, choose Settings → Updates → Update channel → Stable.</li>
+      <li>On Windows, choose Help → Check for Updates… On Mac, choose Count-In → Check for Updates… When the download finishes, click Restart to Update. If the downloads page opens, get the build for your system.</li>
       <li>Help → Report a Problem… sends your description to the author. If you agree, details about the computer and the app log go with it; no audio is sent, though the log may name the songs you opened.</li>
     </ul>
   </section>
