@@ -208,14 +208,19 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             library = LibraryDialog(w)
             library.resize(880, 425)
 
-            def capture_library(_result):
+            def capture_library():
+                if w.library_index.job is not None:
+                    return
+                wait.stop()
                 library.sort.setCurrentIndex(2)
                 app.processEvents()
                 library.grab().save(str(GUIDE / f"library{sfx}.png"))
                 library.accept()
 
-            library.job.signals.done.connect(capture_library)
-            library.job.signals.failed.connect(library.reject)
+            wait = QTimer(library, interval=50, timeout=capture_library)
+            wait.start()
+            QTimer.singleShot(15000, library, library.reject)
+            w.library_index.failed.connect(library.reject)
             if not library.exec():
                 raise RuntimeError("Could not capture the demo library")
             w.close()

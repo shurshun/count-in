@@ -23,7 +23,7 @@ html[lang=en] [lang=ru], html[lang=ru] [lang=en] { display: none !important; }
 :root:not([data-theme=dark]) .dark-only, :root[data-theme=dark] .light-only { display: none !important; }
 
 /* Nav */
-nav { display: flex; align-items: center; gap: 8px; padding: 16px 0; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 16px 0; }
 nav .name { font-weight: 700; font-size: 18px; margin-right: auto; display: flex; align-items: center; gap: 10px; text-decoration: none; color: inherit; }
 nav .name img { width: 28px; height: 28px; }
 nav a.link, nav a.lang, nav button {
@@ -89,7 +89,9 @@ h3.os svg { width: 20px; height: 20px; flex: none; fill: currentColor; }
 .seg button[aria-pressed=true] { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
 
 @media (max-width: 760px) {
-  nav a.link { display: none; }
+  nav { gap: 4px; }
+  nav a.link:not(.gh) { order: 1; white-space: nowrap; }
+  nav a.gh, nav button, nav a.lang { padding-inline: 6px; }
   nav a.gh { display: inline-flex; }
   nav a.gh span { display: none; }
   .seg { grid-template-columns: repeat(2, 1fr); }
@@ -129,6 +131,7 @@ footer { padding: 88px 0 40px; color: var(--muted); font-size: 14px; text-align:
   .hero { padding-top: 16px; }
   #demo .wave { height: 90px; }
   #demo { min-height: 289px; }
+  header nav a.link:not(.gh) { flex: 1 0 40%; text-align: center; }
   .shot { margin-top: 40px; }
   section { padding-top: 64px; }
 }
