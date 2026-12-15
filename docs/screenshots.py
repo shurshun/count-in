@@ -15,6 +15,7 @@ from PySide6.QtCore import QPoint, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter
 
 from countin import gui, i18n
+from countin.library import LibraryDialog
 from countin.core import io, songs
 from countin.i18n import _
 
@@ -101,6 +102,14 @@ def run(song: Path, lang: str, tmp: Path) -> None:
 
     # Each run starts from a song nobody has opened, with the settings of a fresh install
     songs.folder = lambda: tmp / f"songs-light{sfx}"
+    # Only the public demo mixes may appear in the library screenshot.
+    imports = tmp / f"imports{sfx}"
+    imports.mkdir()
+    songs.imports_dir = lambda: imports
+    for mix, title in (("countin", "Count-in"), ("noguitar", "Guitar practice"), ("novocals", "Vocal practice")):
+        subprocess.run([io.tool("ffmpeg"), "-v", "error", "-i", str(OUT.parent / "demo" / f"{mix}.mp3"),
+                        "-map", "0:a", "-c", "copy", "-map_metadata", "-1", "-metadata", "artist=Demo Artist",
+                        "-metadata", f"title={title}", str(imports / f"{mix}.mp3")], check=True)
 
     w = gui.Window()
     w.models_warm = True
@@ -195,6 +204,20 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             w.hide_busy()
             for name, widget in (("tempo", w.bpm_spin), ("count", w.style_seg), ("backing", w.guitar)):
                 card_of(widget).grab().save(str(GUIDE / f"{name}{sfx}.png"))
+            timer.stop()
+            library = LibraryDialog(w)
+            library.resize(880, 425)
+
+            def capture_library(_result):
+                library.sort.setCurrentIndex(2)
+                app.processEvents()
+                library.grab().save(str(GUIDE / f"library{sfx}.png"))
+                library.accept()
+
+            library.job.signals.done.connect(capture_library)
+            library.job.signals.failed.connect(library.reject)
+            if not library.exec():
+                raise RuntimeError("Could not capture the demo library")
             w.close()
             app.quit()
 

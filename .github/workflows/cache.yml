@@ -1,4 +1,4 @@
-name: cache
+name: Desktop caches
 
 # Fills the build caches on main. PRs and tags restore caches saved on main but never each other's, and main
 # itself builds nothing, so without this every PR fetched the models and built ffmpeg again.
@@ -19,10 +19,13 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
+  pull_request_target:
+    types: [closed]
 
 jobs:
   # A push that only bumps the version leaves every cache key as it was.
   changes:
+    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -48,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-26]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -57,6 +60,17 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+
+      # A release bump doesn't change dependencies. Share this key with the main cache warm-up.
+      - name: Normalize the lock file for caching
+        shell: bash
+        run: |
+          awk 'skip && /^version = /{skip=0; next} /^name = "countin"$/{skip=1} 1' uv.lock > .ci-dependencies.lock
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .ci-dependencies.lock
+      - run: uv sync --locked
 
       - name: ffmpeg cache (macOS)
         if: runner.os == 'macOS'
@@ -80,26 +94,31 @@ jobs:
         if: runner.os == 'macOS'
         id: image
         run: echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-      # uv.lock without the project's own version, so a release bump keeps the key.
-      - name: lock hash (macOS)
-        if: runner.os == 'macOS'
-        id: lock
-        run: echo "hash=$(awk 'skip && /^version = /{skip=0; next} /^name = "countin"$/{skip=1} 1' uv.lock | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Core ML cache (macOS)
         if: runner.os == 'macOS'
         id: coreml-cache
         uses: actions/cache@v6
         with:
           path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
-          key: coreml-${{ steps.image.outputs.image }}-${{ steps.lock.outputs.hash }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
-      - uses: astral-sh/setup-uv@v10.3.3
-        if: runner.os == 'macOS' && steps.coreml-cache.outputs.cache-hit != 'true'
-        with:
-          enable-cache: true
+          key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
       - name: Core ML export (macOS)
         if: runner.os == 'macOS' && steps.coreml-cache.outputs.cache-hit != 'true'
         env:
           COUNTIN_ASSETS: ${{ github.workspace }}/models
         run: |
-          uv sync --locked
           uv run python -c "from countin.core import accel, assets; accel.export_coreml(assets.data_dir() / accel.COREML)"
+
+  # Use the base workflow only. No checkout or code from the closed PR.
+  clean-pr:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Drop caches scoped to the closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]] || exit 1
+          gh cache delete --repo "$GITHUB_REPOSITORY" --ref "refs/pull/$PR/merge" --all --succeed-on-no-caches
