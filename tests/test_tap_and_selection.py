@@ -1,10 +1,11 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication, QListWidget, QMenu
 
 from countin import gui
 from countin.core import analyze, songs, tempo, timeline
@@ -313,7 +314,7 @@ def test_remove_whole_guitar_pro_import(wave_window, tmp_path, monkeypatch, lega
     assert w.remove_gp_a.isEnabled()
 
     def respond(dialog):
-        assert not dialog.findChildren(gui.QListWidget)
+        assert not dialog.findChildren(QListWidget)
         buttons = dialog.findChildren(gui.QPushButton)
         assert len(buttons) == 2
         cancel = next(b for b in buttons if b.isDefault())
@@ -841,7 +842,7 @@ def test_song_and_recording_cards_close_and_reset(wave_window):
     assert (w.subtitle.text(), w.title.text(), w.album_l.text()) == ("Artist", "Song", "Album · 2008")
     assert w.length_l.text() == "4:07" and w.format_l.text() == "FLAC"
     assert "16" in w.file_l.text() and "44.1" in w.file_l.text()
-    buttons = (w.open_b, w.downloads_b, w.save_b, w.close_b)
+    buttons = (w.open_b, w.library_b, w.save_b, w.close_b)
     assert all(b.isVisible() and b.height() == w.open_b.height() for b in buttons)
     assert all(a.geometry().right() < b.x() for a, b in zip(buttons, buttons[1:]))
     QTest.mouseClick(w.close_b, Qt.LeftButton)
@@ -1366,3 +1367,87 @@ def test_prefetch_next_speed(wave_window,qt_app):
         assert next(iter(entries))[8][0].speed == pytest.approx(.9)
     finally:
         w.play_start=w.ready_preview=None
+
+
+def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_path, monkeypatch):
+    from countin import library, studio
+    from countin.core import io
+
+    w = wave_window
+    root = tmp_path / "imports"
+    root.mkdir()
+    monkeypatch.setattr(songs, "imports_dir", lambda: root)
+    monkeypatch.setattr(studio, "artwork", lambda p: tmp_path / "cache" / (Path(p).name + ".jpg"))
+    track = root / "Example - 01234567.flac"
+    copy = root / "Example - abcdef01.flac"
+    local = tmp_path / "recent.mp3"
+    audio = np.zeros((44100, 2), dtype=np.float32)
+    info = io.AudioInfo(44100, 2, codec="flac", bits=24)
+    io.encode(audio, info, track)
+    copy.write_bytes(track.read_bytes())
+    io.encode(audio, info, local)
+    (root / "loading.part").write_bytes(b"unfinished")
+    QSettings().setValue(gui.RECENT_KEY, [str(local), str(track)])
+    studio.save("library", {str(track): {"position": 0.5, "star": True, "bpm": 120}})
+    calls = []
+    probe = io.probe
+
+    def record(path, **kwargs):
+        calls.append(path)
+        return probe(path, **kwargs)
+
+    monkeypatch.setattr(io, "probe", record)
+
+    def show():
+        d = library.LibraryDialog(w)
+        d.show()
+        for _i in range(500):
+            QTest.qWait(10)
+            if d.grid.count() == 2 and all(data.get("codec") for data in d.files.values()):
+                return d
+        pytest.fail("library scan failed")
+
+    assert not w.music_token and w.library_b.isEnabled()
+    d = show()
+    assert set(calls) == {local, track}
+    assert d.files[str(track)]["copies"] == [str(copy)]
+    d.modes.button(4).click()
+    assert d.grid.item(0).data(Qt.UserRole) == str(local)
+    d.sort.setCurrentIndex(3)
+    assert d.grid.item(0).data(Qt.UserRole) == str(track)
+    d.modes.button(5).click()
+    assert d.grid.count() == 1 and d.paths() == [str(track)]
+    assert "FLAC" in d.details.text() and "24" in d.details.text() and "44.1" in d.details.text()
+    assert d.resume.isEnabled() and d.star.isEnabled()
+    d.study.click()
+    d.modes.button(2).click()
+    assert d.paths() == [str(track)]
+    d.reject()
+    calls.clear()
+    d = show()
+    assert not calls
+    assert d.data(str(track))["star"] and d.data(str(track))["status"] == 2
+    assert copy.exists()
+    d.reject()
+    io.encode(audio[:22050], info, local)
+    d = show()
+    assert calls == [local]
+    d.reject()
+
+
+def test_library_tile_and_menu_open_same_dialog(wave_window, tmp_path, monkeypatch):
+    from countin import library
+
+    w = wave_window
+    monkeypatch.setattr(songs, "imports_dir", lambda: tmp_path)
+    dialogs = []
+
+    def close():
+        dialog = QApplication.activeModalWidget()
+        dialogs.append(isinstance(dialog, library.LibraryDialog))
+        dialog.reject()
+
+    for action in (w.library_b.click, w.library_a.trigger):
+        QTimer.singleShot(20, close)
+        action()
+    assert dialogs == [True, True]

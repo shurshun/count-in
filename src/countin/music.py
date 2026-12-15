@@ -5,7 +5,8 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from . import i18n
-from .core import assets, cloud
+from .core import cloud
+from .core.songs import imports_dir
 from .i18n import _
 
 ROOT = "/v1/music"
@@ -24,10 +25,6 @@ def get(job, path, token, *, attempts=4, **kwargs):
                        if i18n.language() == "ru" else ("Service busy. Retrying…" if busy else "Retrying request…"))
             if job.cancelled.wait(5 if busy else 2 ** attempt):
                 job.check_cancel()
-
-
-def imports_dir() -> Path:
-    return assets.data_dir() / "imports"
 
 
 def artists(job, token, query):
