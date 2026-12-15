@@ -985,8 +985,19 @@ def test_switches_keep_controls_and_wave_in_place(wave_window):
 
     for width, height in [(1280, 720), (2056, 1290)]:
         w.resize(width, height)
-        QTest.qWait(80)
+        # Resizing posts nested Qt layout requests. A single wait can finish
+        # during the first paint, before the splitter gets its final height.
         before = geometry()
+        stable = 0
+        for _ in range(50):
+            QTest.qWait(20)
+            current = geometry()
+            stable = stable + 1 if current == before and not w.fit_timer.isActive() else 0
+            before = current
+            if stable == 3:
+                break
+        else:
+            pytest.fail("Editor layout did not settle after resize")
         for switch in (*switches, *reversed(switches)):
             QTest.mouseClick(switch, Qt.LeftButton)
             QTest.qWait(25)
