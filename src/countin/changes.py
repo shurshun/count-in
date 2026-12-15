@@ -8,6 +8,12 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.9", "2026-12-15", [
+        ("**Interface scale.** On smaller screens, choose 80%, 90% or 100% at startup. Count-In suggests 90% and remembers your choice. If you already set a scale, it stays in place.",
+         "**Масштаб интерфейса.** На небольших экранах при запуске можно выбрать 80%, 90% или 100%. Count-In предлагает 90% и запоминает выбор. Если ты уже настроил масштаб, он сохранится."),
+        ("**Restart when ready.** Apply the new scale now and reopen the files you launched with, or wait until the next start. You can change the scale later in Settings → Interface.",
+         "**Перезапуск на выбор.** Примени масштаб сразу или при следующем запуске. При перезапуске программа откроет переданные ей файлы. Изменить масштаб можно в разделе «Настройки → Интерфейс»."),
+    ]),
     ("0.12.8", "2026-12-14", [
         ("**Speed trainer.** Click Trainer above the waveform. Pick a starting speed, target, step, passes and rest time. The button shows your speed and goal. Click it again to adjust or stop training.",
          "**Тренажёр скорости.** Нажми «Тренажёр» над волной. Задай начальную скорость, цель, шаг, число повторов и перерыв. Кнопка показывает текущую скорость и цель. Нажми ещё раз, чтобы изменить настройки или остановиться."),
