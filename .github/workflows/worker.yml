@@ -1,4 +1,4 @@
-name: worker
+name: RunPod image
 
 # Builds the RunPod separation worker image (runpod/Dockerfile) and pushes it to GHCR.
 on:

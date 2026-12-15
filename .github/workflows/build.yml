@@ -1,11 +1,15 @@
 name: build
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('PR #{0} · {1} → {2}', github.event.number, github.head_ref, github.base_ref) ||
+      github.ref_type == 'tag' && format('Stable · Release · {0}', github.ref_name) ||
+      format('Build · {0}', github.ref_name) }}
 
 # PRs check every code change; tags publish a release. Docs, the site and the promo video skip the build.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v-dev-macos-*"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "promo/**"]
+    paths-ignore: ["**.md", "docs/**", "promo/**", "backend/**"]
   workflow_dispatch:
 
 jobs:
@@ -77,7 +81,7 @@ jobs:
     needs: [changes, reuse]
 
     # Tags without a PR build to reuse and manual runs always build; a failed check builds too.
-    if: ${{ !cancelled() && needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
+    if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/v-dev-macos-') && needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -85,9 +89,13 @@ jobs:
           - os: windows-latest
             name: Count-In-windows-x64
             cli: dist/Count-In/countin
-          - os: macos-15
+          - os: macos-latest
             name: Count-In-macos-arm64
             cli: dist/Count-In.app/Contents/MacOS/countin
+    # A new revision supersedes just the same PR and OS, never a release.
+    concurrency:
+      group: desktop-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.run_id }}-${{ matrix.os }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -103,16 +111,23 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, pyproject $v" >&2; exit 1; }
-      - uses: astral-sh/setup-uv@v10.3.3  # setup-uv publishes exact version tags only
+      # A release bump doesn't change dependencies. Share this key with the main cache warm-up.
+      - name: Normalize the lock file for caching
+        shell: bash
+        run: |
+          awk 'skip && /^version = /{skip=0; next} /^name = "countin"$/{skip=1} 1' uv.lock > .ci-dependencies.lock
+      - uses: astral-sh/setup-uv@v10.4.2  # setup-uv publishes exact version tags only
         with:
           enable-cache: true
+          cache-dependency-glob: .ci-dependencies.lock
+          save-cache: false
 
       # LGPL builds only: libmp3lame is LGPL, nothing GPL goes into the bundle.
       - name: ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: |
           # Dated build pinned by hash. BtbN prunes old autobuilds; on a 404 move to a newer one and update both lines.
-          curl -fsSL -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-n8.1.4-24-ge1b5b997de-win64-lgpl-8.1.zip
+          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-n8.1.4-24-ge1b5b997de-win64-lgpl-8.1.zip
           echo "e514897c53902d0337574bce0f10ede9365396406150e54272814f58727fb785  ff.zip" | sha256sum -c -
           7z x -y ff.zip > /dev/null
           mkdir -p bin
@@ -122,7 +137,7 @@ jobs:
       - name: ffmpeg cache (macOS)
         if: runner.os == 'macOS'
         id: ffmpeg-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: bin
           key: ffmpeg-macos-${{ hashFiles('packaging/build_ffmpeg.sh') }}
@@ -133,7 +148,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -m 'not slow' -q
 
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: models
           key: models-${{ hashFiles('packaging/fetch_models.sh') }}
@@ -146,19 +161,24 @@ jobs:
         if: runner.os == 'macOS'
         id: image
         run: echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-      # uv.lock without the project's own version, so a release bump keeps the key.
-      - name: lock hash (macOS)
-        if: runner.os == 'macOS'
-        id: lock
-        run: echo "hash=$(awk 'skip && /^version = /{skip=0; next} /^name = "countin"$/{skip=1} 1' uv.lock | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Core ML cache (macOS)
         if: runner.os == 'macOS'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
-          key: coreml-${{ steps.image.outputs.image }}-${{ steps.lock.outputs.hash }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
+          key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
 
-      - run: uv run pyinstaller packaging/countin.spec --noconfirm --distpath dist --workpath build/work
+      - name: Package desktop app
+        run: |
+          set -eo pipefail
+          uv run pyinstaller packaging/countin.spec --noconfirm --distpath dist --workpath build/work 2>&1 | tee "$RUNNER_TEMP/pyinstaller.log"
+          {
+            echo "### PyInstaller · $RUNNER_OS"
+            echo '~~~'
+            grep -E 'INFO: (Building (Analysis|PYZ|PKG|EXE|COLLECT|BUNDLE)|Build complete)' "$RUNNER_TEMP/pyinstaller.log" || true
+            du -sh dist/*
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Smoke test of the shipped bundle: 12 s of clicks at 120 BPM through detection, separation and mp3 export.
       # The bundle carries no models; the smoke tests take them from the fetched models/ folder.
@@ -170,7 +190,10 @@ jobs:
           COUNTIN_ACCEL: ${{ runner.os == 'Windows' && 'torch' || '' }}
         run: |
           uv run python -c "import numpy as np, soundfile as sf; sr=44100; x=np.zeros((12*sr,2),np.float32); [x.__setitem__(slice(int(t*sr),int(t*sr)+400), 0.8) for t in np.arange(1,12,0.5)]; sf.write('smoke.wav', x, sr)"
-          ${{ matrix.cli }} --version
+          expected=$(uv version --short)
+          actual=$(${{ matrix.cli }} --version)
+          echo "Bundle version: $actual"
+          [ "$actual" = "$expected" ] || { echo "Expected $expected, got $actual" >&2; exit 1; }
 
           # A real HTTPS request from the bundle. An HTTP error such as the shared runner IP hitting
           # the API rate limit still proves TLS works; certificate and network errors fail the step.
@@ -213,14 +236,16 @@ jobs:
   sign-macos:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
     needs: [reuse, build]
-    runs-on: macos-15
+    runs-on: macos-latest
     environment: release
     permissions:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: Count-In-macos-arm64.zip
           run-id: ${{ needs.reuse.outputs.run || github.run_id }}
@@ -261,7 +286,7 @@ jobs:
           key="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$NOTARY_KEY_P8" > "$key"
           auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
-          ditto -c -k --keepParent unpacked/Count-In.app notarize.zip
+          ditto -c -k --zlibCompressionLevel 1 --keepParent unpacked/Count-In.app notarize.zip
           xcrun notarytool submit notarize.zip "${auth[@]}" --wait --timeout 1h --output-format json > result.json
           cat result.json
           if [ "$(jq -r .status result.json)" != Accepted ]; then
@@ -269,6 +294,7 @@ jobs:
             exit 1
           fi
           xcrun stapler staple unpacked/Count-In.app
+          xcrun stapler validate unpacked/Count-In.app
           spctl --assess --type execute -vv unpacked/Count-In.app
           mkdir signed
           ditto -c -k --zlibCompressionLevel 1 --keepParent unpacked/Count-In.app signed/Count-In-macos-arm64.zip
@@ -279,7 +305,7 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/sign.keychain-db" || true
           rm -f "$RUNNER_TEMP/notary.p8"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: signed-macos
           path: signed/Count-In-macos-arm64.zip
@@ -287,7 +313,7 @@ jobs:
 
   release:
     # On a tag the changes check is skipped, and a skipped ancestor would skip this job too; check build directly.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.sign-macos.result == 'success' && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') && needs.sign-macos.result == 'success' && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
     needs: [reuse, build, sign-macos]
     runs-on: ubuntu-latest
     permissions:
@@ -295,19 +321,29 @@ jobs:
       actions: read
     steps:
       # The Windows bundle from the reused PR run or this one; the macOS bundle signed in this run.
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: Count-In-windows-x64.zip
           run-id: ${{ needs.reuse.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           skip-decompress: true
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: signed-macos
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3
         with:
           name: Count-In ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, 'rc') }}  # v0.10.0rc1 never becomes the latest release
           files: "*.zip"
           fail_on_unmatched_files: true
+
+  queue-dev:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && !contains(github.ref_name, 'rc') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') }}
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/dev-after-stable.yml
+    with:
+      stable_tag: ${{ github.ref_name }}
