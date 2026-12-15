@@ -873,6 +873,31 @@ def test_album_tint_keeps_title_legible_and_changes_with_cover(wave_window):
     assert len(backgrounds) == 3
 
 
+def test_wave_tips_fit_when_text_and_available_space_change(wave_window, qt_app):
+    w = wave_window
+    w.setStyleSheet(gui.style_sheet(qt_app))
+    wave, card = w.wave, w.wave.tips
+    w.show_busy("Count-In", "", .5, "0:10", docked=True)
+    w.tip_timer.stop()
+    wave.setFixedSize(1120, 218)
+    qt_app.processEvents()
+    tips = [*gui.TIPS, *(gui.i18n.EN[t] for t in gui.TIPS)]
+    for text in ["Home", "Home " * 17, *tips]:
+        card.set(gui.keys(text), True)
+        wave._place_overlay()
+        qt_app.processEvents()
+        assert card.isVisible(), text
+        assert card.text.height() >= card.text.heightForWidth(card.text.width()), text
+        assert 0 <= card.y() and card.geometry().bottom() < wave.height() - wave.RULER
+        assert not card.geometry().intersects(wave.pill.geometry())
+    wave.setFixedHeight(46)
+    qt_app.processEvents()
+    assert not card.isVisible() and card.text.text() in wave.pill.toolTip()
+    wave.setFixedHeight(218)
+    qt_app.processEvents()
+    assert card.isVisible() and card.text.text() not in wave.pill.toolTip()
+
+
 def test_compact_wave_and_first_beat_drag(wave_window):
     w = wave_window
     w.setStyleSheet(gui.style_sheet(QApplication.instance()))
