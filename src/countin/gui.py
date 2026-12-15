@@ -1079,6 +1079,14 @@ class TipCard(QFrame):
     def set(self, text: str, tip: bool):
         self.badge.setPixmap(self.badges["tip" if tip else "music"])
         self.text.setText(text.removeprefix("♪").strip())
+        self.layout().invalidate()
+
+    def fit_height(self, width, available):
+        """Leave the type size alone when a short waveform needs tighter padding."""
+        self.ensurePolished()
+        pad = 4 if available < 150 else 10
+        self.layout().setContentsMargins(12, pad, 14, pad)
+        return self.heightForWidth(width)
 
 
 def card(title: str, *buttons: QWidget) -> tuple[QFrame, QGridLayout]:
@@ -3152,7 +3160,7 @@ class Window(QMainWindow):
         tip = True  # music lines are off until a better set is chosen
         text = keys(_(random.choice(TIPS)))
         if self.sep_job and self._full_stems() is None and self._filling() and self.settings().levels:
-            text = _("Паузы с хай-хэтом появятся после разделения на дорожки, потому что их ищут без убранных инструментов")
+            text = _("Паузы найдём после разделения, без приглушённых дорожек")
         self.prog_phrase.setText(text)
         self.wave.busy.phrase.setText(text)
         self.wave.tips.set(text, tip)
