@@ -4,13 +4,13 @@ const { createHash, randomUUID } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const backend = createRequire(process.cwd() + "/package.json");
-const { Miniflare } = createRequire(backend.resolve("wrangler"))("miniflare");
+const { Miniflare, convertV4MiniflareOptions } = createRequire(backend.resolve("wrangler"))("miniflare");
 
 async function check() {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, scriptPath: "dist/index.js", d1Databases: ["DB"],
     bindings: { MAX_SECONDS: "720", OVERLAP: "4" },
-  });
+  }));
   try {
     const db = await mf.getD1Database("DB");
     const sql = readFileSync("schema.sql", "utf8").replace(/^--.*$/gm, "");
