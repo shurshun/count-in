@@ -1,0 +1,44 @@
+name: Worker and documentation
+on:
+  pull_request:
+    paths:
+      - backend/**
+      - docs/**
+      - src/countin/help.py
+      - src/countin/i18n.py
+      - src/countin/changes.py
+      - .github/workflows/checks.yml
+      - .github/scripts/check-*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: npm install --no-audit --no-fund --no-package-lock
+      - run: npx --no-install wrangler deploy --dry-run --outdir dist
+      - run: node ../.github/scripts/check-worker.cjs
+
+  guides:
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - run: uv run --no-project --python 3.12 docs/build_site.py
+      - run: git diff --exit-code -- docs
+      - run: uv run --no-project --python 3.12 .github/scripts/check-guides.py
