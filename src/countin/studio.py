@@ -5,10 +5,10 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QSettings, QStandardPaths, QSize
+from PySide6.QtCore import Qt, QSettings, QStandardPaths, QSize, QIODevice, QSaveFile
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton,
     QSpinBox, QVBoxLayout, QAbstractItemView, QSlider, QGridLayout, QButtonGroup,
     QApplication, QFrame, QListWidgetItem, QProgressBar, QSizePolicy, QStyle, QWidget,
@@ -64,15 +64,22 @@ def panel(owner, title, width=600):
     return dialog, layout
 
 
+def close_button(window):
+    """Use the title-bar close path, including each window's cancellation guards."""
+    button = QPushButton(_("Закрыть"), objectName="dialogClose", autoDefault=False,
+                         cursor=Qt.PointingHandCursor, clicked=window.close)
+    button.setStyleSheet("QPushButton#dialogClose {border:1px solid rgba(128,145,166,125);"
+                         "min-height:34px; max-height:34px;"
+                         "border-radius:18px; padding:0 14px; font-size:14px; font-weight:600;"
+                         "background:rgba(128,145,166,25)}"
+                         "QPushButton#dialogClose:hover {border-color:palette(highlight)}"
+                         "QPushButton#dialogClose:pressed {background:rgba(128,145,166,65)}")
+    return button
+
+
 def buttons(dialog, layout, label=None):
-    box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-    box.button(QDialogButtonBox.Cancel).setText(_("Отмена"))
-    ok = box.button(QDialogButtonBox.Ok)
-    ok.setObjectName("go")
-    ok.setText(label or _("Применить"))
-    box.accepted.connect(dialog.accept)
-    box.rejected.connect(dialog.reject)
-    layout.addWidget(box)
+    ok = QPushButton(label or _("Применить"), objectName="go", default=True, clicked=dialog.accept)
+    row(layout, close_button(dialog), None, ok)
     return dialog.exec() == QDialog.Accepted
 
 
@@ -296,9 +303,12 @@ def remember_cover(path, image):
     target = artwork(path)
     try:
         target.parent.mkdir(parents=True,exist_ok=True)
-        image.scaled(240,240,Qt.KeepAspectRatio,Qt.SmoothTransformation).save(str(target),"JPEG")
+        output = QSaveFile(str(target))
+        if output.open(QIODevice.WriteOnly) and image.save(output, "JPEG", 95):
+            return output.commit()
     except OSError:
         pass
+    return False
 
 
 def history(w):
@@ -355,9 +365,9 @@ def song_title(p, data):
     return data.get("title") or Path(p).stem
 
 
-def library(w):
+def library(w, *, recent=False):
     from .library import LibraryDialog
-    LibraryDialog(w).exec()
+    LibraryDialog(w, recent=recent).exec()
 
 
 def setlists(w, name=None, owner=None):
@@ -376,7 +386,7 @@ def setlists(w, name=None, owner=None):
     add = QPushButton(_("Добавить"))
     remove = QPushButton(_("Удалить"))
     start = QPushButton(_("Начать сет"), objectName="go")
-    row(layout, add, remove, None, start)
+    row(layout, close_button(d), None, add, remove, start)
 
     def order():
         return [listing.item(i).data(Qt.UserRole) for i in range(listing.count())]
@@ -455,7 +465,7 @@ def journal(w):
     listing = QListWidget(minimumHeight=150)
     layout.addWidget(listing)
     resume = QPushButton(_("Продолжить"), objectName="go")
-    row(layout, None, resume)
+    row(layout, close_button(d), None, resume)
     monday = now-timedelta(days=now.weekday())
 
     def show_week(offset=0):
@@ -547,6 +557,8 @@ def routine(w):
     refresh()
     buttons_row = QHBoxLayout()
     layout.addLayout(buttons_row)
+    buttons_row.addWidget(close_button(d))
+    buttons_row.addStretch()
     buttons_row.addWidget(QPushButton(_("Добавить"), clicked=add))
     buttons_row.addWidget(QPushButton(_("Удалить"), clicked=remove))
     buttons_row.addWidget(QPushButton(_("Сохранить"), clicked=lambda: d.done(2)))
@@ -575,7 +587,7 @@ def sound_metrics(w, owner):
         fields.append(value)
     layout.addWidget(QLabel(_("CPU · 100% на одно ядро"), objectName="secondary"))
     copy = QPushButton(_("Копировать отчёт"), objectName="go")
-    row(layout, None, copy)
+    row(layout, close_button(d), None, copy)
 
     def dry():
         return w.player.dry if w.play_start is not None else 0
@@ -665,7 +677,7 @@ def mixes(w):
     remove_b = QPushButton(_("Удалить"))
     apply_b = QPushButton(_("Применить"), objectName="go")
     row(layout, label, add_b)
-    row(layout, remove_b, None, apply_b)
+    row(layout, close_button(d), None, remove_b, apply_b)
 
     def tile(name):
         data = bank[name]

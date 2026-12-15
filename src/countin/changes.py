@@ -8,6 +8,16 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.11", "2026-12-15", [
+        ("**Waveform tips.** The tip on the left now adapts to the available space as you resize the window or when the text changes.",
+         "**Подсказки на волне.** Карточка слева подстраивается под длину текста и высоту волны. Если места совсем мало, наведи курсор на индикатор обработки."),
+        ("**Recent songs.** Open a song from its card on the start screen. The last song you opened is on the left. If the row fills up, click … to see the rest in Library → Recent.",
+         "**Недавние песни.** На стартовом экране появились карточки с обложками. Последняя открытая песня находится слева. Если все карточки не помещаются, нажми «…», чтобы перейти в «Библиотека → Недавние»."),
+        ("**Sharper covers.** Count-In loads album art in the background and saves a larger thumbnail for the library and start screen. Covers appear as they load, even with the library open.",
+         "**Чёткие обложки.** Count-In загружает обложки в фоне и сохраняет их в более высоком разрешении для библиотеки и стартового экрана. Картинки появляются по мере загрузки, даже если библиотека уже открыта."),
+        ("**Close button.** Look for Close at the bottom left of the library, settings and other windows. You can also press Esc.",
+         "**Кнопка «Закрыть».** В библиотеке, настройках и других окнах она теперь слева внизу. По-прежнему можно нажать Esc."),
+    ]),
     ("0.12.10", "2026-12-15", [
         ("**One library for all your songs.** Click Library next to Open to see recent songs, downloads and favourites. You can open downloaded files offline.",
          "**Единая библиотека.** Рядом с кнопкой «Открыть» появилась «Библиотека». В ней собраны недавние, скачанные и избранные песни. Скачанные файлы можно открывать без интернета."),

@@ -75,7 +75,7 @@ def record_dialog(w):
     if b <= a or not track.key:
         return
     folder = songs.folder().parent/"takes"/track.key/f"{sr}-{a}-{b}"
-    from .studio import panel, meter, row as add_row, clock
+    from .studio import panel, meter, row as add_row, clock, close_button
     from PySide6.QtWidgets import QListWidget, QListWidgetItem, QMessageBox
     from PySide6.QtCore import Qt
     dialog, layout = panel(w, _("Запись дублей"), 625)
@@ -125,6 +125,8 @@ def record_dialog(w):
     status = QLabel(wordWrap=True)
     layout.addWidget(status)
     row = QHBoxLayout()
+    row.addWidget(close_button(dialog))
+    row.addStretch()
     layout.addLayout(row)
     stream = None
     capture = None
