@@ -1270,6 +1270,9 @@ UPDATE_CHANNEL_KEY = "updates/channel"
 FILL_BUILD_KEY = "fill/buildup"
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
+SCALE_KEY = "editor/scale"
+SCALE_OFFER_KEY = "editor/scaleOffered"
+SCALES = (80, 90, 100, 110, 125)
 EDITOR_SPLIT_KEY = "window/compactWaveSplit"
 RESOURCE_MODE_KEY = "playback/conserveResources"
 RECENT_KEY = "recent/files"
@@ -1321,6 +1324,87 @@ def run_dialog(dialog):
         return dialog.exec()
     finally:
         dialog.deleteLater()
+
+
+class ScaleDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent, windowTitle=_("Масштаб интерфейса"))
+        self.restart = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(16)
+        layout.addWidget(QLabel(_("Рекомендуем 90%, чтобы все панели поместились на экране."), wordWrap=True))
+        presets = QFrame(objectName="presets")
+        row = QHBoxLayout(presets)
+        row.setContentsMargins(3, 3, 3, 3)
+        row.setSpacing(2)
+        self.choices = QButtonGroup(self)
+        for pct in SCALES:
+            if pct > 100:
+                continue
+            button = QPushButton(f"{pct}%", objectName="percent", checkable=True, autoDefault=False)
+            button.setChecked(pct == 90)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            row.addWidget(button)
+            self.choices.addButton(button, pct)
+        presets.setStyleSheet("QPushButton#percent { min-height:40px; border-radius:20px; font-size:17px; }")
+        layout.addWidget(presets)
+        layout.addWidget(QLabel(_("Позже масштаб можно изменить в «Настройки → Интерфейс → Масштаб после перезапуска»."),
+                                wordWrap=True, objectName="field"))
+        actions = QHBoxLayout()
+        self.later = QPushButton(_("При следующем запуске"), objectName="scaleLater", autoDefault=False, clicked=self.accept)
+        self.apply = QPushButton(objectName="scaleApply", default=True, clicked=self.apply_now)
+        self.setStyleSheet("""
+            QPushButton#scaleApply, QPushButton#scaleLater { min-height:34px; border-radius:17px; padding:0 14px;
+                font-size:13px; font-weight:600; background:rgba(127,127,127,.13); }
+            QPushButton#scaleApply { background:#0862da; color:white; }
+            QPushButton#scaleApply:hover { background:#1357b6; }
+            QPushButton#scaleLater:hover { background:rgba(127,127,127,.22); }
+        """)
+        actions.addWidget(self.later)
+        actions.addStretch()
+        actions.addWidget(self.apply)
+        layout.addLayout(actions)
+        self.choices.idClicked.connect(self.update_actions)
+        self.update_actions()
+        self.resize(max(470, self.minimumSizeHint().width()), self.sizeHint().height())
+
+    def update_actions(self):
+        changed = self.choices.checkedId() != 100
+        self.later.setVisible(changed)
+        self.apply.setText(_("Применить и перезапустить") if changed else _("Оставить 100%"))
+
+    def apply_now(self):
+        self.restart = self.choices.checkedId() != 100
+        self.accept()
+
+
+def offer_scale(window, settings, area, files):
+    # QScreen already expresses the available desktop in system-scaled logical pixels.
+    if (area.height() > 1080 or settings.contains(SCALE_KEY) or settings.value(SCALE_OFFER_KEY, False, type=bool)
+            or "QT_SCALE_FACTOR" in os.environ or os.environ.get("COUNTIN_SMOKE") or window.current is not None):
+        return False
+    dialog = ScaleDialog(window)
+    accepted = run_dialog(dialog) == QDialog.Accepted
+    settings.setValue(SCALE_OFFER_KEY, True)
+    if accepted:
+        settings.setValue(SCALE_KEY, str(dialog.choices.checkedId()))
+    settings.sync()
+    if not accepted or not dialog.restart or window.current is not None:
+        return False
+    if settings.status() != QSettings.NoError:
+        QMessageBox.warning(window, _("Масштаб интерфейса"), _("Не удалось сохранить масштаб."))
+        return False
+    # Qt reads the scale once, before the first application window exists.
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command += ["-m", "countin.gui"]
+    try:
+        subprocess.Popen([*command, *map(str, files)], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+    except OSError:
+        QMessageBox.warning(window, _("Масштаб интерфейса"), _("Масштаб сохранён. Перезапусти программу вручную."))
+        return False
+    return True
 
 
 class AssetsDialog(QDialog):
@@ -2201,10 +2285,10 @@ class PrefsDialog(QDialog):
         if metrics.enabled:
             monitor.start()
         scale = QComboBox()
-        for pct in (80, 90, 100, 110, 125):
+        for pct in SCALES:
             scale.addItem(f"{pct}%", str(pct))
-        scale.setCurrentIndex(max(0, scale.findData(str(QSettings().value("editor/scale", "100")))))
-        scale.currentIndexChanged.connect(lambda _i: QSettings().setValue("editor/scale", scale.currentData()))
+        scale.setCurrentIndex(max(0, scale.findData(str(QSettings().value(SCALE_KEY, "100")))))
+        scale.currentIndexChanged.connect(lambda _i: QSettings().setValue(SCALE_KEY, scale.currentData()))
         row(g2, _("Масштаб после перезапуска"), scale)
         page(_("Система"), "threshold", performance)
         page(_("Кэш"), "file", cache)
@@ -7676,8 +7760,8 @@ QToolButton#fileTile[accent="true"]:enabled, QPushButton#recent { color:@LINK@; 
 
 def main() -> int:
     name = update.app_name(update.current_version())
-    pct = str(QSettings("Count-In", name).value("editor/scale", "100"))
-    if pct in ("80", "90", "110", "125"):
+    pct = str(QSettings("Count-In", name).value(SCALE_KEY, "100"))
+    if pct != "100" and pct in map(str, SCALES):
         os.environ.setdefault("QT_SCALE_FACTOR", str(int(pct) / 100))
     app = App(sys.argv)
     app.setOrganizationName("Count-In")
@@ -7692,13 +7776,17 @@ def main() -> int:
     app.styleHints().colorSchemeChanged.connect(lambda _scheme: app.setStyleSheet(style_sheet(app)))
     app.setStyleSheet(style_sheet(app))
     w = app.window = Window()
-    # Only real files: the system may pass its own arguments at launch, and those are no reason for an error.
-    w.open_files([path for path in map(Path, sys.argv[1:]) if path.is_file()])
     # Size and place from the last session; the first start fills the screen.
     if not w.restoreGeometry(QSettings().value(GEOMETRY_KEY, b"")):
         w.showMaximized()
     else:
         w.show()
+    # Prompt before opening files or starting background work, so a scale restart is safe.
+    files = [path for path in map(Path, sys.argv[1:]) if path.is_file()]
+    if offer_scale(w, QSettings(), w.screen().availableGeometry(), files):
+        w.close()
+        return 0
+    w.open_files(files)
 
     # CI smoke test: start, show the window, quit; a missing bundled icon fails it.
     if os.environ.get("COUNTIN_SMOKE"):
