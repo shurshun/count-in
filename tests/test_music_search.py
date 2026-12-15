@@ -36,8 +36,8 @@ def song(index):
 
 
 @pytest.mark.parametrize("step", range(4))
-@pytest.mark.parametrize("escape", [False, True])
-def test_exit_at_every_step(dialog, step, escape):
+@pytest.mark.parametrize("exit_via", ["escape", "icon", "footer"])
+def test_exit_at_every_step(dialog, step, exit_via):
     dialog.artist = {"id": 1, "name": "Artist"}
     if step:
         if step >= 2:
@@ -51,11 +51,17 @@ def test_exit_at_every_step(dialog, step, escape):
     QApplication.processEvents()
     assert dialog.step == step and dialog.close_button.isVisible() and dialog.close_button.isEnabled()
     assert dialog.previous.isVisible() == (step > 0)
+    assert dialog.cancel.isVisible() and dialog.cancel.isEnabled()
+    assert dialog.cancel.text() in ("Close", "Закрыть")
+    if step:
+        assert dialog.cancel.geometry().right() < dialog.previous.x()
     if step < 2:
         assert dialog.results.currentItem() is None
         dialog.query.setFocus()
-    if escape:
+    if exit_via == "escape":
         QTest.keyClick(dialog.focusWidget() or dialog, Qt.Key_Escape)
+    elif exit_via == "footer":
+        QTest.mouseClick(dialog.cancel, Qt.LeftButton)
     else:
         QTest.mouseClick(dialog.close_button, Qt.LeftButton)
     assert not dialog.isVisible() and dialog.result() == QDialog.DialogCode.Rejected

@@ -1,3 +1,4 @@
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -318,7 +319,7 @@ def test_remove_whole_guitar_pro_import(wave_window, tmp_path, monkeypatch, lega
         buttons = dialog.findChildren(gui.QPushButton)
         assert len(buttons) == 2
         cancel = next(b for b in buttons if b.isDefault())
-        assert cancel.text() == gui._("Отмена")
+        assert cancel.text() == gui._("Закрыть")
         button = cancel if cancelling else next(b for b in buttons if b != cancel)
         QTimer.singleShot(0, button.click)
         return dialog.exec()
@@ -1191,7 +1192,8 @@ def test_controls_and_studio_dialogs(wave_window, tmp_path, monkeypatch, qt_app)
     controls.mini(w)
     qt_app.processEvents()
     assert w.mini_player.isVisible()
-    w.mini_player.close()
+    w.mini_player.findChild(gui.QPushButton, "dialogClose").click()
+    assert not w.mini_player.isVisible()
     w.parts["guitar"].setValue(-6)
     mix = studio.snapshot(w)
     w.parts["guitar"].setValue(-2)
@@ -1307,10 +1309,10 @@ def test_trainer_button_configures_starts_edits_and_stops(wave_window, qt_app, m
         QTest.mouseClick(w.trainer_b, Qt.LeftButton)
         assert len(dialogs) == before + 1 and dialogs[-1][0] == gui._("Тренажёр скорости")
 
-    click("Отмена")
+    click("Закрыть")
     assert not w.trainer_b.isChecked() and not starts and w.loop is None
     w.loop, w.loop_rate = (1., 4.), .7
-    click("Отмена")
+    click("Закрыть")
     assert dialogs[-1][1] == 70
     w.wave.sel = (5., 9.)
     click("Начать", 85)
@@ -1320,7 +1322,7 @@ def test_trainer_button_configures_starts_edits_and_stops(wave_window, qt_app, m
     assert w.trainer_b.text() == "85 → 100%"
     w._advance_trainer()
     assert w.trainer_b.text() == "90 → 100%"
-    click("Отмена")
+    click("Закрыть")
     assert w.trainer_b.isChecked() and w.trainer_steps == 1 and len(starts) == 1
     click("Применить", 80)
     assert w.loop_rate == .8 and len(starts) == 2 and w.trainer_steps == 0
@@ -1458,6 +1460,145 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     d = show()
     assert calls == [local]
     d.reject()
+
+
+@pytest.mark.parametrize("width,height,expected", [(1024, 768, (512, 384)), (180, 240, (180, 240))])
+def test_upgrade_library_thumbnail_once(qt_app, tmp_path, monkeypatch, width, height, expected):
+    from PySide6.QtGui import QImage
+    from countin import library, studio
+    from countin.core import io
+
+    path = tmp_path / "track.flac"
+    io.encode(np.zeros((4410, 2), np.float32), io.AudioInfo(44100, 2, codec="flac", bits=16), path)
+    # Insert a FLAC PICTURE block after STREAMINFO, using a real JPEG and the bundled probe.
+    art = QImage(width, height, QImage.Format_RGB32)
+    art.fill(Qt.red)
+    source = tmp_path / "source.jpg"
+    assert art.save(str(source))
+    jpeg = source.read_bytes()
+    picture = (struct.pack(">II", 3, 10) + b"image/jpeg"
+               + struct.pack(">6I", 0, width, height, 24, 0, len(jpeg)) + jpeg)
+    raw = path.read_bytes()
+    assert raw[:5] == b"fLaC\x00"
+    path.write_bytes(raw[:42] + b"\x06" + len(picture).to_bytes(3, "big") + picture + raw[42:])
+    cache = tmp_path / "cover.jpg"
+    monkeypatch.setattr(studio, "artwork", lambda p: cache)
+    info = io.probe(path)
+    assert info.cover_stream is not None
+    revision = library.source_revision(path)
+    library.cache_metadata(path, revision, library.metadata(info))
+    old = QImage(240, 240, QImage.Format_RGB32)
+    old.fill(Qt.blue)
+    assert old.save(str(cache))
+    batch = []
+    job = gui.Job(library.scan, [path], tmp_path / "imports")
+    job.signals.decoded.connect(batch.append)
+    job.signals.done.connect(batch.append)
+    job.run()
+    assert any(str(path) in changes for changes, imported in batch if imported is None)
+    result = QImage(str(cache))
+    assert result.size().toTuple() == expected and result.pixelColor(0, 0).red() > 240
+    assert library.scan(gui.Job(library.scan), [path], tmp_path / "imports") == ({}, None)
+
+
+def test_card_keeps_detail_when_moved_to_retina(qt_app, tmp_path):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QIcon, QImage, QPainter
+    from countin import library
+
+    # One source pixel per Retina pixel. Scaling to 1x first loses the stripes.
+    art = QImage(212, 212, QImage.Format_RGB32)
+    art.fill(Qt.white)
+    with QPainter(art) as painter:
+        for x in range(0, 212, 2):
+            painter.drawLine(x, 0, x, 211)
+    source = tmp_path / "art.png"
+    assert art.save(str(source))
+    icon = QIcon(str(source))
+    for dpr in (1., 1.25, 1.5, 2.):
+        target = QImage(212, 212, QImage.Format_RGB32)
+        target.setDevicePixelRatio(dpr)
+        with QPainter(target) as painter:
+            library.paint_cover(painter, QRect(0, 0, 106, 106), icon)
+    assert target.pixelColor(100, 100).red() == 0
+    assert target.pixelColor(101, 100).red() == 255
+
+
+def test_recent_cards_fit_and_more_opens_recent(wave_window, tmp_path, monkeypatch):
+    from countin import library, studio
+    from countin.core import io
+
+    w = wave_window
+    monkeypatch.setattr(songs, "imports_dir", lambda: tmp_path / "imports")
+    monkeypatch.setattr(studio, "artwork", lambda p: tmp_path / (Path(p).name + ".jpg"))
+    paths = []
+    for i in reversed(range(8)):
+        path = tmp_path / f"Track {i}.flac"
+        path.write_bytes(bytes(i + 1))
+        info = io.AudioInfo(44100, 2, codec="flac", bits=16)
+        library.cache_metadata(path, library.source_revision(path), library.metadata(info))
+        paths.append(str(path))
+    QSettings().setValue(gui.RECENT_KEY, paths)
+    w.stack.setCurrentIndex(0)
+    w._show_recent()
+    w.library_index.start()
+    row = w.recent_box
+    grid = row.grid
+    for _i in range(100):
+        QTest.qWait(10)
+        if w.library_index.job is None:
+            break
+    assert grid.count() == 8 and "44.1" in grid.item(0).text()
+    assert [grid.item(i).data(Qt.UserRole) for i in range(8)] == paths
+    for width in (1000, 1650, 920):
+        row.setFixedWidth(width)
+        QTest.qWait(30)
+        shown = [grid.visualItemRect(grid.item(i)) for i in range(8) if not grid.item(i).isHidden()]
+        assert row.more.isVisible() == (width < 8 * grid.gridSize().width())
+        assert len(shown) == (8 if not row.more.isVisible() else (width-52)//grid.gridSize().width())
+        assert all(not rect.isEmpty() and grid.viewport().rect().contains(rect) for rect in shown)
+        assert grid.horizontalScrollBar().maximum() == 0
+
+    tabs = []
+
+    def close():
+        dialog = QApplication.activeModalWidget()
+        tabs.append(dialog.modes.checkedId())
+        dialog.reject()
+
+    QTimer.singleShot(30, close)
+    row.more.click()
+    assert tabs == [4]
+    opened = []
+    monkeypatch.setattr(w, "open_files", opened.append)
+    QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=grid.visualItemRect(grid.item(1)).center())
+    assert opened == [[Path(paths[1])]]
+
+
+@pytest.mark.parametrize("kind", ["library", "pause", "report", "scale", "assets"])
+def test_dialog_close_is_on_left_and_rejects(wave_window, tmp_path, monkeypatch, kind):
+    from countin import library
+
+    w = wave_window
+    monkeypatch.setattr(songs, "imports_dir", lambda: tmp_path)
+    dialog = {
+        "library": lambda: library.LibraryDialog(w),
+        "pause": lambda: gui.ZoneDialog(w, 0., 3., 120., 4),
+        "report": lambda: gui.ReportDialog(w),
+        "scale": lambda: gui.ScaleDialog(w),
+        "assets": lambda: gui.AssetsDialog(w, "analysis"),
+    }[kind]()
+    dialog.show()
+    QTest.qWait(20)
+    close = dialog.findChild(gui.QPushButton, "dialogClose")
+    assert close.isVisible() and close.isEnabled() and close.text() == gui._("Закрыть")
+    assert close.x() < 32 and close.y() + close.height() > dialog.height() - 32
+    if kind == "library":
+        assert close.geometry().right() < dialog.star.x() and not dialog.load.isEnabled()
+    results = []
+    dialog.finished.connect(results.append)
+    QTest.mouseClick(close, Qt.LeftButton)
+    assert results == [gui.QDialog.Rejected] and not dialog.isVisible()
 
 
 def test_library_tile_and_menu_open_same_dialog(wave_window, tmp_path, monkeypatch):

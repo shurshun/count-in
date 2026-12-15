@@ -325,7 +325,7 @@ class TransportPulse(Pulse):
 class Rehearsal(QDialog):
     def __init__(self, parent):
         super().__init__(parent, Qt.Window)
-        self.setStyleSheet("QDialog {background:#17202a} QLabel {color:#edf3fa}")
+        self.setStyleSheet("QDialog {background:#17202a} QLabel, QPushButton#dialogClose {color:#edf3fa}")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 26, 26, 26)
         layout.addStretch()
@@ -345,7 +345,8 @@ class Rehearsal(QDialog):
         layout.addStretch()
         self.play = QPushButton(_("Старт / пауза") + "  ·  Space", clicked=parent._play)
         layout.addWidget(self.play, 0, Qt.AlignHCenter)
-        layout.addWidget(QPushButton(_("Назад") + "  ·  Esc", clicked=self.close), 0, Qt.AlignHCenter)
+        from .studio import close_button
+        layout.addWidget(close_button(self), 0, Qt.AlignLeft)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
             button.setFocusPolicy(Qt.NoFocus)
