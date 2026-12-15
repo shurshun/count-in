@@ -1428,7 +1428,21 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     assert not calls
     assert d.data(str(track))["star"] and d.data(str(track))["status"] == 2
     assert copy.exists()
+    d.modes.button(5).click()
+    d.star.click()
+    d.done_b.click()
     d.reject()
+    # Opening the second file makes it the representative of the same card.
+    QSettings().setValue(gui.RECENT_KEY, [str(copy), str(local), str(track)])
+    d = show()
+    assert d.files[str(copy)]["copies"] == [str(track)]
+    marks = studio.stored("library", {})
+    for path in (str(track), str(copy)):
+        assert marks[path]["star"] is False and marks[path]["status"] == 3
+    assert "position" not in marks[str(copy)]
+    assert not d.data(str(copy))["star"] and d.data(str(copy))["status"] == 3
+    d.reject()
+    calls.clear()
     io.encode(audio[:22050], info, local)
     d = show()
     assert calls == [local]

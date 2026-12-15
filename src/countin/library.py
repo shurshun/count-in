@@ -388,10 +388,11 @@ class LibraryDialog(QDialog):
             for key in ("title", "artist", "album", "duration"):
                 if track.get(key):
                     data[key] = track[key]
-            if idx == 1:
-                data["star"] = not track.get("star")
-            elif idx is not None:
-                data["status"] = idx
+            if idx is not None:
+                mark = {"star": not track.get("star")} if idx == 1 else {"status": idx}
+                data.update(mark)
+                for copy in track.get("copies", ()):
+                    db.setdefault(copy, {}).update(mark)
         studio.save("library", db)
         self.db.update(db)
         self.refresh()

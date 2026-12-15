@@ -46,6 +46,10 @@ The macOS build is signed and notarized by Apple. The Windows build is not signe
 
 The app follows the system appearance and has a dark theme too.
 
+**Library** next to Open keeps recent songs, downloads and favourites together. Search by artist, album or title and compare recording quality. Identical copies share a card and stay on disk.
+
+![Library](docs/guide/img/library-en.png)
+
 1. Drop a track onto the window, click the drop area or open it with ⌘O. Recent songs are listed there too. The app analyzes it and starts separating the parts in the background right away; a card over the waveform shows the progress and tips.
 2. Check the orange "1" marker on the waveform. If the detector got it wrong, drag the marker to the right beat or use the arrows in the Tempo card; the round arrow brings back what the detector found. The wheel zooms, dragging pans, the overview under the waveform shows the whole song.
 3. Pick the count-in pattern, length and meter. Blue marks on the waveform show where the clicks will sound. Tempo, the "1", pauses and markers can be undone with ⌘Z.
@@ -225,6 +229,10 @@ Count-In находит темп и первую сильную долю пес�
 ![Главное окно](docs/screenshots/main-light.png)
 
 Программа следует оформлению системы, есть и тёмная тема.
+
+**Библиотека** рядом с кнопкой «Открыть» объединяет недавние, скачанные и избранные песни. Можно искать по исполнителю, альбому или названию и сравнивать качество записей. Одинаковые копии собраны на одной карточке. Все файлы остаются на диске.
+
+![Библиотека](docs/guide/img/library.png)
 
 1. Перетащите трек в окно, щёлкните по области для перетаскивания или откройте его через ⌘O. Там же есть список недавних песен. Программа анализирует трек и сразу начинает в фоне разделять на дорожки; карточка поверх волны показывает прогресс и советы.
 2. Проверьте оранжевый маркер «1» на волне. Если детектор ошибся, перетащите маркер на нужную долю или сдвиньте стрелками в карточке «Темп»; круглая стрелка возвращает найденное детектором. Колесо меняет масштаб, перетаскивание сдвигает волну, обзор трека под волной показывает всю песню.
