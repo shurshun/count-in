@@ -26,6 +26,62 @@ def qt_app(tmp_path, monkeypatch):
     QSettings.setDefaultFormat(fmt)
 
 
+@pytest.mark.parametrize("width,height,pct", [(1366, 768, 80), (1440, 900, 90), (1920, 1080, 100)])
+def test_scale_offer_once(qt_app, monkeypatch, tmp_path, width, height, pct):
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    window = gui.QWidget()
+    window.current = None
+    settings = QSettings(str(tmp_path / "scale.ini"), QSettings.IniFormat)
+    area = gui.QRect(0, 0, width, height)
+    shown = []
+
+    def choose():
+        dialog = qt_app.activeModalWidget()
+        shown.append((dialog.choices.checkedId(), dialog.width() <= width and dialog.height() <= height))
+        dialog.choices.button(pct).click()
+        (dialog.later if pct != 100 else dialog.apply).click()
+
+    QTimer.singleShot(0, choose)
+    assert not gui.offer_scale(window, settings, area, [])
+    assert shown == [(90, True)]
+    reopened = QSettings(settings.fileName(), QSettings.IniFormat)
+    assert reopened.value(gui.SCALE_KEY) == str(pct)
+    monkeypatch.setattr(gui, "run_dialog", lambda _: pytest.fail("duplicate prompt"))
+    assert not gui.offer_scale(window, reopened, area, [])
+
+
+def test_scale_offer_respects_monitor_dismissal_and_manual_choice(qt_app, monkeypatch, tmp_path):
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    window = gui.QWidget()
+    window.current = None
+    settings = QSettings(str(tmp_path / "scale.ini"), QSettings.IniFormat)
+    shown = []
+    monkeypatch.setattr(gui, "run_dialog", lambda d: shown.append(d) or gui.QDialog.Rejected)
+    small = gui.QRect(0, 0, 1440, 900)
+    assert not gui.offer_scale(window, settings, gui.QRect(0, 0, 2560, 1440), [])
+    settings.setValue(gui.SCALE_KEY, "110")
+    assert not gui.offer_scale(window, settings, small, [])
+    assert settings.value(gui.SCALE_KEY) == "110" and not shown
+    settings.remove(gui.SCALE_KEY)
+    assert not gui.offer_scale(window, settings, small, [])
+    assert not gui.offer_scale(window, settings, small, [])
+    assert not settings.contains(gui.SCALE_KEY) and len(shown) == 1
+
+
+def test_scale_restart_preserves_files(qt_app, monkeypatch, tmp_path):
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    window = gui.QWidget()
+    window.current = None
+    settings = QSettings(str(tmp_path / "scale.ini"), QSettings.IniFormat)
+    calls = []
+    monkeypatch.setattr(gui.subprocess, "Popen", lambda args, **kw: calls.append(args))
+    QTimer.singleShot(0, lambda: qt_app.activeModalWidget().apply.click())
+    files = [tmp_path / "Track One.wav", tmp_path / "Track Two.mp3"]
+    assert gui.offer_scale(window, settings, gui.QRect(0, 0, 1440, 900), files)
+    assert len(calls) == 1 and calls[0][-2:] == list(map(str, files))
+    assert settings.value(gui.SCALE_KEY) == "90"
+
+
 def test_tap_tempo_is_silent_until_the_automatic_click(qt_app, monkeypatch):
     def audio_sink(player, base, stems, sr):
         player.src, player.sr = (base, stems), sr
