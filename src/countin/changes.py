@@ -8,6 +8,14 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.10", "2026-12-15", [
+        ("**One library for all your songs.** Click Library next to Open to see recent songs, downloads and favourites. You can open downloaded files offline.",
+         "**Единая библиотека.** Рядом с кнопкой «Открыть» появилась «Библиотека». В ней собраны недавние, скачанные и избранные песни. Скачанные файлы можно открывать без интернета."),
+        ("**Find a recording.** Search by artist, title or album. Sort by date, artist, title or audio quality. Select a song to see its format, sample rate, bit depth or bitrate and duration.",
+         "**Поиск и качество записи.** Ищи по исполнителю, названию или альбому. Сортируй по дате, исполнителю, названию или качеству. Выбери песню, чтобы увидеть формат, частоту дискретизации, разрядность или битрейт и длительность."),
+        ("**Identical copies share a card.** All files stay on disk. Count-In reads track details in the background and reuses them until the file changes.",
+         "**Одна карточка для одинаковых копий.** Все файлы остаются на диске. Программа читает сведения о песнях в фоне и запоминает их до следующего изменения файла."),
+    ]),
     ("0.12.9", "2026-12-15", [
         ("**Interface scale.** On smaller screens, choose 80%, 90% or 100% at startup. Count-In suggests 90% and remembers your choice. If you already set a scale, it stays in place.",
          "**Масштаб интерфейса.** На небольших экранах при запуске можно выбрать 80%, 90% или 100%. Count-In предлагает 90% и запоминает выбор. Если ты уже настроил масштаб, он сохранится."),
