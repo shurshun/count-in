@@ -5,12 +5,12 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPalette
+from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal
+from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QStyle,
-    QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout,
+    QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from . import studio
@@ -20,12 +20,16 @@ from .i18n import _
 from .jobs import Job
 from .session import Track
 
+# Old JPEGs may be upscaled from 120 px. The limit records the rendering
+# policy, not the dimensions of an original that was already smaller.
+COVER_LIMIT = 512
+
 
 def metadata(info):
     return dict(title=info.tags.get("title"), artist=info.tags.get("artist", ""),
                 album=info.tags.get("album", ""), duration=info.duration,
                 codec=info.codec, bits=info.bits, bitrate=info.bitrate, sr=info.sr,
-                channels=info.channels)
+                channels=info.channels, has_cover=info.cover_stream is not None)
 
 
 def cache_metadata(path, revision, data):
@@ -48,8 +52,37 @@ def cached_metadata(path, revision):
     return None
 
 
+def read_card(track, revision, digest, check_cancel):
+    from .gui import _album_art
+
+    data = dict(metadata(track.info), digest=digest)
+    cached = cached_metadata(track.path, revision)
+    image = None
+    if data["has_cover"]:
+        if cached and cached.get("cover_limit") == COVER_LIMIT:
+            thumbnail = QImageReader(str(studio.artwork(track.path))).read()
+            if not thumbnail.isNull():
+                image = thumbnail
+                data["cover_limit"] = COVER_LIMIT
+        if image is None:
+            image = _album_art(track, check_cancel)
+            if source_revision(track.path) != revision:
+                return None, None
+            if image is not None and studio.remember_cover(track.path, image):
+                data["cover_limit"] = COVER_LIMIT
+    if cached != data:
+        cache_metadata(track.path, revision, data)
+    return data, image
+
+
 def scan(job, paths, directory):
-    from .gui import AUDIO_EXT, _album_art
+    from .gui import AUDIO_EXT
+
+    def yield_to_audio():
+        job.check_cancel()
+        while (work := job.work) is not None and work.lock.locked():
+            job.cancelled.wait(.15)
+            job.check_cancel()
 
     try:
         downloads = sorted((p for p in directory.iterdir() if p.suffix.lower() in AUDIO_EXT and p.is_file()),
@@ -74,7 +107,7 @@ def scan(job, paths, directory):
         # Only read whole files for size collisions. Reuse the song editor's content key.
         if sizes[revision[3]] > 1 and not data.get("digest"):
             try:
-                data["digest"] = songs.key(path, check_cancel=job.check_cancel)
+                data["digest"] = songs.key(path, check_cancel=yield_to_audio)
                 cache_metadata(path, revision, data)
             except OSError:
                 pass
@@ -87,23 +120,22 @@ def scan(job, paths, directory):
             files[first]["modified"] = max(files[first]["modified"], revision[2] / 1e9)
             continue
         files[name] = dict(data, modified=revision[2] / 1e9)
-        if not data.get("codec"):
+        has_art = data.get("has_cover", True)
+        readable = has_art and QImageReader(str(studio.artwork(path))).canRead()
+        if not data.get("codec") or (has_art and (not readable or data.get("cover_limit") != COVER_LIMIT)):
+            # Keep the previous thumbnail visible during the one-time upgrade.
+            files[name]["has_cover"] = bool(data.get("codec") and readable)
             pending.append((path, revision, data.get("digest")))
     # Show the collection before starting any ffprobe processes.
     job.signals.decoded.emit((files, imported))
     batch, last = {}, time.monotonic()
     for path, revision, digest in pending:
-        job.check_cancel()
+        yield_to_audio()
         try:
             info = io.probe(path, check_cancel=job.check_cancel)
-            image = _album_art(Track(path, info=info), job.check_cancel)
-            if source_revision(path) != revision:
-                continue
-            if image is not None:
-                studio.remember_cover(path, image)
-            data = dict(metadata(info), digest=digest)
-            cache_metadata(path, revision, data)
-            batch[str(path)] = data
+            data, _ = read_card(Track(path, info=info), revision, digest, job.check_cancel)
+            if data is not None:
+                batch[str(path)] = data
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             batch[str(path)] = {"unreadable": True}
         if time.monotonic() - last >= .35:
@@ -122,6 +154,20 @@ def audio_text(data, path):
 def quality(data):
     return (data.get("bits", 0), data.get("sr", 0) if data.get("bits") else 0,
             data.get("bitrate", 0), data.get("sr", 0))
+
+
+def paint_cover(painter, rect, icon):
+    # A file-backed QIcon keeps its first decode as the source for every
+    # screen. Prime it at thumbnail resolution before requesting display pixels.
+    sizes = icon.availableSizes()
+    if sizes:
+        icon.pixmap(sizes[0], 1.)
+    pix = icon.pixmap(rect.size(), painter.device().devicePixelRatioF())
+    if pix.isNull():
+        return
+    target = QRect(rect.topLeft(), pix.size().scaled(rect.size(), Qt.KeepAspectRatio))
+    target.moveCenter(rect.center())
+    painter.drawPixmap(target, pix)
 
 
 class SongCard(QStyledItemDelegate):
@@ -144,7 +190,7 @@ class SongCard(QStyledItemDelegate):
         art = QRect(box.center().x()-53, box.top()+9, 106, 106)
         icon = index.data(Qt.DecorationRole)
         if icon and not icon.isNull():
-            icon.paint(painter, art)
+            paint_cover(painter, art, icon)
         else:
             painter.setPen(Qt.NoPen)
             painter.setBrush(palette.color(QPalette.AlternateBase))
@@ -166,8 +212,159 @@ class SongCard(QStyledItemDelegate):
         painter.restore()
 
 
-class LibraryDialog(QDialog):
+class LibraryIndex(QObject):
+    """One scan per window. Closing a view does not discard pending artwork."""
+    changed = Signal(object)
+    failed = Signal(str)
+
     def __init__(self, window):
+        super().__init__(window)
+        self.job = None
+        self.files = {}
+        self.imported = set()
+
+    def start(self, *, foreground=False):
+        db = studio.stored("library", {})
+        recent = QSettings().value("recent/files", []) or []
+        # Choose the most recently opened copy as the representative.
+        paths = tuple(dict.fromkeys([p for p in recent if isinstance(p, str)]
+                                    + sorted(db, key=lambda p: -db[p].get("opened", 0))))
+        args = (paths, songs.imports_dir())
+        if self.job and self.job.args == args:
+            if foreground:
+                self.job.work = None
+            return True
+        self.stop()
+        owner = self.parent()
+        work = owner.audio_work if not foreground and owner.conserve_resources else None
+        self.job = Job(scan, *args, work=work)
+        self.job.signals.decoded.connect(self.update_batch)
+        self.job.signals.done.connect(self.complete)
+        self.job.signals.failed.connect(self.error)
+        QThreadPool.globalInstance().start(self.job, -1)
+        return False
+
+    def background(self):
+        owner = self.parent()
+        if self.job and owner.conserve_resources:
+            self.job.work = owner.audio_work
+
+    def stop(self):
+        if self.job:
+            self.job.cancelled.set()
+            self.job = None
+
+    def update_batch(self, result):
+        if not self.job or self.sender() is not self.job.signals:
+            return
+        batch, imported = result
+        if imported is not None:
+            self.files, self.imported = batch, imported
+            self.changed.emit(None)
+        elif batch:
+            for p, data in batch.items():
+                self.files[p].update(data)
+            self.changed.emit(batch)
+
+    def complete(self, result):
+        if self.job and self.sender() is self.job.signals:
+            self.update_batch(result)
+            self.job = None
+
+    def error(self, error):
+        if self.job and self.sender() is self.job.signals:
+            self.job = None
+            self.failed.emit(error)
+
+
+def card_grid():
+    grid = QListWidget(viewMode=QListWidget.IconMode, movement=QListWidget.Static,
+                       resizeMode=QListWidget.Adjust, gridSize=QSize(199, 191))
+    grid.setItemDelegate(SongCard(grid))
+    grid.setUniformItemSizes(True)
+    grid.setMouseTracking(True)
+    return grid
+
+
+def add_card(grid, p, data, icons):
+    title = data.get("title") or re.sub(r" - [0-9a-f]{8}$", "", Path(p).stem)
+    if data.get("star"):
+        title = "★ " + title
+    text = "\n".join(" ".join(s.splitlines()) for s in (title, data.get("artist") or "—", audio_text(data, p)))
+    if p not in icons:
+        cover = studio.artwork(p)
+        icons[p] = QIcon(str(cover)) if data.get("has_cover", True) and cover.is_file() else QIcon()
+    item = QListWidgetItem(icons[p], text, grid)
+    item.setSizeHint(grid.gridSize())
+    item.setToolTip(f"{text}\n{p}")
+    item.setData(Qt.UserRole, p)
+    return item
+
+
+class RecentRow(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.owner = window
+        self.paths = []
+        self.grid = card_grid()
+        self.grid.setWrapping(False)
+        self.grid.setFrameShape(QListWidget.NoFrame)
+        self.grid.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.grid.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.grid.setCursor(Qt.PointingHandCursor)
+        self.grid.setStyleSheet("QListWidget {background: transparent; border: none; padding: 0}")
+        self.grid.itemClicked.connect(self.open_song)
+        self.grid.itemActivated.connect(self.open_song)
+        self.more = QPushButton("…", objectName="recentMore", cursor=Qt.PointingHandCursor)
+        self.more.setFixedSize(44, 44)
+        self.more.setAccessibleName(_("Открыть недавние"))
+        self.more.setToolTip(_("Открыть недавние"))
+        self.more.clicked.connect(lambda: studio.library(window, recent=True))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.addWidget(QLabel(_("Недавние"), objectName="field"))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.grid, 1)
+        row.addWidget(self.more)
+        row.addStretch()
+        layout.addLayout(row)
+        self.grid.setFixedHeight(self.grid.gridSize().height())
+        window.library_index.changed.connect(self.refresh)
+
+    def open_song(self, item):
+        if self.isVisible():
+            self.owner.open_files([Path(item.data(Qt.UserRole))])
+
+    def refresh(self, changed=None):
+        if changed is not None and not any(p in changed for p in self.paths):
+            return
+        index = self.owner.library_index
+        db = studio.stored("library", {})
+        self.grid.clear()
+        copies = {c for p in self.paths for c in index.files.get(p, {}).get("copies", [])}
+        for p in self.paths:
+            if p not in copies:
+                add_card(self.grid, p, {**db.get(p, {}), **index.files.get(p, {})}, {})
+        self.fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
+
+    def fit(self):
+        width = self.grid.gridSize().width()
+        overflow = self.grid.count() * width > self.width()
+        available = self.width() - (self.more.width() + 8 if overflow else 0)
+        limit = min(self.grid.count(), max(0, available // width))
+        self.more.setVisible(overflow)
+        self.grid.setMaximumWidth(limit * width)
+        for i in range(self.grid.count()):
+            self.grid.item(i).setHidden(i >= limit)
+
+
+class LibraryDialog(QDialog):
+    def __init__(self, window, *, recent=False):
         super().__init__(window, windowTitle=_("Библиотека"))
         studio.decorate(self, 880)
         self.owner = window
@@ -197,14 +394,11 @@ class LibraryDialog(QDialog):
             self.modes.addButton(QPushButton(text, checkable=True), group)
         for group in (0, 4, 5, 1, 2, 3):
             tabs.addWidget(self.modes.button(group))
-        self.modes.button(0).setChecked(True)
-        self.grid = QListWidget(viewMode=QListWidget.IconMode, movement=QListWidget.Static,
-                                resizeMode=QListWidget.Adjust, gridSize=QSize(199, 191), minimumHeight=200)
-        self.grid.setItemDelegate(SongCard(self.grid))
-        self.grid.setUniformItemSizes(True)
+        self.modes.button(4 if recent else 0).setChecked(True)
+        self.grid = card_grid()
+        self.grid.setMinimumHeight(200)
         self.grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.grid.setMouseTracking(True)
         self.pages = QStackedWidget()
         self.pages.addWidget(self.grid)
         layout.addWidget(self.pages, 1)
@@ -223,7 +417,8 @@ class LibraryDialog(QDialog):
         self.folder = QPushButton(_("Открыть папку"))
         self.resume = QPushButton(_("Продолжить"))
         self.load = QPushButton(_("Открыть"), objectName="go", default=True)
-        studio.row(layout, self.star, self.study, self.done_b, self.create, None, self.folder, self.resume, self.load)
+        studio.row(layout, studio.close_button(self), self.star, self.study, self.done_b, self.create,
+                   None, self.folder, self.resume, self.load)
         for b in self.findChildren(QPushButton):
             b.setAutoDefault(False)
         self.star.clicked.connect(lambda: self.save_selection(1))
@@ -241,28 +436,21 @@ class LibraryDialog(QDialog):
         area = self.screen().availableGeometry()
         self.resize(min(880, area.width()-40), min(620, area.height()-70))
         self.describe()
-        # Prefer the most recently opened file when several paths hold identical audio.
-        known = sorted(self.db, key=lambda p: (self.recent.get(p, len(self.recent)), -self.db[p].get("opened", 0)))
-        self.job = Job(scan, known, self.directory)
-        self.job.signals.decoded.connect(self.updated)
-        self.job.signals.done.connect(self.updated)
-        self.job.signals.failed.connect(self.failed)
-        self.finished.connect(self.stop_scan)
-        QThreadPool.globalInstance().start(self.job)
+        index = window.library_index
+        index.changed.connect(self.updated)
+        index.failed.connect(self.failed)
+        self.finished.connect(index.background)
+        if index.start(foreground=True) and index.files:
+            self.updated(None)
 
-    def stop_scan(self):
-        self.job.cancelled.set()
-
-    def updated(self, result):
-        batch, imported = result
-        if imported is not None:
-            self.files, self.imported = batch, imported
-        elif batch:
-            for p, data in batch.items():
-                self.files[p].update(data)
-                self.icons.pop(p, None)
+    def updated(self, changed):
+        index = self.owner.library_index
+        self.files, self.imported = index.files, index.imported
+        if changed is None:
+            self.icons.clear()
         else:
-            return
+            for p in changed:
+                self.icons.pop(p, None)
         self.refresh()
 
     def failed(self, error):
@@ -360,16 +548,7 @@ class LibraryDialog(QDialog):
             self.grid.clear()
             for p in sorted(entries, key=order):
                 data = entries[p]
-                title = ("★ " if data.get("star") else "") + data["title"]
-                artist = data.get("artist") or "—"
-                text = "\n".join(" ".join(s.splitlines()) for s in (title, artist, audio_text(data, p)))
-                if p not in self.icons:
-                    cover = studio.artwork(p)
-                    self.icons[p] = QIcon(str(cover)) if cover.is_file() else QIcon()
-                item = QListWidgetItem(self.icons[p], text, self.grid)
-                item.setSizeHint(self.grid.gridSize())
-                item.setToolTip(f"{text}\n{p}")
-                item.setData(Qt.UserRole, p)
+                item = add_card(self.grid, p, data, self.icons)
                 item.setSelected(p in selected)
             if entries and not self.grid.selectedItems():
                 self.grid.setCurrentRow(0)

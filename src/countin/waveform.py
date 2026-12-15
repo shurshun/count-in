@@ -404,7 +404,7 @@ class Wave(QWidget):
             self.busy.raise_()
         if self.pill is not None:
             self.pill.adjustSize()
-            self.pill.move((self.width() - self.pill.width()) // 2, wh - self.pill.height() - 10)
+            self.pill.move((self.width() - self.pill.width()) // 2, max(0, wh - self.pill.height() - 10))
             self.pill.raise_()
         if self.tips is not None:
             # The tips card takes the room left of the centred card or of the capsule. Next to the capsule a
@@ -412,12 +412,24 @@ class Wave(QWidget):
             # card's own tip line.
             centred = self.busy.isVisible() or self.overlay.isVisible()
             room = ((self.width() - self.busy.width()) // 2 if centred else self.pill.x()) - 30
-            fits = room >= 240 or not centred
-            self.tips.setFixedWidth(min(max(room, 240), 380))
-            self.tips.adjustSize()
-            self.tips.move(14, wh - self.tips.height() - 10 if room >= 240 else 30)
-            self.tips.setVisible(self.tips_on and fits)
-            self.tips.raise_()
+            beside = room >= 240
+            width = min(room if beside else self.width() - 28, 380)
+            # Measure the current wrapped text at the actual width. adjustSize()
+            # can reuse the height of a shorter tip or assume a wider card.
+            card = self.tips
+            height = card.fit_height(max(width, 1), wh)
+            y = max(2, wh - height - 10) if beside else 30
+            bottom = wh if beside else self.pill.y() - 6
+            fits = width >= 240 and (beside or not centred) and y + height <= bottom
+            if fits:
+                card.setGeometry(14, y, width, height)
+            card.setVisible(self.tips_on and fits)
+            if self.pill.isVisible():
+                hint = _("Показать ход обработки")
+                if self.tips_on and not fits:
+                    hint += "\n" + card.text.text()
+                self.pill.setToolTip(hint)
+            card.raise_()
             for label in self.tip_lines:
                 label.setVisible(not fits)
 

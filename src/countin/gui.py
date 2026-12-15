@@ -56,7 +56,7 @@ from .editor_controls import EditLane, GainSlider, GainLabel, GainEdit, Meter, C
 from .i18n import _
 from .help import HELP, TIPS
 from .tempo_lane import TempoLane
-from . import practice_view, studio
+from . import library, practice_view, studio
 from .core import practice
 from .core.stems import balanced
 from .core import analyze as an
@@ -128,8 +128,9 @@ QPushButton#beatNote { color:@WARN@; background:rgba(235,155,30,.14); border:non
 QPushButton#beatNote:hover { background:rgba(235,155,30,.24); }
 QPushButton#beatNote::menu-indicator { width:0; }
 #drop { border: 2px dashed @BORDER@; border-radius: 18px; color: @FIELD@; font-size: 18px; }
-QPushButton#recent { border: none; background: transparent; color: @ACCENT@; padding: 2px 0; text-align: left; }
-QPushButton#recent:hover { text-decoration: underline; }
+QPushButton#recentMore { border: 1px solid @BORDER@; border-radius: 22px; font-size: 22px;
+                        font-weight: 600; padding: 0 0 9px; color: @ACCENT@; }
+QPushButton#recentMore:hover { background: rgba(64,133,245,.18); }
 QFrame#card { background: @CARD@; border: 1px solid @BORDER@; border-radius: 12px; }
 #cardTitle { font-weight: 600; font-size: 16px; }
 QFrame#saveRail { background: rgba(127,127,127,.08); border-radius:12px; }
@@ -491,7 +492,8 @@ def _album_art(track, check_cancel):
         size = reader.size()
         if size.isEmpty() or size.width() * size.height() > 25_000_000:
             return None
-        reader.setScaledSize(size.scaled(120, 120, Qt.KeepAspectRatio))
+        if max(size.width(), size.height()) > library.COVER_LIMIT:
+            reader.setScaledSize(size.scaled(library.COVER_LIMIT, library.COVER_LIMIT, Qt.KeepAspectRatio))
         image = reader.read()
         if not image.isNull():
             return image
@@ -537,11 +539,9 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
         job.signals.decoded.emit((track, pcm, sr))
-        art = _album_art(track, job.check_cancel)
+        _card, art = library.read_card(track, before, key, job.check_cancel)
         if art is not None:
             job.signals.artwork.emit(track, art)
-        from .library import cache_metadata, metadata
-        cache_metadata(track.path, before, dict(metadata(info), digest=key))
         cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
@@ -834,6 +834,17 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
     return QIcon(pix)
 
 
+class AlbumCover(QWidget):
+    def __init__(self):
+        super().__init__(visible=False)
+        self.setFixedSize(60, 60)
+        self.icon = QIcon()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            library.paint_cover(painter, self.rect(), self.icon)
+
+
 class ClickLabel(QLabel):
     clicked = Signal()
 
@@ -862,10 +873,11 @@ class LeadStatus(ClickLabel):
         super().resizeEvent(event)
 
 
-def add_buttons(h: QHBoxLayout, cancel: QPushButton, ok: QPushButton) -> None:
-    """Cancel and the main button in the platform's order: the main one first on Windows, last on a Mac."""
-    for b in (ok, cancel) if sys.platform == "win32" else (cancel, ok):
-        h.addWidget(b)
+def add_buttons(h: QHBoxLayout, dialog: QDialog, ok: QPushButton) -> QPushButton:
+    close = studio.close_button(dialog)
+    h.insertWidget(0, close)
+    h.addWidget(ok)
+    return close
 
 
 def keys(text: str) -> str:
@@ -1067,6 +1079,14 @@ class TipCard(QFrame):
     def set(self, text: str, tip: bool):
         self.badge.setPixmap(self.badges["tip" if tip else "music"])
         self.text.setText(text.removeprefix("♪").strip())
+        self.layout().invalidate()
+
+    def fit_height(self, width, available):
+        """Leave the type size alone when a short waveform needs tighter padding."""
+        self.ensurePolished()
+        pad = 4 if available < 150 else 10
+        self.layout().setContentsMargins(12, pad, 14, pad)
+        return self.heightForWidth(width)
 
 
 def card(title: str, *buttons: QWidget) -> tuple[QFrame, QGridLayout]:
@@ -1363,8 +1383,9 @@ class ScaleDialog(QDialog):
             QPushButton#scaleApply:hover { background:#1357b6; }
             QPushButton#scaleLater:hover { background:rgba(127,127,127,.22); }
         """)
-        actions.addWidget(self.later)
+        actions.addWidget(studio.close_button(self))
         actions.addStretch()
+        actions.addWidget(self.later)
         actions.addWidget(self.apply)
         layout.addLayout(actions)
         self.choices.idClicked.connect(self.update_actions)
@@ -1426,13 +1447,16 @@ class AssetsDialog(QDialog):
                        if group == "analysis" else _("Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.", mb=mb))
         text = QLabel(explanation, wordWrap=True, objectName="progWhy")
         v.addWidget(text)
+        text.ensurePolished()
+        text.setMinimumHeight(text.heightForWidth(self.minimumWidth() - v.contentsMargins().left()
+                                                  - v.contentsMargins().right()))
         self.bar = QProgressBar(textVisible=False, fixedHeight=8)
         self.bar.hide()
         self.note = QLabel(objectName="field")
         v.addWidget(self.bar)
         v.addWidget(self.note)
         h = QHBoxLayout()
-        self.later_b = QPushButton(_("Позже"), objectName="tool", clicked=self.reject)
+        self.later_b = studio.close_button(self)
         self.folder_b = QPushButton(_("Указать папку…"), objectName="tool", clicked=self._folder)
         self.get_b = QPushButton(_("Скачать"), objectName="primary", clicked=self._download)
         h.addWidget(self.later_b)
@@ -1466,7 +1490,7 @@ class AssetsDialog(QDialog):
         self.note.setText(_("Не получилось: {e}", e=msg))
         for b in (self.folder_b, self.get_b):
             b.setEnabled(True)
-        self.later_b.setText(_("Позже"))
+        self.later_b.setText(_("Закрыть"))
 
     def _download(self):
         def run(job):
@@ -1560,12 +1584,12 @@ class TapDialog(QDialog):
         v.addWidget(self.hint)
         h = QHBoxLayout()
         h.addStretch()
-        pair = [QPushButton(text, objectName=name, clicked=slot, focusPolicy=Qt.TabFocus, autoDefault=False)
-                for text, slot, name in ((_("Отмена"), self.reject, "tool"), (_("Применить"), self.accept, "primary"))]
-        for button in (self.half_b, self.double_b, *pair):
+        self.apply_b = QPushButton(_("Применить"), objectName="primary", clicked=self.accept,
+                                   focusPolicy=Qt.TabFocus, autoDefault=False)
+        close = add_buttons(h, self, self.apply_b)
+        close.setFocusPolicy(Qt.TabFocus)
+        for button in (self.half_b, self.double_b, close, self.apply_b):
             button.installEventFilter(self)
-        add_buttons(h, *pair)
-        self.apply_b = pair[1]
         self._set_measurement(None)
         v.addLayout(h)
         self._show_hint()
@@ -1673,7 +1697,7 @@ class ZoneDialog(QDialog):
             h.addWidget(b)
         h.addStretch()
         ok = QPushButton(_("Готово"), objectName="primary", clicked=self.accept, default=True)
-        add_buttons(h, QPushButton(_("Отмена"), objectName="tool", clicked=self.reject), ok)
+        add_buttons(h, self, ok)
         g.addLayout(h, 3, 0, 1, 2)
 
     def _remove(self):
@@ -1785,11 +1809,10 @@ class ExportDialog(QDialog):
         g.addWidget(self.dir_l, 1, 1)
         g.setColumnStretch(1, 1)
 
-        cancel = QPushButton(_("Отмена"), objectName="tool", clicked=self.reject, autoDefault=False)
         self.ok = QPushButton(_("Сохранить"), objectName="primary", clicked=self._accept, default=True)
         h = QHBoxLayout()
         h.addStretch()
-        add_buttons(h, cancel, self.ok)
+        add_buttons(h, self, self.ok)
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 18, 18, 16)
         v.setSpacing(10)
@@ -1973,7 +1996,7 @@ class ReportDialog(QDialog):
         h = QHBoxLayout()
         h.addStretch()
         self.ok = QPushButton(_("Отправить"), objectName="primary", clicked=self._send, default=True)
-        add_buttons(h, QPushButton(_("Отмена"), objectName="tool", clicked=self.reject), self.ok)
+        add_buttons(h, self, self.ok)
         v.addLayout(h)
         self.pool = QThreadPool()
 
@@ -2058,7 +2081,11 @@ class CloudKeyDialog(CredentialDialog):
         self.setWindowTitle(_("Ключ Count-In"))
         self.setMinimumWidth(460)
         v = QVBoxLayout(self)
-        v.addWidget(QLabel(_("Ключ включает разделение на дорожки на сервере Count-In. Песня уходит на сервер, исходный файл удаляется через сутки, дорожки хранятся 30 дней, чтобы та же песня открывалась без нового разделения."), objectName="field", wordWrap=True))
+        text = QLabel(_("Ключ включает разделение на дорожки на сервере Count-In. Песня уходит на сервер, исходный файл удаляется через сутки, дорожки хранятся 30 дней, чтобы та же песня открывалась без нового разделения."), objectName="field", wordWrap=True)
+        v.addWidget(text)
+        text.ensurePolished()
+        text.setMinimumHeight(text.heightForWidth(self.minimumWidth() - v.contentsMargins().left()
+                                                  - v.contentsMargins().right()))
         self.edit = QLineEdit(cloud.known_key() or "", placeholderText="cin_…", echoMode=QLineEdit.Password)
         v.addWidget(self.edit)
         self.note = QLabel(objectName="field", wordWrap=True)
@@ -2068,7 +2095,8 @@ class CloudKeyDialog(CredentialDialog):
         h.addWidget(self.remove)
         h.addStretch()
         self.ok = QPushButton(_("Проверить и сохранить"), objectName="primary", clicked=self._check, default=True)
-        add_buttons(h, QPushButton(_("Отмена"), objectName="tool", clicked=self.reject), self.ok)
+        self.close_b = add_buttons(h, self, self.ok)
+        self.job = None
         v.addLayout(h)
         self.pool = QThreadPool()
 
@@ -2080,6 +2108,7 @@ class CloudKeyDialog(CredentialDialog):
             return
         self.ok.setEnabled(False)
         self.note.setText(_("Проверяю…"))
+        self.close_b.setText(_("Отмена"))
         self.edit.setEnabled(False)
         self.remove.setEnabled(False)
         self.job = Job(lambda _job: cloud.me(token))
@@ -2087,9 +2116,19 @@ class CloudKeyDialog(CredentialDialog):
         self.job.signals.failed.connect(self._refused)
         self.pool.start(self.job)
 
+    def reject(self):
+        if self.job:
+            self.job.cancelled.set()
+            self.job = None
+        super().reject()
+
     def _checked(self, info):
         from .core import cloud
 
+        if self.job is None:
+            return
+        self.job = None
+        self.close_b.setText(_("Закрыть"))
         token = self.edit.text().strip()
         self.ok.setEnabled(True)
         self.store(lambda: cloud.set_key(token), lambda: self._key_saved(info), self.note,
@@ -2107,6 +2146,10 @@ class CloudKeyDialog(CredentialDialog):
         self.ok.clicked.connect(self.accept)
 
     def _refused(self, error: str):
+        if self.job is None:
+            return
+        self.job = None
+        self.close_b.setText(_("Закрыть"))
         self.edit.setEnabled(True)
         self.remove.setEnabled(cloud_key())
         self.ok.setEnabled(True)
@@ -2142,7 +2185,7 @@ class ProxyLinkDialog(CredentialDialog):
         buttons.addStretch()
         save = QPushButton(_("Сохранить"), objectName="primary", enabled=False, clicked=self._save)
         self.password.textChanged.connect(lambda value: save.setEnabled(bool(value)))
-        add_buttons(buttons, QPushButton(_("Отмена"), objectName="tool", clicked=self.reject), save)
+        add_buttons(buttons, self, save)
         layout.addLayout(buttons)
         self.password.setFocus()
 
@@ -2374,7 +2417,6 @@ class PrefsDialog(CredentialDialog):
             self._inspect_extra(key)
         self._count_cache()
 
-        close = QPushButton(_("Готово"), objectName="primary", clicked=self.accept)
         self.pages = QStackedWidget()
         self.menu = QButtonGroup(self)
         rail = QFrame(objectName="saveRail")
@@ -2499,8 +2541,7 @@ class PrefsDialog(CredentialDialog):
         body.addWidget(rail)
         body.addWidget(self.pages, 1)
         dialog.addLayout(body, 1)
-        if sys.platform != "darwin":  # Mac settings windows save at once and close by the title bar
-            dialog.addWidget(close, 0, Qt.AlignRight)
+        dialog.addWidget(studio.close_button(self), 0, Qt.AlignLeft)
         self.resize(730, min(555, self.screen().availableGeometry().height() - 64))
         self._update()
 
@@ -2932,8 +2973,7 @@ class Window(QMainWindow):
         row = QHBoxLayout(song_card)
         row.setContentsMargins(10, 4, 10, 4)
         row.setSpacing(10)
-        self.cover = QLabel(alignment=Qt.AlignCenter, visible=False)
-        self.cover.setFixedSize(60, 60)
+        self.cover = AlbumCover()
         row.addWidget(self.cover)
         song = QVBoxLayout()
         song.setSpacing(1)
@@ -3061,10 +3101,8 @@ class Window(QMainWindow):
         drop.clicked.connect(self._open_dialog)
         drop.setToolTip(_("Открыть аудиофайл или несколько песен для сет-листа."))
         dv.addWidget(drop, 1)
-        self.recent_box = QWidget()
-        self.recent_v = QVBoxLayout(self.recent_box)
-        self.recent_v.setContentsMargins(0, 12, 0, 0)
-        self.recent_v.setSpacing(2)
+        self.library_index = library.LibraryIndex(self)
+        self.recent_box = library.RecentRow(self)
         dv.addWidget(self.recent_box)
         self.stack.addWidget(drop_page)
         self.stack.addWidget(self._editor())
@@ -3122,7 +3160,7 @@ class Window(QMainWindow):
         tip = True  # music lines are off until a better set is chosen
         text = keys(_(random.choice(TIPS)))
         if self.sep_job and self._full_stems() is None and self._filling() and self.settings().levels:
-            text = _("Паузы с хай-хэтом появятся после разделения на дорожки, потому что их ищут без убранных инструментов")
+            text = _("Паузы найдём после разделения, без приглушённых дорожек")
         self.prog_phrase.setText(text)
         self.wave.busy.phrase.setText(text)
         self.wave.tips.set(text, tip)
@@ -3616,7 +3654,11 @@ class Window(QMainWindow):
         self.note_text.setFixedWidth(308)
         self.note_text.setMargin(12)
         detail = QWidgetAction(note_menu)
-        detail.setDefaultWidget(self.note_text)
+        note_panel = QWidget()
+        note_layout = QVBoxLayout(note_panel)
+        note_layout.addWidget(self.note_text)
+        note_layout.addWidget(studio.close_button(note_menu), 0, Qt.AlignLeft)
+        detail.setDefaultWidget(note_panel)
         note_menu.addAction(detail)
         self._line(v, QLabel(_("Темп"), objectName="cardTitle"), self.beat_note, None, self.meter_seg, self.imported_meter_l,
                    self._icon_button("reset", _("Вернуть темп, найденный детектором"), self._reset_tempo))
@@ -3939,6 +3981,7 @@ class Window(QMainWindow):
         tiles.setColumnStretch(0, 1)
         tiles.setColumnStretch(1, 1)
         choices.addLayout(tiles)
+        choices.addWidget(studio.close_button(menu), 0, Qt.AlignLeft)
         popup = QWidgetAction(menu)
         popup.setDefaultWidget(picker)
         menu.addAction(popup)
@@ -4366,11 +4409,7 @@ class Window(QMainWindow):
         text = QTextBrowser(openExternalLinks=True)
         text.setHtml(body)
         v.addWidget(text)
-        ok = QPushButton(_("Готово"), default=True, clicked=d.accept)
-        h = QHBoxLayout()
-        h.addStretch()
-        h.addWidget(ok)
-        v.addLayout(h)
+        v.addWidget(studio.close_button(d), 0, Qt.AlignLeft)
         run_dialog(d)
 
     # --- updates ---
@@ -4516,16 +4555,12 @@ class Window(QMainWindow):
 
     def _show_recent(self):
         paths = [Path(p) for p in QSettings().value(RECENT_KEY, []) or [] if isinstance(p, str) and Path(p).is_file()]
-        while self.recent_v.count():
-            self.recent_v.takeAt(0).widget().deleteLater()
         self.recent_m.clear()
-        if paths:
-            self.recent_v.addWidget(QLabel(_("Недавние"), objectName="field"))
         for p in paths:
-            b = QPushButton(p.stem, objectName="recent", toolTip=str(p), cursor=Qt.PointingHandCursor,
-                            clicked=lambda _c=False, p=p: self.open_files([p]))
-            self.recent_v.addWidget(b, 0, Qt.AlignLeft)
             self.recent_m.addAction(p.name, lambda p=p: self.open_files([p]))
+        self.recent_box.paths = [str(p) for p in paths]
+        if paths and self.stack.currentIndex() == 0:
+            self.recent_box.refresh()
         self.recent_box.setVisible(bool(paths))
         self.recent_m.setEnabled(bool(paths))
 
@@ -4579,11 +4614,9 @@ class Window(QMainWindow):
 
     def _set_artwork(self, track, image):
         if track is self.current:
-            studio.remember_cover(track.path, image)
-            pix = QPixmap.fromImage(image)
-            pix.setDevicePixelRatio(2.)
             self.song_card.setStyleSheet(practice_view.art_color(image))
-            self.cover.setPixmap(pix)
+            self.cover.icon = QIcon(QPixmap.fromImage(image))
+            self.cover.update()
             self.cover.show()
 
     def _show_file(self):
@@ -5079,7 +5112,7 @@ class Window(QMainWindow):
         buttons = QHBoxLayout()
         buttons.addStretch()
         apply = QPushButton(_("Применить"), objectName="primary", default=True, clicked=dialog.accept)
-        add_buttons(buttons, QPushButton(_("Отмена"), objectName="tool", clicked=dialog.reject), apply)
+        add_buttons(buttons, dialog, apply)
         layout.addLayout(buttons)
 
         def anchors():
@@ -5191,11 +5224,11 @@ class Window(QMainWindow):
         layout.addSpacing(4)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        cancel = QPushButton(_("Отмена"), objectName="tool", clicked=dialog.reject, default=True)
         remove = QPushButton(_("Удалить импорт"), objectName="primary", clicked=dialog.accept, autoDefault=False)
         remove.setStyleSheet("QPushButton#primary {background: #ba343b; color: white;}"
                              "QPushButton#primary:pressed {background: #95282e;}")
-        add_buttons(buttons, cancel, remove)
+        cancel = add_buttons(buttons, dialog, remove)
+        cancel.setDefault(True)
         layout.addLayout(buttons)
         cancel.setFocus()
         if run_dialog(dialog) != QDialog.Accepted or t is not self.current or self.job:
@@ -5280,8 +5313,7 @@ class Window(QMainWindow):
                                        enabled=original != sections), 4, 0, 1, 2)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        add_buttons(buttons,
-                    QPushButton(_("Отмена"), objectName="tool", clicked=popup.reject),
+        add_buttons(buttons, popup,
                     QPushButton(_("Готово"), objectName="primary", default=True, clicked=popup.accept))
         grid.addLayout(buttons, 5, 0, 1, 2)
 
@@ -5986,13 +6018,15 @@ class Window(QMainWindow):
             self.tip_timer.stop()
         self._reset_track()
         self.warning.hide()
-        self.cover.clear()
+        self.cover.icon = QIcon()
         self.cover.hide()
         self.title.setText("Count-In")
         self.title.setToolTip("")
         self.setWindowTitle(update.app_name(update.current_version()))
         self.setWindowFilePath("")
         self.stack.setCurrentIndex(0)
+        self._show_recent()
+        self.library_index.start()
         self._enable()
 
     def _cancel(self):
@@ -7492,7 +7526,7 @@ class Window(QMainWindow):
 
         buttons = QHBoxLayout()
         buttons.addStretch()
-        add_buttons(buttons, QPushButton(_("Отмена"), objectName="tool", clicked=dialog.reject),
+        add_buttons(buttons, dialog,
                     QPushButton(_("Применить"), objectName="primary", default=True, clicked=apply))
         box.addLayout(buttons)
         run_dialog(dialog)
@@ -8074,6 +8108,7 @@ class Window(QMainWindow):
             reveal(self.last_saved)
 
     def closeEvent(self, e):
+        self.library_index.stop()
         self.controls.close()
         self._flush_song()
         self.preloaded = None
@@ -8159,7 +8194,7 @@ QFrame#songCard QLabel#artist { color:#a3d9ff; }
 QFrame#songCard QLabel#title, QFrame#console QLabel#cardTitle, QLabel#channelTitle,
 QLabel#lcdTime, QLabel#mixGain, QLabel#leadTitle { color:#f0f5ff; }
 QFrame#lcd { background:@WINDOW@; }
-QToolButton#fileTile[accent="true"]:enabled, QPushButton#recent { color:@LINK@; }
+QToolButton#fileTile[accent="true"]:enabled, QPushButton#recentMore { color:@LINK@; }
 """
     for k, v in colors.items():
         out = out.replace(k, v)
@@ -8237,6 +8272,7 @@ def main() -> int:
     if os.environ.get("COUNTIN_SMOKE"):
         QTimer.singleShot(2000, lambda: app.exit(1 if app.windowIcon().isNull() else 0))
     else:
+        w.library_index.start()
         w.check_updates()
         QTimer.singleShot(400, lambda: ensure_assets(w))
 

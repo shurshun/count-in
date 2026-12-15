@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 from .core import eqmatch as eq
 from .core import io
 from .i18n import _
+from .studio import close_button
 
 F_LO, F_HI = 60.0, 10000.0
 ORIGINAL, MINE, MATCHED = QColor("#e8913a"), QColor("#7f8c99"), QColor("#3fb36b")
@@ -144,7 +145,7 @@ class GuitarMatchDialog(QDialog):
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowTitle(_("Подогнать мою гитару"))
         self.setAcceptDrops(True)
-        self.resize(820, 760)
+        self.resize(820, min(760, self.screen().availableGeometry().height() - 70))
         self.window_, self.sr, self.guitar = window, sr, stems["guitar"]
         self.track = window.current
         self.backing = pcm - self.guitar
@@ -207,6 +208,9 @@ class GuitarMatchDialog(QDialog):
         v.addWidget(self.note)
 
         bh = QHBoxLayout()
+        self.exit_b = close_button(self)
+        bh.addWidget(self.exit_b)
+        bh.addStretch()
         self.play_b = QPushButton(_("Слушать с минусовкой"), clicked=self._play)
         self.eq_on = QCheckBox(_("Эквалайзер включён"), checked=True)
         self.eq_on.toggled.connect(self._gains)
@@ -218,7 +222,7 @@ class GuitarMatchDialog(QDialog):
         for b in (self.play_b, self.eq_on):
             bh.addWidget(b)
         bh.addStretch()
-        for b in (self.copy_b, self.save_b, self.add_b, QPushButton(_("Закрыть"), clicked=self.close)):
+        for b in (self.copy_b, self.save_b, self.add_b):
             bh.addWidget(b)
         v.addLayout(bh)
         self._enable()
@@ -424,17 +428,18 @@ class GuitarMatchDialog(QDialog):
 
     def _enable(self):
         busy = self.job is not None
+        self.exit_b.setText(_("Отмена") if busy else _("Закрыть"))
         self.graphic_b.setEnabled(not busy)
         ready = self.result is not None and not busy
         for w in (self.play_b, self.copy_b, self.save_b, self.add_b, self.count, self.cap):
             w.setEnabled(ready or (w is self.play_b and self.player.stream is not None))
         self.add_b.setEnabled(ready and self.track is self.window_.current)
 
-    def closeEvent(self, e):
+    def done(self, result):
         self.player.stop()
         if self.job:
             self.job.cancelled.set()
-        super().closeEvent(e)
+        super().done(result)
 
 
 def _spectra(job, signals, start, stop, sr):
@@ -451,7 +456,7 @@ def pedal_levels(job, track, pcm, guitar, sr, a, b):
 
 def graphic_dialog(parent, levels, sr):
     ref, backing, take = levels
-    from .studio import panel, fader
+    from .studio import panel, fader, row
     dialog, layout = panel(parent, _("Гитара в миксе"), 655)
     text = (_("По оригинальной гитаре и минусовке. Без вашего дубля это ориентир для проверки на слух.")
             if take is None else _("Сравниваем ваш дубль с оригиналом с учётом частот минусовки."))
@@ -483,7 +488,7 @@ def graphic_dialog(parent, levels, sr):
     tip = QLabel(wordWrap=True)
     layout.addWidget(tip)
     copy = QPushButton(_("Копировать настройки"))
-    layout.addWidget(copy)
+    row(layout, close_button(dialog), None, copy)
 
     def update():
         output.clear()

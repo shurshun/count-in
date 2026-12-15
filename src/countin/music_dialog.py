@@ -225,8 +225,8 @@ class MusicDialog(QDialog):
         self.best.setToolTip(tr("Try FLAC or WAV first, then M4A, MP3 and OGG. Open the first successful file.",
                                 "Сначала FLAC или WAV, затем M4A, MP3 и OGG. Первая успешная загрузка откроется в редакторе."))
         self.next = button("", self.advance, True)
-        footer.addWidget(self.previous)
         footer.addWidget(self.cancel)
+        footer.addWidget(self.previous)
         footer.addStretch()
         footer.addWidget(self.retry)
         footer.addWidget(self.best)
@@ -397,7 +397,6 @@ class MusicDialog(QDialog):
         idle = self.job is None
         self.change.setEnabled(idle)
         self.previous.setVisible(idle and self.step > 0)
-        self.cancel.setVisible(not idle or self.step == 0)
         self.cancel.setText(self.tr_text("Close", "Закрыть") if idle else self.tr_text("Cancel", "Отмена"))
         self.find.setEnabled(idle and len(self.query.text().strip()) >= 2)
         self.query.setEnabled(idle)

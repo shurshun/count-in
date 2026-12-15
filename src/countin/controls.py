@@ -1,7 +1,7 @@
 """Optional local shortcuts and MIDI foot switches. Nothing opens a port by default."""
 from PySide6.QtCore import Qt, QTimer, QObject
 from PySide6.QtGui import QKeySequence, QShortcut, QAction
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFormLayout,
     QHBoxLayout, QKeySequenceEdit, QLabel, QPushButton, QSpinBox, QVBoxLayout)
 
 from .i18n import _
@@ -103,7 +103,7 @@ class Controls(QObject):
                 self.w.status.setText(_("MIDI-вход недоступен. Проверьте подключение педали."))
 
     def edit(self):
-        from .studio import save, panel
+        from .studio import save, panel, close_button
         d, content = panel(self.w, _("Клавиши и MIDI-педаль"), 620)
         layout = QFormLayout()
         layout.setVerticalSpacing(8)
@@ -145,12 +145,12 @@ class Controls(QObject):
             row.setStretch(0,1)
             layout.addRow(label,row)
         layout.addRow(error)
-        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        box.button(QDialogButtonBox.Cancel).setText(_("Отмена"))
-        box.button(QDialogButtonBox.Ok).setText(_("Сохранить"))
-        box.button(QDialogButtonBox.Ok).setObjectName("go")
-        layout.addRow(box)
-        box.rejected.connect(d.reject)
+        footer = QHBoxLayout()
+        footer.addWidget(close_button(d))
+        footer.addStretch()
+        save_button = QPushButton(_("Сохранить"), objectName="go", default=True)
+        footer.addWidget(save_button)
+        content.addLayout(footer)
         def submit():
             used = {s.toString() for a in self.w.findChildren(QAction) for s in a.shortcuts()}
             config = {"port":ports.currentData()}
@@ -170,7 +170,7 @@ class Controls(QObject):
             save("controls", config)
             self.apply(config)
             d.accept()
-        box.accepted.connect(submit)
+        save_button.clicked.connect(submit)
         d.exec()
 
 
@@ -181,13 +181,14 @@ def mini(w):
         return
     d = w.mini_player = QDialog(w, Qt.Tool | Qt.WindowStaysOnTopHint)
     d.setWindowTitle("Count-In")
-    from .studio import decorate, meter
+    from .studio import decorate, meter, close_button
     decorate(d, 615, reusable=True)
     box = QVBoxLayout(d)
     box.setSpacing(7)
     row = QHBoxLayout()
     box.addLayout(row)
     row.setSpacing(5)
+    row.addWidget(close_button(d))
     title = QLabel(textFormat=Qt.PlainText)
     title.setMinimumWidth(132)
     position = QLabel(objectName="secondary")
