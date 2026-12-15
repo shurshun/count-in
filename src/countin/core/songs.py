@@ -13,6 +13,10 @@ from .analyze import Analysis
 from .assets import data_dir
 
 
+def imports_dir() -> Path:
+    return data_dir() / "imports"
+
+
 def folder() -> Path:
     return data_dir().parent / "songs-editor-dev"
 

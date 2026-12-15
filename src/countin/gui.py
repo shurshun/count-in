@@ -23,7 +23,7 @@ from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QFontDataba
 from PySide6.QtWidgets import (
     QAbstractButton, QToolButton, QStyle, QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QPlainTextEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
-    QGraphicsDropShadowEffect, QListWidget, QListWidgetItem, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QWidgetAction, QTextBrowser, QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QWidgetAction, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .export import (
@@ -540,6 +540,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         art = _album_art(track, job.check_cancel)
         if art is not None:
             job.signals.artwork.emit(track, art)
+        from .library import cache_metadata, metadata
+        cache_metadata(track.path, before, dict(metadata(info), digest=key))
         cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
@@ -815,9 +817,8 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
     elif kind == "folder":
         lines((2, 5, 2, 15), (2, 15, 16, 15), (16, 15, 16, 5), (16, 5, 9, 5),
               (9, 5, 7, 3), (7, 3, 2, 3), (2, 3, 2, 5), (2, 8, 16, 8))
-    elif kind == "downloads":
-        lines((9, 2, 9, 11), (5, 7, 9, 11), (9, 11, 13, 7), (2, 12, 2, 15),
-              (2, 15, 16, 15), (16, 15, 16, 12))
+    elif kind == "library":
+        lines((2, 3, 2, 15), (6, 3, 6, 15), (10, 3, 10, 15), (13, 4, 16, 15))
     elif kind == "save":
         lines((2, 2, 13, 2), (13, 2, 16, 5), (16, 5, 16, 16), (16, 16, 2, 16),
               (2, 16, 2, 2), (5, 2, 5, 7), (5, 7, 12, 7), (12, 7, 12, 2),
@@ -2567,7 +2568,7 @@ class Window(QMainWindow):
         mb = self.menuBar()
         file = mb.addMenu(_("Файл"))
         self.open_a = file.addAction(_("Открыть…"), QKeySequence.Open, self._open_dialog)
-        self.downloads_a = file.addAction(_("Скачанные песни…"), self._open_downloads)
+        self.library_a = file.addAction(_("Библиотека"), lambda: studio.library(self))
         self.save_a = file.addAction(_("Сохранить"), QKeySequence.Save, self._save)
         self.close_a = file.addAction(_("Закрыть трек"), QKeySequence.Close, self._close_track)
         self.recent_m = file.addMenu(_("Открыть недавние"))
@@ -2749,8 +2750,8 @@ class Window(QMainWindow):
         self.open_b = tile(_("Открыть"), "folder", self._open_dialog)
         self.open_b.setToolTip(_("Открыть аудиофайл или несколько песен для сет-листа."))
         self.open_b.setProperty("accent", True)
-        self.downloads_b = tile(_("Загрузки"), "downloads", self._open_downloads)
-        self.downloads_b.setToolTip(_("Скачанные песни…"))
+        self.library_b = tile(_("Библиотека"), "library", self.library_a.trigger)
+        self.library_b.setToolTip(_("Все песни, недавние и скачанные файлы"))
         self.save_b = tile(_("Сохранить"), "save", self._save)
         self.save_b.setToolTip(_("Сохранить песню с текущими настройками") + " · " + QKeySequence(QKeySequence.Save).toString(QKeySequence.NativeText))
         self.close_b = tile(_("Закрыть"), "close", self._close_track)
@@ -2760,7 +2761,7 @@ class Window(QMainWindow):
         buttons = QGridLayout(files)
         buttons.setContentsMargins(8, 4, 8, 4)
         buttons.setSpacing(4)
-        for i, button in enumerate((self.open_b, self.downloads_b, self.save_b, self.close_b)):
+        for i, button in enumerate((self.open_b, self.library_b, self.save_b, self.close_b)):
             buttons.setColumnStretch(i, 1)
             buttons.addWidget(button, 0, i)
         for widget in (files, song_card, recording, output_card):
@@ -4138,43 +4139,6 @@ class Window(QMainWindow):
         if fs:
             self.open_files([Path(f) for f in fs])  # several files make a set list
 
-    def _open_downloads(self):
-        directory = assets.data_dir() / "imports"
-        d = QDialog(self, windowTitle=_("Скачанные песни"))
-        d.resize(540, 360)
-        v = QVBoxLayout(d)
-        files = QListWidget()
-        if directory.is_dir():
-            for path in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
-                if path.suffix.lower() in AUDIO_EXT and path.is_file():
-                    item = QListWidgetItem(path.name, files)
-                    item.setData(Qt.UserRole, path)
-        if files.count():
-            files.setCurrentRow(0)
-        else:
-            v.addWidget(QLabel(_("Скачанных песен пока нет."), objectName="field"))
-        v.addWidget(files)
-
-        def show_folder():
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-                if QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
-                    return
-            except OSError:
-                pass
-            QMessageBox.warning(d, _("Скачанные песни"), _("Не удалось открыть папку загрузок."))
-
-        buttons = QHBoxLayout()
-        buttons.addWidget(QPushButton(_("Открыть папку"), objectName="tool", clicked=show_folder))
-        buttons.addStretch()
-        buttons.addWidget(QPushButton(_("Закрыть"), objectName="tool", clicked=d.reject, autoDefault=False))
-        buttons.addWidget(QPushButton(_("Открыть"), objectName="primary", clicked=d.accept,
-                                      enabled=bool(files.count()), default=True))
-        files.itemDoubleClicked.connect(d.accept)
-        v.addLayout(buttons)
-        if run_dialog(d) == QDialog.Accepted and files.currentItem():
-            self.open_files([files.currentItem().data(Qt.UserRole)])
-
     def _remember(self, path: Path):
         """Most recent first, eight at most; files that are gone drop out."""
         st = QSettings()
@@ -5429,8 +5393,8 @@ class Window(QMainWindow):
         self.add_marker_b.setEnabled(ready and not busy)
         self.trainer_b.setEnabled(ready and not busy)
         self.open_b.setEnabled(not busy)
-        self.downloads_b.setEnabled(not busy)
-        self.downloads_a.setEnabled(not busy)
+        self.library_b.setEnabled(not busy)
+        self.library_a.setEnabled(not busy)
         self.close_b.setEnabled(self.current is not None)
         self.close_a.setEnabled(self.current is not None)
         self.open_a.setEnabled(not busy)
