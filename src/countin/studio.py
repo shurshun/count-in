@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QSettings, QStandardPaths, QSize, QSignalBlocker
+from PySide6.QtCore import Qt, QSettings, QStandardPaths, QSize
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QApplication, QFrame, QListWidgetItem, QProgressBar, QSizePolicy, QStyle, QWidget,
 )
 
-from .core import stemcache, tone, analyze
+from .core import tone, analyze
 from .i18n import _
 
 
@@ -356,123 +356,8 @@ def song_title(p, data):
 
 
 def library(w):
-    db = collection(w)
-    d, layout = panel(w, _("Библиотека"), 780)
-    search = QLineEdit(placeholderText=_("Песня, исполнитель, BPM, тональность"))
-    layout.addWidget(search)
-    status = [_("Все песни"), _("Избранное"), _("Разучиваю"), _("Выучено")]
-    modes = QButtonGroup(d)
-    tabs = QHBoxLayout()
-    layout.addLayout(tabs)
-    for i, name in enumerate(status):
-        b = QPushButton(name, checkable=True)
-        modes.addButton(b, i)
-        tabs.addWidget(b)
-    modes.button(0).setChecked(True)
-    grid = QListWidget(viewMode=QListWidget.IconMode, movement=QListWidget.Static,
-                       resizeMode=QListWidget.Adjust, iconSize=QSize(115,115),
-                       gridSize=QSize(177,176), wordWrap=False, minimumHeight=208)
-    grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
-    layout.addWidget(grid, 1)
-    d.resize(780, 585)
-    details = QLabel(wordWrap=True, textFormat=Qt.PlainText)
-    layout.addWidget(details)
-    resume = QPushButton(_("Продолжить"))
-    load = QPushButton(_("Открыть"), objectName="go")
-    star = QPushButton("★", toolTip=status[1])
-    study, done = QPushButton(status[2]), QPushButton(status[3])
-    create = QPushButton(_("Создать сет-лист"))
-    row(layout, star, study, done, create, None, resume, load)
-
-    def paths():
-        return [x.data(Qt.UserRole) for x in sorted(grid.selectedItems(), key=grid.row)]
-
-    def describe():
-        selected = paths()
-        for b in (star, study, done, create, load):
-            b.setEnabled(bool(selected))
-        resume.setEnabled(len(selected)==1 and "position" in db[selected[0]])
-        if not selected:
-            details.setText(_("Выберите песню"))
-            return
-        p = selected[0]
-        data = db[p]
-        meta = [song_title(p,data), data.get("artist"), data.get("key")]
-        if data.get("bpm"):
-            meta.append(f"{data['bpm']} BPM")
-        if data.get("gp"):
-            meta.append("Guitar Pro")
-        if any((stemcache.folder()/k).is_dir() for k in data.get("stems", [])):
-            meta.append(_("Дорожки"))
-        if "position" in data:
-            meta.append(clock(data["position"]))
-        details.setText("  ·  ".join(filter(None, meta)))
-
-    def refresh():
-        group = modes.checkedId()
-        needle = search.text().casefold().strip()
-        selected = set(paths())
-        with QSignalBlocker(grid):
-            grid.clear()
-            for p in sorted(db, key=lambda p: db[p].get("opened", 0), reverse=True):
-                data = db[p]
-                if group == 1 and not data.get("star") or group in (2,3) and group != data.get("status"):
-                    continue
-                title = song_title(p, data)
-                artist = data.get("artist", "")
-                if needle not in f"{title} {artist} {data.get('bpm','')} {data.get('key','')}".casefold():
-                    continue
-                cover = artwork(p)
-                icon = QIcon(str(cover)) if cover.is_file() else d.style().standardIcon(QStyle.SP_MediaPlay)
-                item = QListWidgetItem(icon, ("★ " if data.get("star") else "")+title+"\n"+artist, grid)
-                item.setToolTip(f"{title} · {artist}\n{p}")
-                item.setData(Qt.UserRole, p)
-                item.setSelected(p in selected)
-            if grid.count() and not grid.selectedItems():
-                grid.setCurrentRow(0)
-        describe()
-
-    def mark(idx):
-        db.update(stored("library", {}))
-        for p in paths():
-            data = db[p]
-            if idx == 1:
-                data["star"] = not data.get("star")
-            else:
-                data["status"] = idx
-        save("library", db)
-        refresh()
-
-    def make_set():
-        selected = paths()
-        sets = stored("sets", {})
-        name, ok = QInputDialog.getText(d, _("Сет-лист"), _("Название"))
-        if ok and selected and name.strip():
-            if name.strip() in sets:
-                QMessageBox.warning(d, "Count-In", _("Такое имя уже есть"))
-                return
-            sets[name.strip()] = selected
-            save("sets", sets)
-            setlists(w, name.strip(), d)
-
-    def choose(again=False):
-        selected = paths()
-        if selected:
-            first = selected[0]
-            open_queue(w, d, selected, first, db[first].get("position") if again else None)
-
-    star.clicked.connect(lambda: mark(1))
-    study.clicked.connect(lambda: mark(2))
-    done.clicked.connect(lambda: mark(3))
-    create.clicked.connect(make_set)
-    load.clicked.connect(lambda: choose())
-    resume.clicked.connect(lambda: choose(True))
-    search.textChanged.connect(refresh)
-    modes.idClicked.connect(refresh)
-    grid.itemSelectionChanged.connect(describe)
-    grid.itemDoubleClicked.connect(lambda *_: choose())
-    refresh()
-    d.exec()
+    from .library import LibraryDialog
+    LibraryDialog(w).exec()
 
 
 def setlists(w, name=None, owner=None):
@@ -710,7 +595,6 @@ def sound_metrics(w, owner):
 
 
 def menu(w, file, play):
-    file.addAction(_("Библиотека"), lambda: library(w))
     file.addAction(_("Сет-листы"), lambda: setlists(w))
     from .controls import Controls, mini
     w.controls = Controls(w)
