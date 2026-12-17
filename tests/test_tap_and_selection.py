@@ -1083,8 +1083,10 @@ def test_toolbar_menus(wave_window, monkeypatch):
         QTest.qWait(30)
         assert shows and menu.actions()
     menu = w.tracks.menu()
+    configured = False
 
     def configure_tracks():
+        nonlocal configured
         try:
             for key, switch in w.mix_visibility.items():
                 _press(switch)
@@ -1092,13 +1094,21 @@ def test_toolbar_menus(wave_window, monkeypatch):
             _press(_button(menu, "Авто"))
             assert not w.channel_overrides
             _press(_button(menu, "×"))
+            configured = True
         finally:
-            menu.close()
+            if not configured:
+                menu.close()
 
-    QTimer.singleShot(20, configure_tracks)
+    # Bind to the popup lifetime, including platforms where click runs a nested loop.
+    configure = QTimer(menu, singleShot=True)
+    configure.timeout.connect(configure_tracks)
+    menu.aboutToShow.connect(lambda: configure.start(0))
     _press(w.tracks)
-    QTest.qWait(40)
-    assert not menu.isVisible()
+    for _attempt in range(200):
+        if configured and not menu.isVisible():
+            break
+        QTest.qWait(10)
+    assert configured and not menu.isVisible()
     monkeypatch.setattr(w, "_request_parts", lambda: True)
     for active in (True, False):
         w.suppress_lead.click()
@@ -2877,7 +2887,29 @@ def test_take_source_switch_preserves_audio_clock(wave_window, tmp_path, monkeyp
         assert stream.closed
 
 
-def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch):
+def test_record_incremental_paint_matches_rebuild(qt_app):
+    from countin.take_editor import TakeWave
+    wave = TakeWave()
+    wave.resize(512, 192)
+    wave.start_recording(48000, 48000, "DI + Wet")
+    data = np.zeros((32000, 3), "f")
+    data[::151, 0] = -.69
+    data[::97, 2] = .85
+    for end in (200, 235, 240, 25000, 32000):
+        wave.monitor(data[:end])
+        wave.grab()
+        assert wave.painted_end == wave.live_end
+    partial = wave.grab().toImage()
+    wave.redraw()
+    assert partial == wave.grab().toImage()
+    wave.start_recording(48000, 48000, "DI + Wet")
+    assert partial != wave.grab().toImage()
+    wave.close()
+
+
+@pytest.mark.parametrize("di,wet_channels", [(1, (3, 4)), (1, ()), (0, (3,)), (0, (3, 4)), (1, (3,))])
+def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di, wet_channels):
+    from dataclasses import replace
     import soundfile as sf
     from PySide6.QtCore import QThreadPool
     from countin import audio_devices as audio
@@ -2888,7 +2920,7 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch):
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
     w.count_enabled.setChecked(False)
     device = audio.Device(0, "Test", "Quad Cortex mini", 8, 8, 48000)
-    route = audio.Route.cortex(device)
+    route = replace(audio.Route.cortex(device), di=di, wet=wet_channels)
     route.save()
     streams = []
 
@@ -2920,7 +2952,7 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch):
     monkeypatch.setattr(audio, "devices", lambda refresh: [])
     _press(w.mode_buttons.group.button(1))
     panel = w.take_panel
-    record = _button(panel, "Записать DI")
+    record = _button(panel, "Записать " + route.record_label)
     def wait_preparation():
         assert QThreadPool.globalInstance().waitForDone(5000)
         QApplication.processEvents()
@@ -2941,11 +2973,20 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch):
                 if b.accessibleName() == gui._("Стоп")))
     assert not streams[-1].active and not panel.busy()
     take, = (tmp_path / "takes").rglob("take-*.wav")
-    recorded, rate = sf.read(take)
-    assert rate == 48000 and np.array_equal(recorded, signal[:, 0])
+    recorded, rate = sf.read(take, always_2d=True)
+    expected = ([0] if di else []) + [c-1 for c in wet_channels]
+    assert rate == 48000 and np.array_equal(recorded, signal[:, expected])
     assert QThreadPool.globalInstance().waitForDone(5000)
     QApplication.processEvents()
+    assert _button(panel, "Wet").isChecked() == bool(wet_channels)
+    assert _button(panel, "DI").isEnabled() == bool(di)
     _press(w.mode_buttons.group.button(2))
+    if not di:
+        assert not _button(panel, "Wet · USB").isEnabled()
+        assert _button(panel, "Запись Wet").isChecked()
+    if not di or len(wet_channels) != 2:
+        _press(w.mode_buttons.group.button(0))
+        return
     eq = panel.findChild(GuitarEQ)
     _press(_button(panel, "DI"))
     _press(_button(panel, "Wet · USB"))

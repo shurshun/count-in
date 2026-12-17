@@ -110,6 +110,14 @@ class Route:
     def cortex(cls, device, swap=False):
         return cls(device.key, (1, 2), device.key, 3 if swap else 1, (1, 2) if swap else (3, 4), 5, 256)
 
+    @property
+    def record_inputs(self):
+        return (self.di, *self.wet) if self.di else self.wet
+
+    @property
+    def record_label(self):
+        return "DI + Wet" if self.di and self.wet else "Wet" if self.wet else "DI"
+
     def validate(self, items):
         out = resolve(items, self.output) if self.output else None
         if out:
@@ -120,7 +128,9 @@ class Route:
             raise ValueError(_("Для выбора каналов укажите устройство вывода."))
         if self.input:
             src = resolve(items, self.input, True)
-            check_channels((self.di, *self.wet), src.inputs)
+            if not self.record_inputs:
+                raise ValueError(_("Сначала выберите гитарный вход в настройках звука."))
+            check_channels(self.record_inputs, src.inputs)
             if not out or src.api != out.api or (src.api == "ASIO" and src != out):
                 raise ValueError(_("Выберите вход и выход одного драйвера. Для ASIO нужен один интерфейс."))
             return src, out

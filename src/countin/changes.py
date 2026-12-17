@@ -9,8 +9,8 @@ import re
 
 RELEASES = [
     ("0.12.12.dev169", "2026-12-17", [
-        ("**Record.** Record a dry guitar signal with a count-in, compare takes on the waveform and trim silence at either end.",
-         "**Запись.** Запиши чистый сигнал гитары с отсчётом, сравни дубли на волне и обрежь тишину по краям."),
+        ("**Record.** Capture dry (DI) and processed (Wet) guitar together or use either input alone. Listen back to Wet by default, compare takes and trim silence. The backing and click stay out of the recording.",
+         "**Запись.** Записывай чистую (DI) и обработанную (Wet) гитару вместе или по отдельности. Если есть Wet, он звучит первым при прослушивании. Можно сравнить дубли и обрезать тишину. Микс и клик в запись не попадут."),
         ("**Reamp.** Loop a take through your processor and compare it with the original guitar. Switching between DI and Wet keeps your place.",
          "**Реампинг.** Зацикли дубль, пропусти его через процессор и сравни с оригинальной гитарой. Переключение DI и Wet сохраняет позицию."),
         ("**Mixer.** Your guitar has its own channel. Adjust track or mix EQ, listen to an isolated frequency band and save presets.",

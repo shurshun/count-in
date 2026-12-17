@@ -219,10 +219,16 @@ class TakePlayer(Player):
     voice = (False, None)
     _previous_voice = None
 
-    @staticmethod
-    def _voice_samples(take, voice):
+    wet_only = False
+
+    def signal(self, take, wet):
+        if self.wet_only:
+            return take
+        return take[:, 1:] if wet else take[:, :1]
+
+    def _voice_samples(self, take, voice):
         wet, processor = voice
-        samples = take[:, 1:] if wet else take[:, :1]
+        samples = self.signal(take, wet)
         return processor(samples) if processor else samples
 
     def select_voice(self, wet, processor, *, initial=False):

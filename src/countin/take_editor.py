@@ -14,10 +14,15 @@ from .i18n import _
 from .theme import AMBER
 
 
+def wet_only(path):
+    # Channel count alone cannot distinguish stereo Wet from DI plus mono Wet.
+    return path.name.startswith("take-wet-v2-")
+
+
 def timing(path):
     # A reamp may start partway through the original backing. Keep this immutable
     # information with the WAV even if the optional trim file is removed.
-    match = re.match(r"(?:take|reamp)-v2-(\d{2,3})-(\d{1,13})-", path.name)
+    match = re.match(r"(?:take(?:-wet)?|reamp)-v2-(\d{2,3})-(\d{1,13})-", path.name)
     if not match:
         return 100, 0.
     speed, micros = map(int, match.groups())
@@ -78,7 +83,8 @@ def thumbnail(job, path, bins=256):
         peaks = []
         for data in audio.blocks(blocksize=hop*8, dtype="float32", always_2d=True):
             job.check_cancel()
-            peaks.extend(np.maximum.reduceat(np.max(np.abs(data[:, 1:] if data.shape[1]>1 else data), axis=1), np.arange(0, len(data), hop)))
+            selected = data if wet_only(path) or data.shape[1] == 1 else data[:, 1:]
+            peaks.extend(np.maximum.reduceat(np.max(np.abs(selected), axis=1), np.arange(0, len(data), hop)))
     values = np.asarray(peaks, dtype=np.float32)
     if len(values) and np.isfinite(values).all():
         return values / max(.001, float(values.max()))
@@ -288,12 +294,15 @@ def read_clip(job, path, pcm, sr, beats, mix=None, studio=False, *, reference=Tr
             return _mapped_peaks(samples, clock, sr, left, right)
         return envelope(samples)
 
-    lanes = [(_("Минусовка"), "#7399c2", peaks(backing)),
-             ("DI", "#51d9bc", envelope(data[:, 0], normalize=False))]
-    if data.shape[1] > 1:
-        lanes.append(("Wet", "#b497ff", envelope(data[:, 1:])))
+    wet = data if wet_only(path) else data[:, 1:]
+    lanes = [(_("Минусовка"), "#7399c2", peaks(backing))]
+    if not wet_only(path):
+        lanes.append(("DI", "#51d9bc", envelope(data[:, 0], normalize=False)))
+    if wet.shape[1]:
+        lanes.append(("Wet", "#b497ff", envelope(wet)))
     grid = [round((clock.output_at(t)-origin)*rate) for t in beats if left <= t*sr < right and clock.contains(t)]
-    result = (data, rate, pct, start, signal_span(data[:, 0], rate), bounds(path, len(data)),
+    trim_signal = np.abs(data).max(axis=1) if data.shape[1] > 1 else data[:, 0]
+    result = (data, rate, pct, start, signal_span(trim_signal, rate), bounds(path, len(data)),
             lanes, grid, (a, b))
 
     if not studio:
@@ -311,7 +320,7 @@ def read_clip(job, path, pcm, sr, beats, mix=None, studio=False, *, reference=Tr
         mono = samples[:8*hz].mean(axis=1)
         if np.mean(mono**2) > 1e-9:
             return eqmatch.bands(mono, hz).tolist()
-    spectra = preview(reference, sr), preview(data[:, 1:], rate) if data.shape[1]>1 else None
+    spectra = preview(reference, sr), preview(wet, rate) if wet.shape[1] else None
     return result, (peaks(bed), peaks(reference)), spectra
 
 
@@ -364,9 +373,11 @@ class TakeWave(QWidget):
         self.left = max(0, min(self.frames-self.visible_frames, self.cursor_frame-self.visible_frames//2))
         self.image = None
 
-    def start_recording(self, frames, rate):
+    def start_recording(self, frames, rate, label="DI"):
         # Keep the selected take intact until its replacement has been saved.
         self.live = (frames, rate, np.zeros(min(frames, max(1, self.width())), dtype=np.float32))
+        self.live_lanes = [(name, np.zeros_like(self.live[2]) if i else self.live[2])
+                           for i, name in enumerate(label.split(" + "))]
         self.live_end = self.live_frames = 0
         self.image = None
         self.update()
@@ -381,10 +392,17 @@ class TakeWave(QWidget):
         end = (stop-1) * len(points) // total + 1
         offsets = (np.arange(start, end)*total + len(points)-1)//len(points)
         offsets[0] = self.live_frames
-        values = np.maximum.reduceat(np.abs(samples[self.live_frames:stop]), offsets-self.live_frames)
-        points[start:end] = np.maximum(points[start:end], values)
+        block = np.abs(samples[self.live_frames:stop]).reshape(stop-self.live_frames, -1)
+        for i, (name, lane) in enumerate(self.live_lanes):
+            signal = block[:, 0] if name == "DI" else block[:, i:].max(axis=1)
+            values = np.maximum.reduceat(signal, offsets-self.live_frames)
+            lane[start:end] = np.maximum(lane[start:end], values)
         self.live_frames, self.live_end = stop, end
-        self.update()
+        # Include the open peak bucket and both cursor positions. Qt coalesces
+        # these regions if more input arrives before the next paint event.
+        scale = (self.width()-24)/len(points)
+        left = 10+int(start*scale)
+        self.update(left, 22, max(5, 17+int(end*scale)-left), self.height()-26)
 
     def end_recording(self):
         self.live = self.image = None
@@ -491,12 +509,15 @@ class TakeWave(QWidget):
                     painter.setOpacity(1.)
             return
         if self.tracks is None or self.tracks.isHidden():
-            step = (height-30)/len(self.lanes)
-            for i, (label, color, peaks) in enumerate(self.lanes):
+            lanes = self.lanes[1:] if len(self.lanes)>1 else self.lanes
+            step = (height-30)/len(lanes)
+            for i, (label, color, peaks) in enumerate(lanes):
                 draw(peaks, color, int(24+i*step), step, label)
             return
         top = self.height() - self.tracks.height()
-        draw(self.lanes[0][2], "#72b7ef", 24, top-25)
+        if len(self.lanes) > 2:
+            name, color, peaks = self.lanes[1 if self.wet else -1]
+            draw(peaks, color, 24, top-25, name)
         painter.save()
         painter.setClipRect(0, top, width+24, height-top)
         start = self.origin+self.left/self.rate
@@ -557,15 +578,30 @@ class TakeWave(QWidget):
                                 p.setPen(QColor("#425268"))
                                 p.drawLine(x, 25, x, h-9)
                         self._paint_lanes(p, w, h)
+                    else:
+                        self.painted_end = 0
+        if self.live and self.live_end:
+            # Peak values only grow within a bucket. The cursor stays outside
+            # the cache so advancing it never erases a recorded sample.
+            start = max(0, self.painted_end-1)
+            step = (h-30)/len(self.live_lanes)
+            scale = w/len(self.live[2])
+            with QPainter(self.image) as p:
+                for row, (name, points) in enumerate(self.live_lanes):
+                    mid = 24+(row+.5)*step
+                    values = np.minimum(points[start:self.live_end], 1.)*((step-8)/2)
+                    p.setPen(QColor("#51d9bc" if name == "DI" else "#b497ff"))
+                    p.drawLines([QLineF(12+i*scale, mid-v, 12+i*scale, mid+v)
+                                 for i, v in enumerate(values.tolist(), start)])
+            self.painted_end = self.live_end
         with QPainter(self) as p:
             p.drawPixmap(0, 0, self.image)
             if self.live:
-                mid = (h+18)/2
-                points = self.live[2]
-                scale = w/len(points)
-                values = (points[:self.live_end]*((h-42)/2)).tolist()
-                p.setPen(QColor("#ff7889"))
-                p.drawLines([QLineF(12+i*scale, mid-v, 12+i*scale, mid+v) for i,v in enumerate(values)])
+                step = (h-30)/len(self.live_lanes)
+                scale = w/len(self.live[2])
+                for row, (name, _points) in enumerate(self.live_lanes):
+                    p.setPen(QColor("#51d9bc" if name == "DI" else "#b497ff"))
+                    p.drawText(19, int(38+row*step), name)
                 p.fillRect(12+round(self.live_end*scale), 22, 2, h-28, Qt.white)
                 return
             if not self.frames:

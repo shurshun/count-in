@@ -228,7 +228,7 @@ class AudioSetup(QFrame):
             box.setEnabled(bool(options))
 
         choices(self.playback, channel_options(out.outputs) if out else [], route.playback)
-        choices(self.di, list(range(1, src.inputs+1)) if src else [], route.di)
+        choices(self.di, list(range(1, src.inputs+1)) if src else [], route.di or (0 if route.wet else 1), True)
         choices(self.wet, channel_options(src.inputs) if src else [], route.wet, True)
         choices(self.send, list(range(5 if out.cortex else 1, out.outputs+1)) if out else [], route.send, True)
         self.rate.clear()
