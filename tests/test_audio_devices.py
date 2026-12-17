@@ -213,7 +213,7 @@ def test_cortex_reconnect_and_swap():
 
 
 @pytest.mark.parametrize("change", [dict(di=3), dict(wet=(4, 9)), dict(send=3),
-                                    dict(playback=(4, 5)), dict(output=""), dict(di=0)])
+                                    dict(playback=(4, 5)), dict(output=""), dict(di=0, wet=())])
 def test_invalid_channels(change):
     with pytest.raises(ValueError):
         replace(audio.Route.cortex(QC), **change).validate([QC])

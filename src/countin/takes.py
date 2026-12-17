@@ -1,6 +1,7 @@
 """Record a passage with duplex device timing. Monitoring is opt-in and never routed to the send."""
 from copy import deepcopy
 from functools import partial
+import logging
 import os
 import time
 from pathlib import Path
@@ -64,7 +65,7 @@ def mix_window(clock, passage, sr, offset, lo, hi, rate):
 
 def save_take(folder, capture, sr, length, *, speed=100, offset=0., first=0):
     folder.mkdir(parents=True, exist_ok=True)
-    prefix = "reamp-" if capture.dry is not None else "take-"
+    prefix = "reamp-" if capture.dry is not None else "take-wet-" if capture.wet_only else "take-"
     prefix += f"v2-{speed}-{round(offset*1_000_000)}-"
     with NamedTemporaryFile(dir=folder, suffix=".part", prefix=prefix, delete=False) as f:
         tmp = Path(f.name)
@@ -123,14 +124,16 @@ def export_take(job, path, sample, sample_rate, rate, gain, processor=None, bus=
 
 
 class Capture:
-    """One DI take or a repeating send. The send always carries clean DI."""
+    """Record the selected guitar inputs together or send a clean DI in a loop."""
     def __init__(self, backing, sr, trim, volume, *, inputs=(0,), outputs=None, dry=None, send_db=-12):
         self.backing, self.sr = backing, sr
         self.pos, self.trim, self.volume = 0, trim, volume
         self.delay, self.overrun = None, False
+        self.drops = self.underruns = self.calls = self.late = self.max_ns = 0
         self.inputs = inputs
         self.outputs = outputs or tuple(range(backing.shape[1]))
         self.dry = dry
+        self.wet_only = False
         self.wet = self.repeat = True
         self.monitor = False
         self.di_processor = None
@@ -269,6 +272,8 @@ class Capture:
                      max((float(np.max(np.abs(x[:, c]))) for c in wet), default=0.),
                      max(float(np.max(np.abs(out[:, c]))) for c in main))
             np.clip(out, -1., 1., out=out)
+        if self.wet_only:
+            peaks = (0., max(peaks[:2]), peaks[2])
         self.peaks = tuple(max(p, old*.94) for p, old in zip(peaks, self.peaks))
         for i, p in enumerate(peaks):
             if p >= 1:
@@ -293,7 +298,7 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
     if dry is not None and not route.send:
         raise ValueError(_("Выберите выход Reamp Send в настройках звука."))
     rate = route.rate or out.rate
-    inputs = (route.di,) if dry is None else route.wet
+    inputs = route.record_inputs if dry is None else route.wet
     outputs = route.playback if dry is None else (*route.playback, route.send)
     ni, ins, in_map = audio.mapping(sd, src, inputs, True) if inputs else (0, (), None)
     no, outs, out_map = audio.mapping(sd, out, outputs)
@@ -318,6 +323,7 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
     headroom = .89/max(.89, float(music.max()), -float(music.min()))
     music, starts, lap = cue.passes(music if configure else music*headroom, intro, passes, repeat_count)
     cap = Capture(music, rate, trim, volume, inputs=ins, outputs=outs, dry=dry, send_db=send_db)
+    cap.wet_only = dry is None and not route.di
     cap.lap, cap.starts, cap.headroom = lap, starts, headroom
     if configure is not None:
         configure(cap)
@@ -328,6 +334,13 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
         before = time.perf_counter()
         done = cap.block(x, output, timing, status)
         audio.monitor.measure(before, frames, rate, status)
+        if not native_stats:
+            duration = int((time.perf_counter()-before)*1e9)
+            cap.calls += 1
+            cap.drops += int(status.input_overflow)
+            cap.underruns += int(status.output_underflow)
+            cap.late += int(duration*rate > frames*1e9)
+            cap.max_ns = max(cap.max_ns, duration)
         if done:
             raise sd.CallbackStop
 
@@ -339,6 +352,7 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
     else:
         stream = audio.device_stream(sd, device=out.index, channels=no, extra_settings=out_map,
                                      callback=lambda *args: callback(None, *args), **config)
+    native_stats = getattr(stream, "native_callback", None)
     try:
         stream = audio.live_stream(stream)
         stream.start()
@@ -347,6 +361,19 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
         stream.close()
         raise
     return stream, cap
+
+
+def log_session(cap, stream, frames):
+    native = getattr(stream, "native_callback", None)
+    if native is not None:
+        calls, late, underruns, drops, peak, errors = native.stats()
+    else:
+        calls, late, underruns, drops, peak, errors = cap.calls, cap.late, cap.underruns, cap.drops, cap.max_ns, 0
+    logging.getLogger("countin").info(
+        "%s audio engine=%s rate=%s frames=%s inputs=%d calls=%d input_overflows=%d "
+        "output_underflows=%d late=%d max_ms=%.3f errors=%d",
+        "Record" if cap.dry is None else "Reamp", "Rust" if native is not None else "Python",
+        cap.sr, frames, len(cap.inputs), calls, drops, underruns, late, peak/1e6, errors)
 
 
 def record_panel(w, initial_mode):
@@ -439,8 +466,8 @@ def record_panel(w, initial_mode):
     column = QVBoxLayout(labels)
     column.setContentsMargins(0, 0, 0, 0)
     column.setSpacing(0)
-    backing_label = QLabel(_("Минусовка"), objectName="secondary", alignment=Qt.AlignCenter)
-    backing_label.setFixedHeight(56)
+    backing_label = QLabel(objectName="secondary", alignment=Qt.AlignCenter)
+    backing_label.setFixedHeight(24)
     column.addWidget(backing_label)
     column.addWidget(takes, 1)
     graph.addWidget(labels)
@@ -497,7 +524,7 @@ def record_panel(w, initial_mode):
     recorded = QPushButton(_("Запись Wet"), checkable=True)
     modes.addStretch()
     click_only = QPushButton(_("Только метроном"), checkable=True)
-    click_only.setToolTip(_("Записывать DI под клик и отсчёт без песни"))
+    click_only.setToolTip(_("Записывать под клик и отсчёт без песни"))
     for button in (di, wet, recorded, listen, click_only):
         modes.addWidget(button)
     auto = QPushButton(_("Авто"), checkable=True)
@@ -535,7 +562,7 @@ def record_panel(w, initial_mode):
     volume = QSpinBox(minimum=-40, maximum=12, suffix=" dB")
     send_gain = QSpinBox(minimum=-60, maximum=0, value=-12, suffix=" dB")
     send_label = QLabel("Send")
-    pass_label = QLabel(_("Повторы DI"))
+    pass_label = QLabel(_("Повторы записи"))
     each = QCheckBox(_("Отсчёт перед каждым кругом"))
     each.setChecked(w.loop_count_a.isChecked())
     each.toggled.connect(w.loop_count_a.setChecked)
@@ -584,7 +611,7 @@ def record_panel(w, initial_mode):
         elif audition is not None:
             samples = player.src[1]["studio"][1]
             previous_wet, previous = player.voice
-            channels = samples.shape[1]-1 if wet_playback else 1
+            channels = player.signal(samples, wet_playback).shape[1]
             processor = eq.processor(sr, channels, "wet" if wet_playback else "di",
                                      previous if previous_wet == wet_playback else None)
             player.select_voice(wet_playback, processor)
@@ -723,7 +750,7 @@ def record_panel(w, initial_mode):
             stamp, meta, pct, notes = details or metadata(path)
         except (OSError, ValueError, RuntimeError):
             return
-        kind = "DI + Wet" if meta.channels > 1 else ("Reamp" if path.name.startswith("reamp-") else "DI")
+        kind = "Wet" if editor.wet_only(path) else "DI + Wet" if meta.channels > 1 else "DI"
         item = QListWidgetItem()
         item.setData(Qt.UserRole, path)
         detail = f"{stamp:%d.%m  %H:%M:%S}  ·  {clock(meta.duration)}  ·  {pct}%"
@@ -734,7 +761,7 @@ def record_panel(w, initial_mode):
         card.setCursor(Qt.PointingHandCursor)
         card.kind = kind
         card.meta = notes
-        card.has_wet = meta.channels > 1
+        card.has_wet = kind != "DI"
         try:
             left, _right = editor.passage(path, sr, len(w.pcm))
             card.preview = editor.TrackPreview(card, path, previews, len(w.pcm)/sr, meta.duration, left/sr)
@@ -774,16 +801,19 @@ def record_panel(w, initial_mode):
             takes.setCurrentItem(item)
             takes.scrollToItem(item)
 
+    def record_title():
+        return _("Записать {signal}", signal=route.record_label)
+
     def show_route():
         text = _("Запись отключена")
         if route.input:
-            text = f"{route.input.split(' · ')[-1]}  ·  DI {route.di}  ·  Wet {label(route.wet) or '—'}"
+            text = f"{route.input.split(' · ')[-1]}  ·  DI {route.di or '—'}  ·  Wet {label(route.wet) or '—'}"
         routing.setText(f"{text}  ·  Out {label(route.playback)}  ·  Send {route.send or '—'}")
         routing.setToolTip(f"{route.input} → {route.output}")
         audio_button.setToolTip(routing.text())
         capture_button.setToolTip(_("Сохранить следующий полный круг Wet вместе с DI в новом дубле.")
                                   if route.wet else _("Для сохранения результата выберите Wet Return в настройках звука."))
-        rec.setToolTip(f"{_('Записать DI')}  ·  {speed}%")
+        rec.setToolTip(f"{record_title()}  ·  {speed}%")
 
     def auto_match():
         guitar = (w._full_stems() or {}).get("guitar")
@@ -794,7 +824,7 @@ def record_panel(w, initial_mode):
         lo, hi = interval()
         if recorded.isChecked():
             n = min(hi-lo, wave.rate*8)
-            eq.analyse(clip[lo:lo+n, 1:], wave.rate, guitar, sr, take_clock,
+            eq.analyse(player.signal(clip[lo:lo+n], True), wave.rate, guitar, sr, take_clock,
                        passage, take_state.get("semis", 0), offset+lo/wave.rate, 0, hi-lo)
             return
         if not route.wet or not route.send:
@@ -873,17 +903,23 @@ def record_panel(w, initial_mode):
             button.setEnabled(valid)
         rec.setEnabled(writing or (bool(route.input) and not busy and pending is None))
         rec.setIcon(glyph("stop" if writing else "record", rec.ink, 26))
-        rec.setToolTip(_("Стоп") if writing else _("Записать DI"))
+        rec.setToolTip(_("Стоп") if writing else record_title())
         rec.setAccessibleName(rec.toolTip())
         each.setEnabled(not busy)
         wave.setEnabled(valid)
         live = busy and not writing
         armed = live and capture.input is not None
-        stored = clip is not None and clip.shape[1] > 1
+        stored = clip is not None and (player.wet_only or clip.shape[1] > 1)
+        paired = stored and not player.wet_only
+        backing_label.setFixedHeight(56 if paired else 24)
+        backing_label.setText(("DI" if wet.isChecked() else "Wet") if paired else "")
+        if player.wet_only:
+            di.setEnabled(False)
+            compare_button.setEnabled(False)
         if live:
             for button in (di, repeat, playback, listen, volume):
                 button.setEnabled(not armed or button in (listen, volume))
-        wet.setEnabled((valid or live) and not armed and (bool(route.send) if reamping else stored))
+        wet.setEnabled((valid or live) and not armed and (bool(route.send) and not player.wet_only if reamping else stored))
         recorded.setVisible(reamping and stored)
         recorded.setEnabled(valid and stored)
         probing = live and capture.probe is not None
@@ -1025,6 +1061,7 @@ def record_panel(w, initial_mode):
                 return
             deck.available(wave.reference is not None)
             clip, rate, take_speed, offset, region, saved, lanes, grid, passage = result
+            player.wet_only = editor.wet_only(takes.currentItem().data(Qt.UserRole))
             take_state = editor.notes(takes.currentItem().data(Qt.UserRole)).get("timeline", {})
             take_clock = cue.mapping(len(w.pcm)/sr, take_speed, take_state)
             wave.clock = take_clock
@@ -1036,10 +1073,11 @@ def record_panel(w, initial_mode):
                 eq.target = spectra[0]
             if eq.levels is None:
                 eq.preview = spectra[1]
-            eq.choose("wet" if clip.shape[1]>1 or (reamping and route.send) else "di")
+            stored = player.wet_only or clip.shape[1] > 1
+            eq.choose("wet" if stored or (reamping and route.send) else "di")
             apply_eq.setChecked(False)
-            recorded.setChecked(reamping and clip.shape[1] > 1)
-            wet.setChecked(not recorded.isChecked() and (bool(route.send) if reamping else clip.shape[1] > 1))
+            recorded.setChecked(reamping and stored)
+            wet.setChecked(not recorded.isChecked() and (bool(route.send) if reamping else stored))
             di.setChecked(not wet.isChecked() and not recorded.isChecked())
             if status.text() == _("Загрузка…"):
                 status.clear()
@@ -1345,6 +1383,8 @@ def record_panel(w, initial_mode):
         if stream is not None:
             try:
                 stream.close()
+                if capture is not None:
+                    log_session(capture, stream, route.buffer or audio.PROFILES[route.profile][0])
             except audio.driver().PortAudioError as exc:
                 status.setText(str(exc))
             finally:
@@ -1355,7 +1395,7 @@ def record_panel(w, initial_mode):
         audition = None
         reset_cursor()
         position = interval()[0]
-        meters[0][1].setToolTip(_("Записывается только DI. Слушайте обработанную гитару через интерфейс."))
+        meters[0][1].setToolTip(_("Микс и клик не записываются. Слушайте гитару через интерфейс."))
         meters[0][0].setText("DI")
         for name, peak, reading in meters:
             peak.setValue(0)
@@ -1430,9 +1470,15 @@ def record_panel(w, initial_mode):
         if capture:
             for i, (name, peak, reading) in enumerate(meters):
                 db = 20*np.log10(max(capture.peaks[i], 1e-6))
-                peak.setValue(max(0, min(100, round(100+db*100/60))))
-                reading.setText("CLIP" if capture.clipped[i] else f"{db:.1f} dB" if db > -100 else "−∞ dB")
-                reading.setStyleSheet("color:#ff7080" if capture.clipped[i] else "")
+                value = max(0, min(100, round(100+db*100/60)))
+                if peak.value() != value:
+                    peak.setValue(value)
+                text = "CLIP" if capture.clipped[i] else f"{db:.1f} dB" if db > -100 else "−∞ dB"
+                if text != reading.text():
+                    reading.setText(text)
+                style = "color:#ff7080" if capture.clipped[i] else ""
+                if style != reading.styleSheet():
+                    reading.setStyleSheet(style)
             cap = capture
             cap.volume = w.player.volume
             if cap.dry is not None:
@@ -1451,13 +1497,13 @@ def record_panel(w, initial_mode):
                 first = cap.starts[index]
                 elapsed = (cap.recorded-first)/cap.sr
                 if live_pass != index:
-                    wave.start_recording(cap.lap, cap.sr)
+                    wave.start_recording(cap.lap, cap.sr, route.record_label)
                     live_pass = index
                 base = first+(cap.delay or 0)
                 samples = cap.input[max(0, base):max(0, base+min(cap.lap, max(0, cap.recorded-first)))]
                 wave.monitor(samples)
                 origin = record_clock.output_at(a/sr)
-                info.setText(f"DI  ·  {speed}%   ·   {index+1}/{len(cap.starts)}")
+                info.setText(f"{route.record_label}  ·  {speed}%   ·   {index+1}/{len(cap.starts)}")
                 mode = _("Отсчёт") if elapsed < 0 else "● REC"
                 w.session_status = (mode, elapsed)
                 follow(record_clock, origin, elapsed)
@@ -1482,7 +1528,7 @@ def record_panel(w, initial_mode):
 
     def start(loop=False, prepared=None, after=None):
         nonlocal stream, capture, start_offset, speed, a, b, folder, route, record_state, record_clock, live_pass, span
-        if stream is not None or pending is not None:
+        if stream is not None or pending is not None or (loop and player.wet_only):
             return
         if prepared is None:
             # A saved take can hand off to USB reamping at its current position.
@@ -1550,8 +1596,8 @@ def record_panel(w, initial_mode):
         rate_text.setText(f"{clock(capture.lap/capture.sr)}  ·  {take_speed if loop else speed}%")
         if not loop:
             track_title.setText(_("Новая запись"))
-            wave.start_recording(capture.lap, capture.sr)
-            info.setText(f"DI  ·  {speed}%")
+            wave.start_recording(capture.lap, capture.sr, route.record_label)
+            info.setText(f"{route.record_label}  ·  {speed}%")
         meters[0][0].setText("Send" if loop else "DI")
         if loop:
             listen.setToolTip(_("Настройте звук на интерфейсе. Переключайте минусовку без остановки цикла.")
@@ -1588,7 +1634,7 @@ def record_panel(w, initial_mode):
             lo, hi = interval()
             mix = listen.isChecked()
             use_return = recorded.isChecked() or wet.isChecked()
-            sample = clip[lo:hi, 1:] if use_return else clip[lo:hi, :1]
+            sample = player.signal(clip[lo:hi], use_return)
             if not len(sample) or not sample.shape[1]:
                 raise ValueError(_("Проверьте файл дубля"))
             if save:
@@ -1966,9 +2012,10 @@ def record_panel(w, initial_mode):
             eq.monitor.setChecked(False)
             apply_eq.setChecked(False)
             repeat.setChecked(reamping)
-            recorded.setChecked(False)
-            wet.setChecked(bool(route.send) if reamping else clip is not None and clip.shape[1] > 1)
-            di.setChecked(not wet.isChecked())
+            stored = clip is not None and (player.wet_only or clip.shape[1] > 1)
+            recorded.setChecked(reamping and stored)
+            wet.setChecked(bool(route.send) and not stored if reamping else stored)
+            di.setChecked(not wet.isChecked() and not recorded.isChecked())
         if stream is None:
             span = w.wave.sel or (w.loop if w.loop_on else None) or (0., track.duration)
             a, b = max(0, round(span[0]*sr)), min(len(w.pcm), round(span[1]*sr))

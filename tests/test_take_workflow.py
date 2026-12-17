@@ -155,6 +155,39 @@ def test_record_count_passes_only_write_di(tmp_path, repeat):
         np.testing.assert_array_equal(sf.read(path)[0], samples[at+7:at+7+1000])
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+def test_wet_only_keeps_audio_and_timing_without_di(tmp_path, channels):
+    from countin.take_mix import TakePlayer
+
+    cap = takes.Capture(np.full((4800, 2), .04, "f"), RATE, 0, 1., inputs=tuple(range(channels)))
+    cap.wet_only = True
+    source = np.full((4800, channels), .125, "f")
+    if channels == 2:
+        source[:, 1] = -.25
+    out = np.zeros((4800, 2), "f")
+    cap.block(source, out, SimpleNamespace(inputBufferAdcTime=0, outputBufferDacTime=0),
+              SimpleNamespace(input_overflow=False, output_underflow=False))
+    assert cap.peaks[:2] == (0., .125*channels)
+    np.testing.assert_allclose(out, .04)
+    path = takes.save_take(tmp_path/"48000-0-48000", cap, RATE, len(source), speed=90)
+    data, rate, speed, _, _, _, lanes, *_ = take_editor.read_clip(
+        Job(None), path, np.zeros((RATE, 2), "f"), RATE, [])
+    assert rate == RATE and speed == 90 and take_editor.wet_only(path)
+    assert [lane[0] for lane in lanes[1:]] == ["Wet"]
+    player = TakePlayer()
+    player.wet_only = True
+    np.testing.assert_array_equal(player.signal(data, True), source)
+
+
+def test_record_callback_log(caplog):
+    cap = takes.Capture(np.zeros((16, 2), "f"), RATE, 0, 1.)
+    native = SimpleNamespace(stats=lambda: (77, 3, 2, 1, 7250000, 0))
+    with caplog.at_level("INFO", logger="countin"):
+        takes.log_session(cap, SimpleNamespace(native_callback=native), 256)
+    assert "Record audio engine=Rust rate=48000 frames=256 inputs=1 calls=77" in caplog.text
+    assert "input_overflows=1 output_underflows=2 late=3 max_ms=7.250 errors=0" in caplog.text
+
+
 def test_clip_releases_after_quiet_input():
     cap = takes.Capture(np.zeros((3000, 2), "f"), 1000, 0, 1.)
     data = np.ones((100, 1), "f")
@@ -256,11 +289,18 @@ def test_reamp_reference_backing_and_usb_return():
 
 def test_live_di_peaks_match_saved_scale():
     samples = np.array([.01, -.2, 0, .02, -.8, 0, .04, -.05], "f")
-    lane = SimpleNamespace(live=(8, RATE, np.zeros(4, "f")), live_frames=0, update=lambda: None)
+    lane = SimpleNamespace(width=lambda: 4, height=lambda: 100, update=lambda *args: None)
+    take_editor.TakeWave.start_recording(lane, 8, RATE)
     for n in (1, 2, 5, 8):
         take_editor.TakeWave.monitor(lane, samples[:n])
     np.testing.assert_allclose(lane.live[2], [.2, .02, .8, .05])
     assert lane.live[2].max() == take_editor.envelope(samples, normalize=False).max()
+    take_editor.TakeWave.start_recording(lane, 8, RATE, "DI + Wet")
+    both = np.column_stack((samples, samples*.5, samples*.75))
+    for n in (1, 2, 5, 8):
+        take_editor.TakeWave.monitor(lane, both[:n])
+    assert [name for name, _ in lane.live_lanes] == ["DI", "Wet"]
+    np.testing.assert_allclose(lane.live_lanes[1][1], [.15, .015, .6, .0375])
 
 
 def test_live_take_mixer_follows_song_mutes_and_take_pan_during_playback():
