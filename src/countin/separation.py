@@ -26,6 +26,15 @@ PARTS = (
     ("drums", "Барабаны", "drums", "Убрать барабаны"),
     ("piano", "Пианино", "piano", "Убрать пианино"),
 )
+PART_NAMES = frozenset(name for name, *_ in PARTS)
+
+
+def backing_mix(pcm, stems, levels, pans=None):
+    """Silence the unclassified remainder too when every instrument is muted."""
+    from .core.stems import attenuate
+    if PART_NAMES <= levels.keys() and all(levels[k] == -np.inf for k in PART_NAMES):
+        return np.zeros_like(pcm)
+    return attenuate(pcm, stems, levels, pans)
 
 
 def pref_bool(key: str, default: bool) -> bool:

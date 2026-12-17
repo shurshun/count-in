@@ -1,7 +1,7 @@
 import numpy as np
 from dataclasses import replace
 from pathlib import Path
-from .core.tone import mix_eq
+from .core.tone import MIX, apply_curve, mix_eq
 from tempfile import TemporaryDirectory
 from .core import io, render as rd, tempo, zones as zn
 from .i18n import _
@@ -11,7 +11,7 @@ from .loop_audio import (
     song_grid_beats,
 )
 from .preview import _thin_lead
-from .separation import _covers, _stems
+from .separation import _covers, _stems, backing_mix
 from .session import Settings, Track
 
 
@@ -23,10 +23,8 @@ def source_revision(path):
 def find_zones(t: Track, pcm: np.ndarray, sr: int, st: dict[str, np.ndarray] | None, s: Settings,
                backing: np.ndarray | None = None) -> list[zn.Zone]:
     """Pauses: bars that go quiet once the turned-down stems are taken out (backing, when already made)."""
-    from .core import stems
-
     if backing is None:
-        backing = stems.attenuate(pcm, st, s.levels) if s.levels and st else pcm
+        backing = backing_mix(pcm, st, s.levels) if s.levels and st else pcm
     return zn.zones_from(zn.quiet_bars(backing, sr, t.bars, t.ref_db, s.threshold))
 
 
@@ -57,12 +55,10 @@ def export_audio(t, source):
 def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Path | None = None,
              source=None, lead=None):
     """Writes the track. Returns (track, saved path, (0, stems) when separated or None, clipped samples)."""
-    from .core import stems
-
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if s.levels or s.pans or s.eq or s.suppress_lead:
+    if s.needs_stems:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name), song=t.path, info=info, stem_keys=t.stem_keys)[0])
         st = full[1]
@@ -82,9 +78,11 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
     if s.eq:
         mix, part = mix_eq(mix, part, sr, s.eq, job.check_cancel)
     if s.levels or s.pans:
-        mix = stems.attenuate(mix, part, s.levels, s.pans)
+        mix = backing_mix(mix, part, s.levels, s.pans)
     if t.extra is not None and len(t.extra) == len(pcm):
         mix = mix + t.extra[i:j]
+    if curve := s.eq.get(MIX):
+        mix = apply_curve(mix, sr, curve, job.check_cancel)
     job.report(_("{name}: запись", name=t.path.name))
     if s.speed != 1.0 or s.semis:
         job.report(_("{name}: замедление", name=t.path.name))
@@ -142,7 +140,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     job.report(_("{name}: чтение", name=t.path.name))
     pcm, info = export_audio(t, source)
     full, st = None, None
-    if what["parts"] or s.levels or s.pans or s.eq or s.suppress_lead:
+    if what["parts"] or s.needs_stems:
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name), song=t.path, info=info, stem_keys=t.stem_keys)[0])
         st = full[1]
@@ -165,11 +163,15 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     folder = multitrack_dir(t.path, s, info)
     if s.eq:
         pcm, st = mix_eq(pcm, st, info.sr, s.eq, job.check_cancel)
-    backing = stems.attenuate(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
+    backing = backing_mix(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
     name = t.path.stem
     if what.get("clickwav") and name.casefold() == "click":
         name += "_backing"
     tracks = daw.parts(pcm, st) if what["parts"] else {name: backing}
+    # The linear mix filter distributes over all music tracks, including "other".
+    if curve := s.eq.get(MIX):
+        for key in tracks:
+            tracks[key] = apply_curve(tracks[key], info.sr, curve, job.check_cancel)
     job.report(_("Сборка дорожек"))
     with daw.staged_export(folder) as stage:
         for name, x in zip(tracks, daw.place(list(tracks.values()), info.sr, g, s.speed, s.semis, clock=clock)):

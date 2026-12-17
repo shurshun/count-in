@@ -250,7 +250,7 @@ class _Upload(io.BytesIO):
         return chunk
 
 
-def _call(method: str, path: str, token: str, body: bytes | dict | None = None, timeout: float = 30, progress=None):
+def _call(method: str, path: str, token: str, body: bytes | dict | None = None, timeout: float = 30, progress=None, *, sink=None):
     """JSON for API routes, bytes for files. progress(done, total) follows the bytes of a file going up or down."""
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "Count-In"}
     data = None
@@ -266,14 +266,18 @@ def _call(method: str, path: str, token: str, body: bytes | dict | None = None, 
         with _open(req, timeout) as r:
             if r.headers.get_content_type() == "application/json":
                 return json.loads(r.read())
-            size, raw = int(r.headers.get("Content-Length") or 0), bytearray()
+            size = int(r.headers.get("Content-Length") or 0)
+            dest = sink if sink is not None else io.BytesIO()
+            if sink is not None:
+                dest.seek(0)
+                dest.truncate()
             while chunk := r.read(BLOCK):
-                raw += chunk
+                dest.write(chunk)
                 if progress:
-                    progress(len(raw), size)
-            if size and len(raw) != size:
+                    progress(dest.tell(), size)
+            if size and dest.tell() != size:
                 raise _TemporaryCloudError("incomplete response from the server")
-            return bytes(raw)
+            return dest.tell() if sink is not None else dest.getvalue()
     except urllib.error.HTTPError as e:
         try:
             payload = json.loads(e.read())

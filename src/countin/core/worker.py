@@ -31,6 +31,7 @@ def _serve(requests, replies):
 
     waiting: list[tuple] = []  # requests read while a job ran, urgent ones first
     cancelled: set[int] = set()
+    active: set[int] = set()
 
     def read(block: bool):
         """Takes the requests that arrived; cancels are noted, urgent jobs go to the front."""
@@ -40,28 +41,42 @@ def _serve(requests, replies):
                 if msg is None:
                     raise SystemExit
                 if msg[0] == "cancel":
-                    cancelled.add(msg[1])
+                    if msg[1] in active:
+                        cancelled.add(msg[1])
                 elif msg[0] == "warm":
                     from . import accel
 
                     stems._model()
                     accel.load()
                 elif msg[3]:
+                    active.add(msg[1])
                     waiting.insert(sum(1 for w in waiting if w[3]), msg)
                 else:
+                    active.add(msg[1])
                     waiting.append(msg)
                 msg = requests.get_nowait()
         except queue.Empty:
             pass
 
     def run(msg):
+        try:
+            process(msg)
+        except Exception as exc:
+            log.exception("separation failed")
+            replies.put(("error", msg[1], f"{type(exc).__name__}: {exc}"))
+        finally:
+            active.discard(msg[1])
+            cancelled.discard(msg[1])
+
+    def process(msg):
         _kind, rid, (in_name, shape, sr, only, out_name), _urgent = msg
         if rid in cancelled:
             replies.put(("cancelled", rid))
             return
         src = shared_memory.SharedMemory(name=in_name)
-        dst = shared_memory.SharedMemory(name=out_name)
+        dst = None
         try:
+            dst = shared_memory.SharedMemory(name=out_name)
             pcm = np.ndarray(shape, np.float32, buffer=src.buf)
             out = np.ndarray((len(only), *shape), np.float32, buffer=dst.buf)
 
@@ -73,18 +88,14 @@ def _serve(requests, replies):
                 while waiting and waiting[0][3] and not msg[3]:  # an urgent excerpt goes first
                     run(waiting.pop(0))
 
-            result = stems.separate(pcm, sr, progress, only=only)
-            for i, name in enumerate(only):
-                out[i] = result[name]
+            stems.separate(pcm, sr, progress, only=only, destination=out)
             replies.put(("done", rid, stems.last))
         except Cancelled:
             replies.put(("cancelled", rid))
-        except Exception as e:
-            log.exception("separation failed")
-            replies.put(("error", rid, f"{type(e).__name__}: {e}"))
         finally:
             src.close()
-            dst.close()
+            if dst is not None:
+                dst.close()
 
     while True:
         read(not waiting)
@@ -99,7 +110,7 @@ class Separator:
 
     def __init__(self):
         self.ctx = mp.get_context("spawn")
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.ids = itertools.count(1)
         self.waiting: dict[int, queue.Queue] = {}
         self.proc = None
@@ -109,24 +120,25 @@ class Separator:
         with self.lock:
             if self.proc is not None and self.proc.is_alive():
                 return
+            self.waiting = {}
             self.requests, self.replies = self.ctx.Queue(), self.ctx.Queue()
             self.proc = self.ctx.Process(target=_serve, args=(self.requests, self.replies), daemon=True,
                                          name="countin-separator")
             self.proc.start()
-            threading.Thread(target=self._read, args=(self.proc, self.replies), daemon=True).start()
+            threading.Thread(target=self._read, args=(self.proc, self.replies, self.waiting), daemon=True).start()
 
-    def _read(self, proc, replies):
+    def _read(self, proc, replies, waiting):
         """Hands each reply to the thread that waits for it; a dead process fails everything pending."""
         while True:
             try:
                 msg = replies.get(timeout=1.0)
             except queue.Empty:
                 if not proc.is_alive():
-                    for q in list(self.waiting.values()):
+                    for q in list(waiting.values()):
                         q.put(("error", None, "the separation process stopped"))
                     return
                 continue
-            q = self.waiting.get(msg[1])
+            q = waiting.get(msg[1])
             if q is not None:
                 q.put(msg)
 
@@ -139,21 +151,24 @@ class Separator:
 
     def warm(self):
         """Starts the process and loads the models in it."""
-        self._ensure()
-        self.requests.put(("warm",))
+        with self.lock:
+            self._ensure()
+            self.requests.put(("warm",))
 
     def separate(self, pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] = (), urgent: bool = False,
                  cancelled=lambda: False) -> dict[str, np.ndarray]:
-        self._ensure()
         pcm = np.ascontiguousarray(pcm, np.float32)
         src = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes, 1))
-        dst = None
+        dst = requests = waiting = None
         rid, q = next(self.ids), queue.Queue()
         try:
             dst = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes * len(only), 1))
-            self.waiting[rid] = q
             np.ndarray(pcm.shape, np.float32, buffer=src.buf)[:] = pcm
-            self.requests.put(("separate", rid, (src.name, pcm.shape, sr, tuple(only), dst.name), urgent))
+            with self.lock:
+                self._ensure()
+                waiting, requests = self.waiting, self.requests
+                waiting[rid] = q
+                requests.put(("separate", rid, (src.name, pcm.shape, sr, tuple(only), dst.name), urgent))
             sent_cancel = False
             while True:
                 try:
@@ -161,7 +176,7 @@ class Separator:
                 except queue.Empty:
                     msg = None
                 if cancelled() and not sent_cancel:
-                    self.requests.put(("cancel", rid))
+                    requests.put(("cancel", rid))
                     sent_cancel = True
                 if msg is None:
                     continue
@@ -177,10 +192,12 @@ class Separator:
                 else:
                     raise RuntimeError(msg[2])
         except BaseException:
-            self.requests.put(("cancel", rid))  # the worker drops it, finished or not
+            if requests is not None:
+                requests.put(("cancel", rid))
             raise
         finally:
-            self.waiting.pop(rid, None)
+            if waiting is not None:
+                waiting.pop(rid, None)
             for shm in (src, dst):
                 if shm is not None:
                     shm.close()

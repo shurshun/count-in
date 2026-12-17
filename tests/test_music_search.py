@@ -175,6 +175,8 @@ def test_search_selection_and_retry(dialog, monkeypatch):
     assert "FLAC" in dialog.row_status(dialog.results.item(0))
     assert dialog.query.text() == "Song"
     assert sum("/artists/" in p for _, p in calls) == 1
+    dialog.change.click()
+    assert dialog.step == 0 and dialog.query.text() == "Test"
     assert all(m == "GET" and "/jobs" not in p for m, p in calls)
 
 

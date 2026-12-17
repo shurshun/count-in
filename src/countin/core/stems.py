@@ -66,7 +66,8 @@ def _chunk_starts(n: int, chunk: int, step: int) -> list[int]:
     return starts + [max(n - chunk, 0)]
 
 
-def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | None = None) -> dict[str, np.ndarray]:
+def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | None = None, *,
+             destination: np.ndarray | None = None) -> dict[str, np.ndarray]:
     """Stems (all, or the ones named in only), sample-aligned with pcm and of its shape.
 
     progress(done, total) gets called per chunk.
@@ -86,7 +87,16 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
     n = mix.shape[1]
     window = torch.from_numpy(np.hamming(chunk).astype(np.float32))
     keep = [i for i, name in enumerate(names) if only is None or name in only]
-    out = torch.zeros(len(keep), 2, n)
+    direct = destination is not None and sr == MODEL_SR and pcm.shape[1] == 2
+    if destination is not None:
+        if only is None or destination.shape != (len(only), *pcm.shape) or destination.dtype != np.float32:
+            raise ValueError("Unexpected stem buffer")
+        keep = [names.index(name) for name in only]
+    if direct:
+        out = torch.from_numpy(destination).transpose(1, 2)
+        out.zero_()
+    else:
+        out = torch.zeros(len(keep), 2, n)
     weight = torch.zeros(n)
     starts = _chunk_starts(n, chunk, int(chunk / OVERLAP))
 
@@ -129,15 +139,21 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
     last = (time.monotonic() - began, name)
     log.info("separated %.1f s of audio in %.1f s with %s", n / MODEL_SR, last[0], name)
 
+    if direct:
+        return dict(zip(only, destination))
     stems = {}
-    for name, y in zip([names[i] for i in keep], out.numpy()):
+    for index, (name, y) in enumerate(zip([names[i] for i in keep], out.numpy())):
         y = y.T
         if sr != MODEL_SR:
             y = soxr.resample(y, MODEL_SR, sr)
         y = y[: len(pcm)]
         if len(y) < len(pcm):
             y = np.pad(y, ((0, len(pcm) - len(y)), (0, 0)))
-        stems[name] = (y if pcm.shape[1] == 2 else y.mean(axis=1, keepdims=True)).astype(np.float32)
+        samples = y if pcm.shape[1] == 2 else y.mean(axis=1, keepdims=True)
+        if destination is not None:
+            destination[index] = samples
+            samples = destination[index]
+        stems[name] = np.ascontiguousarray(samples, dtype=np.float32)
     return stems
 
 

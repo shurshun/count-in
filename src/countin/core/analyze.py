@@ -1,6 +1,8 @@
 """Beat and downbeat detection with beat_this over the whole song, plus a sub-frame grid fit for the song start."""
 
 from dataclasses import dataclass, field
+import logging
+import threading
 from functools import lru_cache
 
 import numpy as np
@@ -48,6 +50,56 @@ def _model():
     return Audio2Frames(checkpoint_path=str(ckpt), device="cpu")
 
 
+_mps = None
+_warm_lock = threading.Lock()
+_log = logging.getLogger("countin")
+
+
+def warm_beats():
+    """Publish only a working model. First open can still take the CPU path."""
+    import platform
+    if platform.system() != "Darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
+        return
+    global _mps
+    if not _warm_lock.acquire(False):
+        return
+    try:
+        import torch
+        if _mps is not None or not torch.backends.mps.is_available():
+            return
+        from beat_this.inference import Audio2Frames
+        candidate = Audio2Frames(checkpoint_path=str(assets.path("final0.ckpt")), device="mps")
+        with torch.inference_mode():
+            result = candidate(np.zeros(441000, np.float32), 44100)
+            if all(torch.isfinite(y).all().item() for y in result):
+                _mps = candidate
+    except Exception:
+        _log.warning("Beat warm-up unavailable, keeping CPU", exc_info=True)
+    finally:
+        _warm_lock.release()
+
+
+def _logits(mono, sr):
+    global _mps
+    model = _mps
+    if model is not None and _warm_lock.acquire(False):
+        try:
+            import torch
+            with torch.inference_mode():
+                b, d = (y.cpu() for y in model(mono, sr))
+                if not torch.isfinite(b).all() or not torch.isfinite(d).all():
+                    raise ValueError("Invalid beat predictions")
+                _log.info("Beat detection on MPS")
+                return b, d
+        except Exception:
+            _mps = None
+            _log.warning("Beat detection failed on MPS, retrying on CPU", exc_info=True)
+        finally:
+            _warm_lock.release()
+    _log.info("Beat detection on CPU")
+    return _model()(mono, sr)
+
+
 def _refine(times: np.ndarray, logits: np.ndarray) -> np.ndarray:
     """Parabolic interpolation of the logit peak around each detected frame."""
     out = []
@@ -71,7 +123,7 @@ def detect(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
     from beat_this.model.postprocessor import Postprocessor
 
     mono = pcm.mean(axis=1)
-    beat_logits, down_logits = _model()(mono, sr)
+    beat_logits, down_logits = _logits(mono, sr)
     beats, downs = Postprocessor(type="minimal", fps=FPS)(beat_logits, down_logits)
     bl = beat_logits.cpu().numpy()
     return _refine(np.asarray(beats), bl), _refine(np.asarray(downs), down_logits.cpu().numpy()), 1 / (1 + np.exp(-bl))

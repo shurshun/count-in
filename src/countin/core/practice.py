@@ -8,9 +8,10 @@ NOTES = ("C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "
 def spectra(samples, sr, centres, seconds):
     size = max(32, round(seconds * sr))
     indices = centres[:, None] + np.arange(size) - size // 2
-    frames = samples[np.clip(indices, 0, len(samples) - 1), 0].copy()
+    clipped = np.clip(indices, 0, len(samples) - 1)
+    frames = samples[clipped, 0]
     if samples.shape[1] > 1:
-        frames += samples[np.clip(indices, 0, len(samples) - 1), 1]
+        frames += samples[clipped, 1]
         frames *= .5
     frames[(indices < 0) | (indices >= len(samples))] = 0
     frames *= np.hanning(size).astype(np.float32)

@@ -22,6 +22,36 @@ def test_whole_song_groups_pulses_and_only_identifies_supported_meter():
     assert not any(s.meter_known for s in two_pulses)
 
 
+@pytest.mark.parametrize("anchor", [0., 6.])
+def test_automatic_grid_recovers_after_fill_but_ignores_single_offbeat(anchor):
+    section = tempo.Section(0., 120., "4/4", anchor)
+    beats = np.r_[0., .5, 1., 1.5, 1.75, 2., 2.24, 2.73, 3.23, 3.74, 4.24, 4.73, 5.23]
+    if anchor:
+        beats = 6 - beats[::-1]
+
+    def times(detected):
+        grid = tempo.bars([section], detected, 0., 6.1)
+        return np.array([t for b in grid for t in b.beats])
+
+    shifted = times(beats)
+    if anchor:
+        shifted = 6 - shifted[::-1]
+    np.testing.assert_allclose(shifted[:10], [0., .5, 1., 1.5, 2., 2.73, 3.23, 3.74, 4.24, 4.73])
+    np.testing.assert_allclose(times([0., .5, 1., 1.7, 2., 2.5, 3., 4., 6.]), np.arange(0, 6.1, .5))
+
+
+def test_section_seam_uses_one_automatic_downbeat_and_keeps_manual_grids():
+    a = tempo.Section(0., 120., "4/4", 0.)
+    b = tempo.Section(2.002, 120., "4/4", 2.002)
+    beats = np.arange(0., 4., .5)
+    grid = tempo.bars([a, b], beats, 0., 4.)
+    assert [bar.start for bar in grid] == [0., 2.002]
+    assert grid[0].beats == [0., .5, 1., 1.5]
+    assert grid[0].end == grid[1].start and grid[1].accent
+    manual = [replace(s, fixed=True, meter_manual=True) for s in (a, b)]
+    assert [bar.start for bar in tempo.bars(manual, beats, 0., 4.)] == [0., 2., 2.002]
+
+
 def test_editing_a_tapped_span_preserves_adjacent_pulses_and_shift_is_local():
     evidence = np.arange(0, 24, .5)
     original = [tempo.Section(0, 120, "4/4", 0)]

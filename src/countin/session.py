@@ -1,6 +1,7 @@
 import numpy as np
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from .core.tone import Curve, needs_stems
 from .core import analyze as an, io, tempo, timeline, zones as zn
 
 
@@ -87,11 +88,15 @@ class Settings:
     fill_bars: int | None = None  # None keeps individual count-in flags from older songs.
 
     pans: dict[str, int] = field(default_factory=dict)
-    eq: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    eq: dict[str, Curve] = field(default_factory=dict)
     train_step: int = 5
     train_limit: int = 100
     click_bus_db: float = 0.
     click_pan: int = 0
+
+    @property
+    def needs_stems(self):
+        return bool(self.levels or self.pans or self.suppress_lead or needs_stems(self.eq))
 
 
 def preview_settings(s: Settings) -> Settings:

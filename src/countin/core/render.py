@@ -236,17 +236,23 @@ class ClickBus:
             events.sort(key=lambda pair: pair[0])
             self.lanes.append((events, [at for at, hit in events], max(len(hit) for at, hit in events)))
 
-    def mix(self, out, start, gain=1.):
-        end = start + len(out)
-        peak = 0.
+    def hits(self, start, end):
+        """Yield only clicks intersecting this block, including tails from earlier beats."""
         for events, offsets, tail in self.lanes:
             for i in range(bisect_left(offsets, start - tail + 1), bisect_left(offsets, end)):
                 at, hit = events[i]
-                lo, hi = max(at, start), min(at + len(hit), end)
-                if lo < hi:
-                    samples = hit[lo-at:hi-at]
-                    out[lo-start:hi-start] += samples[:, None] * gain
-                    peak = max(peak, float(samples.max()), -float(samples.min()))
+                if at + len(hit) > start:
+                    yield at, hit
+
+    def mix(self, out, start, gain=1.):
+        end = start + len(out)
+        peak = 0.
+        for at, hit in self.hits(start, end):
+            lo, hi = max(at, start), min(at + len(hit), end)
+            samples = hit[lo-at:hi-at]
+            if len(samples):
+                out[lo-start:hi-start] += samples[:, None] * gain
+                peak = max(peak, float(samples.max()), -float(samples.min()))
         return peak
 
     def render(self, frames):
@@ -421,6 +427,23 @@ def _dsp_budget(limited, urgent):
             workers, budget = min(workers, 2), 192
     except (OSError, AttributeError, ValueError):
         pass
+    if sys.platform == "darwin":
+        import ctypes as c
+        # Sample current VM pressure on job admission. Older kernels may not expose it.
+        try:
+            value = c.c_int()
+            length = c.c_size_t(c.sizeof(value))
+            if c.CDLL(None).sysctlbyname(b"kern.memorystatus_vm_pressure_level",
+                                         c.byref(value), c.byref(length), None, 0) == 0:
+                if value.value >= 4:
+                    workers, budget = 1, 96
+                elif value.value >= 2:
+                    workers, budget = min(workers, 2), min(budget, 192)
+        except (AttributeError, OSError):
+            pass
+    if _stretch_memory_in_use:
+        budget = max(64, budget - _stretch_memory_in_use // 1024**2)
+        workers = min(workers, 2)
     return workers, max(1, budget) * 1024**2
 
 

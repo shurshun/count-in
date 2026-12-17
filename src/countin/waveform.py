@@ -338,8 +338,9 @@ class Wave(QWidget):
         # QWidget can also repaint when the transparent child moves. Only explicit scene
         # changes invalidate newly composed geometry, labels and their hit boxes.
         self._scene = None
-        for lane in getattr(self, "edit_lanes", ()):
-            lane.sync()
+        if hasattr(self, "edit_lane"):
+            self.edit_lane.sync()
+        self._place_loop_badge()
         self.playhead_layer.sync()
         self.place_selection_bar()
         if self.overview is not None:
@@ -452,8 +453,28 @@ class Wave(QWidget):
             bar.show()
             bar.raise_()
 
+    def _place_loop_badge(self):
+        badge = getattr(self, "loop_badge", None)
+        if badge is None:
+            return
+        if not self.loop or (self.overlay is not None and not self.overlay.isHidden()):
+            badge.hide()
+            return
+        start, end = self.loop_preview or self.loop[:2]
+        left, right = max(0, self.x_of(start)), min(self.width(), self.x_of(end))
+        if right <= left:
+            badge.hide()
+            return
+        # Leave the lower handles draggable even for a loop narrower than the badge.
+        x = round((left + right - badge.width()) / 2)
+        bottom = self.height() - self.RULER - self.LOOP_LANE
+        badge.move(max(0, min(self.width() - badge.width(), x)), max(0, bottom - badge.height()))
+        badge.setChecked(self.loop[2])
+        badge.show()
+
     def resizeEvent(self, e):
         self.playhead_layer.setGeometry(self.rect())
+        self._place_loop_badge()
         self.place_selection_bar()
         self.playhead_layer.sync()
         self._place_overlay()

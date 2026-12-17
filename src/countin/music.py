@@ -12,9 +12,14 @@ from .i18n import _
 ROOT = "/v1/music"
 
 
-def get(job, path, token, *, attempts=4, **kwargs):
+def get(job, path, token, *, attempts=4, deadline=None, **kwargs):
     for attempt in range(attempts):
         job.check_cancel()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise cloud.CloudError("Music request timed out")
+            kwargs["timeout"] = min(kwargs.get("timeout", 30), remaining)
         try:
             return cloud._call("GET", path, token, **kwargs)
         except cloud.CloudError as exc:
@@ -23,7 +28,10 @@ def get(job, path, token, *, attempts=4, **kwargs):
                 raise
             job.report(("Сервис занят. Повторяем…" if busy else "Повторяем запрос…")
                        if i18n.language() == "ru" else ("Service busy. Retrying…" if busy else "Retrying request…"))
-            if job.cancelled.wait(5 if busy else 2 ** attempt):
+            delay = 5 if busy else 2 ** attempt
+            if deadline is not None:
+                delay = min(delay, max(0, deadline - time.monotonic()))
+            if job.cancelled.wait(delay):
                 job.check_cancel()
 
 
@@ -44,7 +52,7 @@ def quality(job, token, track_id):
     # Leave enough time for older servers that check recordings sequentially.
     while time.monotonic() - start < 165:
         # Older origins ignore the option and need up to 40s to return a final result.
-        info = get(job, path, token, attempts=2, timeout=50)
+        info = get(job, path, token, attempts=2, timeout=50, deadline=start+165)
         if "has_sources" in info:
             return info
         if info.get("partial", {}).get("has_sources"):
@@ -56,7 +64,7 @@ def quality(job, token, track_id):
         job.report(f"{status} · {elapsed // 60}:{elapsed % 60:02d}")
         # Pick up the first verified file quickly, then back off on slow searches.
         interval = 1 if elapsed < 8 else 2 if elapsed < 24 else 5
-        if job.cancelled.wait(interval):
+        if job.cancelled.wait(min(interval, max(0, start+165-time.monotonic()))):
             job.check_cancel()
     raise cloud.CloudError("Recording check timed out")
 
@@ -79,7 +87,7 @@ def import_track(job, token, track, resume=None, best=False):
     try:
         deadline = time.monotonic() + 15 * 60
         while time.monotonic() < deadline:
-            info = get(job, path, token)
+            info = get(job, path, token, deadline=deadline)
             status = info["status"]
             if status == "ready":
                 break
@@ -97,11 +105,8 @@ def import_track(job, token, track, resume=None, best=False):
         else:
             raise cloud.CloudError("Music import timed out")
         job.report(_("Получаю аудио…"))
-        raw = get(job, path + "/audio", token, timeout=30,
-                  progress=lambda n, total: job.report(_("Получаю аудио…"), n, total))
-        job.check_cancel()
         suffix = Path(info["filename"]).suffix.lower()
-        if not raw or suffix not in {".flac", ".mp3", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}:
+        if suffix not in {".flac", ".mp3", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}:
             raise cloud.CloudError("Unsupported audio")
         directory = imports_dir()
         directory.mkdir(parents=True, exist_ok=True)
@@ -109,7 +114,13 @@ def import_track(job, token, track, resume=None, best=False):
         target = directory / f"{name} - {uuid4().hex[:8]}{suffix}"
         part = target.with_suffix(".part")
         try:
-            part.write_bytes(raw)
+            with part.open("wb") as stream:
+                received = get(job, path + "/audio", token, timeout=30, sink=stream,
+                               progress=lambda n, total: job.report(_("Получаю аудио…"), n, total))
+                if isinstance(received, bytes):
+                    stream.write(received)
+                if not stream.tell():
+                    raise cloud.CloudError("Unsupported audio")
             job.check_cancel()
             part.replace(target)
         finally:
