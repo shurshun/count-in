@@ -1083,8 +1083,10 @@ def test_toolbar_menus(wave_window, monkeypatch):
         QTest.qWait(30)
         assert shows and menu.actions()
     menu = w.tracks.menu()
+    configured = False
 
     def configure_tracks():
+        nonlocal configured
         try:
             for key, switch in w.mix_visibility.items():
                 _press(switch)
@@ -1092,13 +1094,21 @@ def test_toolbar_menus(wave_window, monkeypatch):
             _press(_button(menu, "Авто"))
             assert not w.channel_overrides
             _press(_button(menu, "×"))
+            configured = True
         finally:
-            menu.close()
+            if not configured:
+                menu.close()
 
-    QTimer.singleShot(20, configure_tracks)
+    # Bind to the popup lifetime, including platforms where click runs a nested loop.
+    configure = QTimer(menu, singleShot=True)
+    configure.timeout.connect(configure_tracks)
+    menu.aboutToShow.connect(lambda: configure.start(0))
     _press(w.tracks)
-    QTest.qWait(40)
-    assert not menu.isVisible()
+    for _attempt in range(200):
+        if configured and not menu.isVisible():
+            break
+        QTest.qWait(10)
+    assert configured and not menu.isVisible()
     monkeypatch.setattr(w, "_request_parts", lambda: True)
     for active in (True, False):
         w.suppress_lead.click()
