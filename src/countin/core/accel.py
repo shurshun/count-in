@@ -129,7 +129,7 @@ def _coreml() -> Backend | None:
         path = assets.data_dir() / COREML
         export_coreml(path)
         ml = ct.models.CompiledMLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
-    return Backend("Core ML (GPU)", lambda x: ml.predict({"stft": x})["mask"])
+    return Backend("Core ML (CPU + GPU)", lambda x: ml.predict({"stft": x})["mask"])
 
 
 def _adapters() -> list[tuple[int, str, int, bool]]:

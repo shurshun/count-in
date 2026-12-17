@@ -229,6 +229,17 @@ def _pulses(sec, lo, hi, detected):
                 if abs(near - target) < step / 4:
                     target = near
                     step = float(np.clip(.8 * step + .2 * abs(target - at), .85 * p, 1.15 * p))
+                elif abs(near - target) <= step / 2:
+                    # A fill can move the beat train outside the normal snap
+                    # window. Require four consecutive pulses at the local tempo
+                    # before changing phase. A single offbeat must not move it.
+                    idx = j - 1 if near < target else j
+                    run = detected[idx::direction][:4]
+                    if len(run) == 4 and direction * (limit - run[-1]) > 0:
+                        intervals = direction * np.diff(run)
+                        if np.all(np.abs(intervals - step) < .12 * step):
+                            target = near
+                            step = float(np.median(intervals))
             at, k = target, k + direction
             if start - 1e-8 <= at < stop - 1e-8:
                 out.append((at + sec.shift, k))
@@ -240,9 +251,18 @@ def bars(sections, detected, first, duration):
     out = []
     detected = np.asarray(detected)
     for i, sec in enumerate(sections):
-        end = sections[i + 1].start if i + 1 < len(sections) else duration
+        following = sections[i + 1] if i + 1 < len(sections) else None
+        end = following.start if following else duration
+        # A predicted beat just before the end can duplicate the next
+        # downbeat or produce a sub-millisecond bar at the end of the song.
+        stop = end
+        if len(detected) and not (sec.fixed or sec.shift):
+            if following and following.start == following.anchor and not (following.fixed or following.shift):
+                stop -= min(.025, .1 * min(sec.period, following.period))
+            elif not following and detected[-1] < end - .025:
+                stop -= min(.025, .1 * sec.period)
         own = out[-1] if out and out[-1].meter == sec.meter else None
-        for t, k in _pulses(sec, max(first, sec.start), end, detected):
+        for t, k in _pulses(sec, max(first, sec.start), stop, detected):
             strong = k % meter_shape(sec.meter)[0] == 0
             if own is None or strong:
                 if out:

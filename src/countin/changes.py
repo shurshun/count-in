@@ -8,6 +8,16 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.12.dev169", "2026-12-17", [
+        ("**Record.** Record a dry guitar signal with a count-in, compare takes on the waveform and trim silence at either end.",
+         "**Запись.** Запиши чистый сигнал гитары с отсчётом, сравни дубли на волне и обрежь тишину по краям."),
+        ("**Reamp.** Loop a take through your processor and compare it with the original guitar. Switching between DI and Wet keeps your place.",
+         "**Реампинг.** Зацикли дубль, пропусти его через процессор и сравни с оригинальной гитарой. Переключение DI и Wet сохраняет позицию."),
+        ("**Mixer.** Your guitar has its own channel. Adjust track or mix EQ, listen to an isolated frequency band and save presets.",
+         "**Микшер.** У твоей гитары появился отдельный канал. Настрой эквалайзер дорожки или всего микса, прослушай отдельную полосу и сохрани пресет."),
+        ("**Audio devices.** Choose input and output channels. When your interface is disconnected, playback can use the system output without changing recording settings.",
+         "**Аудиоустройства.** Выбери каналы входа и выхода. При отключении интерфейса песня играет через системный выход, а настройки записи сохраняются."),
+    ]),
     ("0.12.11", "2026-12-15", [
         ("**Waveform tips.** The tip on the left now adapts to the available space as you resize the window or when the text changes.",
          "**Подсказки на волне.** Карточка слева подстраивается под длину текста и высоту волны. Если места совсем мало, наведи курсор на индикатор обработки."),
@@ -345,4 +355,7 @@ def rich(text: str) -> str:
 
 def since(seen: str, current: str) -> list:
     """Releases newer than `seen`, up to `current`."""
-    return [r for r in RELEASES if version_key(seen) < version_key(r[0]) <= version_key(current)]
+    def key(version):
+        dev = re.search(r"\.dev(\d+)", version)
+        return (*version_key(version), int(dev[1]) if dev else float("inf"))
+    return [r for r in RELEASES if key(seen) < key(r[0]) <= key(current)]

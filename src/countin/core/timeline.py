@@ -113,6 +113,22 @@ class Timeline:
         offset = round(start * sr)
         pieces = list(self.slices(max(0.0, start), end))
         sizes = [round(self.output_at(b) * sr) - round(self.output_at(a) * sr) for a, b, _ in pieces]
+        # A single uncut span needs no second full-sized set of destination buffers.
+        if len(pieces) == 1:
+            a, b, rate = pieces[0]
+            i, j = round(a * sr) - offset, round(b * sr) - offset
+            if check_cancel:
+                check_cancel()
+            rendered = rd.stretch_many([x[i:j] for x in tracks], sr, rate, semis,
+                                       check_cancel=check_cancel, urgent=urgent)
+            result = []
+            for x, y in zip(tracks, rendered):
+                n = sizes[0]
+                if len(y) < n:
+                    result.append(np.pad(y, ((0, n-len(y)), (0, 0))))
+                else:
+                    result.append(y[:n].copy() if np.shares_memory(x, y) else y[:n])
+            return result
         out = [np.empty((sum(sizes), *x.shape[1:]), dtype=x.dtype) for x in tracks]
         at = 0
         for k, (a, b, rate) in enumerate(pieces):

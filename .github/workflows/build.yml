@@ -201,8 +201,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           # Dated build pinned by hash. BtbN prunes old autobuilds; on a 404 move to a newer one and update both lines.
-          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-n8.1.4-24-ge1b5b997de-win64-lgpl-8.1.zip
-          echo "e514897c53902d0337574bce0f10ede9365396406150e54272814f58727fb785  ff.zip" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n9.1-53-gc00b149001-win64-lgpl-9.1.zip
+          echo "c651731d7fc9cb04d51140dad9e2b4c24fbef58d9cfb5bdffba82c61347b5f5a  ff.zip" | sha256sum -c -
           7z x -y ff.zip > /dev/null
           mkdir -p bin
           cp ffmpeg-*/bin/ffmpeg.exe ffmpeg-*/bin/ffprobe.exe bin/
@@ -230,7 +230,15 @@ jobs:
           echo "version=$(uv version --short)" >> "$GITHUB_OUTPUT"
 
       - run: uv sync --locked
-      - run: uv run pytest -m 'not slow' -q
+      - name: Build and test the Rust audio engine and NumPy fallback
+        run: |
+          uv run python packaging/build_dsp.py
+          PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md tests experiments/rust_audio/parity.py
+
+      - name: Report Qt button coverage
+        if: always()
+        run: |
+          if [ -f buttons.md ]; then cat buttons.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/cache/restore@v6
         with:
@@ -251,6 +259,12 @@ jobs:
         with:
           path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
           key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
+
+      - name: Build pinned PortAudio for Core Audio
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/build_portaudio_macos.sh "$RUNNER_TEMP/portaudio"
+          echo "COUNTIN_PORTAUDIO=$RUNNER_TEMP/portaudio" >> "$GITHUB_ENV"
 
       - name: Package desktop app
         run: |
@@ -276,6 +290,7 @@ jobs:
           uv run python -c "import numpy as np, soundfile as sf; sr=44100; x=np.zeros((12*sr,2),np.float32); [x.__setitem__(slice(int(t*sr),int(t*sr)+400), 0.8) for t in np.arange(1,12,0.5)]; sf.write('smoke.wav', x, sr)"
           expected=$(uv version --short)
           actual=$(${{ matrix.cli }} --version)
+          ${{ matrix.cli }} --check-dsp
           echo "Bundle version: $actual"
           [ "$actual" = "$expected" ] || { echo "Expected $expected, got $actual" >&2; exit 1; }
 
@@ -291,8 +306,8 @@ jobs:
           # A cached Core ML model that fails to load falls back to torch quietly; the Mac must separate with Core ML.
           if [ "$RUNNER_OS" = macOS ]; then grep -q "with Core ML" <<<"$out"; fi
 
-      # The app itself: starts offscreen with the bundled Qt plugins, icons and PortAudio, then quits.
-      - name: smoke test (app)
+      - name: Packaged app · Play, audio signal, clock and Stop
+        timeout-minutes: 2
         env:
           COUNTIN_ASSETS: ${{ github.workspace }}/models
           QT_QPA_PLATFORM: offscreen
@@ -431,8 +446,13 @@ jobs:
               printf 'Основана на [стабильной версии %s](https://github.com/%s/releases/tag/%s).\n\n' "$STABLE_TAG" "$GH_REPO" "$STABLE_TAG"
             fi
             printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.zip) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.zip)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
-            printf '%s\n' '- Guitar Pro — импорт темпа, размера и меток с привязкой к записи по двум точкам.' '- Метки частей на мини-волне — щелчок переносит к началу части.' '- Play после паузы и перемотки использует готовый буфер при тех же настройках.'
-            printf '%s\n' '- Match My Guitar — подгонка тембра гитары к записи.' '- Music Search — поиск музыки для ключей с доступом.' '- Dev-возможности облачного разделения, включая настройки Cloud Proxy после ввода ключа Count-In.'
+            printf '%s\n' '### Что нового' ''
+            printf '%s\n' '- В режиме Record можно записать чистый сигнал гитары (DI) с отсчётом и метрономом, выбрать дубль и обрезать тишину по краям.'
+            printf '%s\n' '- В Reamp можно зациклить дубль, отправить его на процессор и сравнить результат с гитарой из песни. Переключение DI и Wet сохраняет позицию.'
+            printf '%s\n' '- В микшере появились отдельный канал своей гитары и эквалайзер для дорожек и всего микса. Можно прослушать полосу отдельно и сохранить свой пресет.'
+            printf '%s\n' '- Если аудиоинтерфейс отключён, обычное воспроизведение использует системный выход. Для записи и реампинга сохраняются выбранные устройство и каналы.'
+            printf '%s\n' '- Аудиодвижок использует Rust. Для прослушивания дубля с изменённой скоростью обрабатывается только нужный фрагмент песни.'
+            printf '\n%s\n' 'Music Search и облачное разделение доступны по ключу с соответствующими правами.'
           } > release-notes.md
           gh release edit "$tag" --title "Count-In dev $DEV_VERSION" --notes-file release-notes.md --prerelease --latest=false
 

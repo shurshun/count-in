@@ -1,8 +1,8 @@
 #!/bin/sh
 # LGPL ffmpeg/ffprobe for the bundle: audio formats only, LAME linked statically, no network, no GPL parts.
 set -eu
-VER=7.1.1
-SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
+VER=9.1
+SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$ROOT/build/ffmpeg
 LAME=$(brew --prefix lame)

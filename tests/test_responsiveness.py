@@ -85,6 +85,8 @@ def test_lead_toggle_keeps_other_parts_and_respects_guitar_mute_and_solo():
     player.gains = {"guitar": 0.}
     assert player._segment(base, stems, 0, 4, []) == pytest.approx(np.full_like(guitar, .2))
     player.solo = {"guitar"}
+    assert not player._segment(base, stems, 0, 4, []).any()
+    player.gains = {"guitar": 1.}
     assert player._segment(base, stems, 0, 4, []) == pytest.approx(np.full_like(guitar, .15))
 
 

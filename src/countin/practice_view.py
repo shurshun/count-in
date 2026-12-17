@@ -105,6 +105,7 @@ class Pan(QDial):
         if not self.isEnabled():
             p.setOpacity(.4)
         p.setPen(QPen(QColor(140, 154, 173, 125), 2.4))
+        p.scale(self.width()/36, self.height()/36)
         box = QRectF(7.5, 7.5, 21, 21)
         p.drawArc(box, -45 * 16, 270 * 16)
         angle = 1.35 * self.value()
