@@ -828,6 +828,9 @@ def test_cancel_backing_and_switch_during_preparation(wave_window, monkeypatch, 
     button = panel.findChild(gui.QPushButton, "go")
     cancel = w.findChild(gui.QPushButton, "cancelBacking")
     with smoke.test_output() as output:
+        # Measure after the initial Record layout and its deferred splitter adjustment.
+        QTest.qWait(100)
+        assert not w.fit_timer.isActive()
         before = w.wave.geometry()
         try:
             for target in (cancel, w.play_b):
@@ -2126,9 +2129,9 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     _press(d.modes.button(1))
     assert d.paths() == [str(track)]
     folders = []
-    monkeypatch.setattr(library.QDesktopServices, "openUrl", lambda url: not folders.append(url.toLocalFile()))
+    monkeypatch.setattr(library.QDesktopServices, "openUrl", lambda url: not folders.append(Path(url.toLocalFile())))
     _press(d.folder)
-    assert folders == [str(root)]
+    assert folders == [root]
     monkeypatch.setattr(library.QInputDialog, "getText", lambda *a: ("Practice", True))
     monkeypatch.setattr(library.QInputDialog, "getItem", lambda *a: (a[3][0], True))
 

@@ -170,7 +170,12 @@ def test_playback_uses_system_output_until_cortex_returns(monkeypatch):
     monkeypatch.setattr(audio.Route, "load", staticmethod(lambda: saved))
     monkeypatch.setattr(audio, "devices", lambda: items)
     monkeypatch.setattr(audio, "native_available", lambda *args: True)
-    monkeypatch.setattr(audio, "device_stream", lambda sd, **kwargs: SimpleNamespace(**kwargs))
+    def opened_stream(sd, **kwargs):
+        # PortAudio accepts a latency hint but reports seconds on the opened stream.
+        kwargs["latency"] = kwargs["blocksize"] / kwargs["samplerate"]
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(audio, "device_stream", opened_stream)
     player = Player()
     stream = audio.output_stream(sd, player, 48000, 2)
     assert stream.device == phones.index and stream.samplerate == phones.rate
