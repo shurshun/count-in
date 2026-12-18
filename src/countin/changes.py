@@ -8,6 +8,18 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.12.dev171", "2026-12-18", [
+        ("**Tempo and meter.** Edit the BPM below the tempo track and preview the beat grid. Set one tempo for the entire song without losing meter changes.",
+         "**Темп и размер.** Меняй BPM прямо под темпо-треком и проверяй сетку на волне. Можно задать единый темп на всю песню с сохранением смен размера."),
+        ("**Pauses.** Tap the tempo with Space or type it directly. Choose the number of beats per bar with one click.",
+         "**Паузы.** Настучи темп пробелом или введи число. Количество долей в такте можно выбрать одним нажатием."),
+        ("**Editing.** Set selection edges separately with I and O, add fades and collapse cut regions.",
+         "**Монтаж.** Задавай границы выделения по отдельности клавишами I и O, добавляй фейды и сворачивай вырезанные участки."),
+        ("**Library.** Separate songs locally in the background. Ready tracks are skipped when you resume. Adjust the stem cache limit in Settings.",
+         "**Библиотека.** Разделяй песни локально в фоне. При повторном запуске готовые дорожки пропускаются. Лимит кэша дорожек можно изменить в настройках."),
+        ("**Fixes.** Fixed MP3 export with embedded artwork and a tempo field error when closing an editor quickly.",
+         "**Исправления.** Исправили экспорт MP3 с обложками и ошибку поля BPM при быстром закрытии редактора."),
+    ]),
     ("0.12.12.dev170", "2026-12-18", [
         ("**Playback.** Try the new 95% speed button. Count-In prepares audio ahead of playback so you can start during the count-in and switch speeds sooner.",
          "**Воспроизведение.** Добавили кнопку 95%. Программа готовит звук с опережением, чтобы быстрее запускать песню с любой доли отсчёта и менять скорость."),

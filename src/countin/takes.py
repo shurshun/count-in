@@ -1287,6 +1287,7 @@ def record_panel(w, initial_mode):
 
     def prepare(pct, bounds, resume, recording=None):
         from .preview import stretch_preview
+        from .core.timeline import fade_tracks
         nonlocal backing, backing_key, preparation
         settings = recording or w.settings()
         st = w._full_stems() or {}
@@ -1299,7 +1300,8 @@ def record_panel(w, initial_mode):
         timeline = record_clock if recording else take_clock
         lead = w.lead_estimate
         lead = lead[1] if lead and lead[0] is st.get("guitar") else None
-        key = (pct, bounds, state, tuple((k, id(v)) for k, v in st.items()), id(lead), metro_record)
+        fades = track.fades
+        key = (pct, bounds, state, tuple((k, id(v)) for k, v in st.items()), id(lead), metro_record, fades)
         cached = backing if backing_key == key else None
         if cached is not None and not recording:
             return cached
@@ -1316,7 +1318,8 @@ def record_panel(w, initial_mode):
                 parts = {k: x[left:right] for k, x in st.items()}
                 if lead is not None:
                     parts["lead"] = lead[left:right]
-                music, parts = stretch_preview(pcm[left:right], parts, timeline, sr, start, end,
+                music, parts = fade_tracks(pcm[left:right], parts, sr, left, fades)
+                music, parts = stretch_preview(music, parts, timeline, sr, start, end,
                                                pct/100, state.get("semis", 0), job.check_cancel)
             clean = (music, parts, 0)
             if not recording:

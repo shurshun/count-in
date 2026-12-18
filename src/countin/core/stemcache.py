@@ -9,6 +9,8 @@ import hashlib
 import os
 import json
 import shutil
+import threading
+from functools import wraps
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,7 +18,19 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-LIMIT = 3 * 1024**3  # bytes
+GIB = 1024**3
+DEFAULT_GIB = 3
+LIMIT = DEFAULT_GIB * GIB
+_write_lock = threading.RLock()
+
+
+def _exclusive(fn):
+    # Batch and foreground saves may target the very same .part directory.
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _write_lock:
+            return fn(*args, **kwargs)
+    return locked
 
 
 def folder() -> Path:
@@ -203,6 +217,7 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
     return parts
 
 
+@_exclusive
 def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, bytes] | None = None,
          check_cancel=None) -> None:
     """Writes the stems into a temporary folder and renames it, so a half-written entry never loads."""
@@ -230,8 +245,11 @@ def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, byte
     prune()
 
 
-def prune(limit: int = LIMIT) -> None:
+@_exclusive
+def prune(limit: int | None = None) -> None:
     """Drops the least recently used songs until the cache fits in limit bytes."""
+    if limit is None:
+        limit = LIMIT
     root = folder()
     if not root.is_dir():
         return
@@ -245,6 +263,7 @@ def prune(limit: int = LIMIT) -> None:
         total -= size
 
 
+@_exclusive
 def size() -> tuple[int, int]:
     """(bytes, songs) the cache holds."""
     root = folder()
@@ -254,5 +273,6 @@ def size() -> tuple[int, int]:
     return sum(f.stat().st_size for e in songs for f in e.iterdir()), sum(not e.name.startswith("lead-") for e in songs)
 
 
+@_exclusive
 def clear() -> None:
     shutil.rmtree(folder(), ignore_errors=True)

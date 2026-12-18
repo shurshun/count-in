@@ -86,6 +86,10 @@ In Settings (⌘,) you can pick one output folder and have files sorted into Art
 
 The bottom bar shows the file format, bitrate or bit depth, sample rate and length, plus the app version.
 
+Click the tempo track to edit a section. Choose Whole song to use one BPM throughout and keep meter changes. Check the beats on the waveform before applying.
+
+![Tempo and meter](docs/guide/img/tempo-editor-en.png)
+
 When the detector is unsure, an orange hint appears above the waveform. ×2 and ÷2 fix a doubled or halved tempo; Tap sets the tempo by tapping.
 
 ### File names
@@ -271,6 +275,10 @@ Count-In находит темп и первую сильную долю пес�
 ![Настройки](docs/screenshots/prefs-light.png)
 
 В нижней панели видны формат файла, битрейт или разрядность, частота дискретизации, длительность и версия программы.
+
+Нажмите на темпо-трек, чтобы изменить участок. Выберите «Вся песня», чтобы задать один темп и сохранить смены размера. Перед применением проверьте доли на волне.
+
+![Темп и размер](docs/guide/img/tempo-editor.png)
 
 Если детектор не уверен в результате, над волной появляется оранжевая подсказка. Кнопки ×2 и ÷2 исправляют удвоенный или половинный темп, Tap задаёт темп постукиванием.
 

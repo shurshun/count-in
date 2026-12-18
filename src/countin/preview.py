@@ -53,6 +53,7 @@ class PreviewState:
     original_only: bool = False
     prefix: bool = False
     stream: rd.StreamTrack | None = None
+    fades: tuple[timeline.Fade, ...] = ()
 
     def seconds_at(self, source: float) -> float:
         return self.clock.output_at(source) - self.origin if self.clock else (source - self.start) / self.sound[0]
@@ -100,7 +101,7 @@ def prepare_lead_job(job, guitar, sr, prepared, state, *, urgent=False):
         return lead, None
     start, end = state.input_span
     first = state.stem_cache[0]
-    segment = lead[start - first:end - first]
+    segment = timeline.faded(lead[start - first:end - first], sr, start, state.fades)
     job.check_cancel()
     speed, semis = state.sound[:2]
     if state.lead_path is not None:
@@ -195,13 +196,13 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     names = tuple(sorted(cached[1])) if _covers(mix_cache, i0, i1) else ()
     disk = None
     full_audio = None
-    full_key = audio_key(pcm, mix_cache, track.extra, sr, i0, i1, s, edits, track.cut_fade_ms)
+    full_key = audio_key(pcm, mix_cache, track.extra, sr, i0, i1, s, edits, track.fade_key)
     loops = audio_memo.setdefault("loops", {}) if bounded else {}
     memo = loops.get(full_key, audio_memo.get("audio"))
     if memo is not None and memo[0] == full_key:
         full_audio = memo[1:3]
         metrics.record("audio-ram-hit")
-    if stretch and full_audio is None and track.key and track.extra is None and not separate:
+    if stretch and full_audio is None and track.key and not track.fades and track.extra is None and not separate:
         # Prefix and full render must use the same floating-point contract.
         cache_key = (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names)
         if tone.native is not None:
@@ -277,6 +278,8 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     song, part = pcm[i0:i1], dict(part or {})
     if track.extra is not None:
         song = song + track.extra[i0:i1]
+    if full_audio is None and short_audio is None:
+        song, part = timeline.fade_tracks(song, part, sr, i0, track.fades)
     if stretch:
 
         # Finish the disk entry before audio takes exclusive access. A speed change
@@ -333,9 +336,9 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     a = int(round(offset * sr))
     stems_out = {k: (v, a) for k, v in part.items()}
     stems_out["click"] = (click, 0)
-    state = PreviewState(lo_t - offset * s.speed, (s.speed, s.semis, clicks, edits, track.cut_fade_ms),
+    state = PreviewState(lo_t - offset * s.speed, (s.speed, s.semis, clicks, edits, track.fade_key),
                          new_cache if new_cache is not None else cached, track.extra, clock, origin - offset, (i0, i1),
-                         clipped, starter, cache_write, training=s.training, loop_span=bounded)
+                         clipped, starter, cache_write, training=s.training, loop_span=bounded, fades=track.fades)
     if isinstance(song, rd.StreamTrack):
         state.stream = song
     state.original_only = original_only
@@ -351,7 +354,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
             state.estimate = prepared_lead = (guitar, estimate)
     if (prepared_lead is not None and state.stem_cache is not None and "guitar" in stems_out
             and state.stem_cache[1]["guitar"] is prepared_lead[0]):
-        lead_key = (id(prepared_lead[1]), state.input_span, s.speed, s.semis, edits, track.cut_fade_ms)
+        lead_key = (id(prepared_lead[1]), state.input_span, s.speed, s.semis, edits, track.fade_key)
         recent_lead = audio_memo.setdefault("lead", {})
         if lead_key not in recent_lead:
             try:
@@ -448,7 +451,7 @@ def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cance
 def tap_audio_job(job, t, pcm, sr, a, b, clock, speed):
     job.report(_("Готовлю воспроизведение…"))
     lo, hi = round(a * sr), round(b * sr)
-    source = [pcm[lo:hi]]
+    source = [timeline.faded(pcm[lo:hi], sr, lo, t.fades)]
     prepared, = (clock.audio(source, sr, lo / sr, hi / sr, 0., check_cancel=job.check_cancel) if clock
                  else rd.stretch_many(source, sr, speed, check_cancel=job.check_cancel))
     return t, t.sections, a, b, speed, prepared

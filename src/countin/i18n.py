@@ -9,6 +9,23 @@ LANGUAGES = {"system": "Как в системе", "en": "English", "ru": "Ру�
 _lang = "ru"
 
 EN = {
+    "Размеры сохранятся": "Keep meter changes",
+    "Проверяю кэш…": "Checking cache…",
+    "В кэше: {n} · новых: {m}": "Cached: {n} · new: {m}",
+    " · ошибок: {n}": " · failed: {n}",
+    " · увеличьте лимит кэша": " · increase the cache limit",
+    "Остановлено. Готовые дорожки сохранены.": "Stopped. Completed stems are cached.",
+    "Остановить": "Stop",
+    "Разделить все локально": "Separate all locally",
+    " ГБ": " GB",
+    "Лимит кэша": "Cache limit",
+    "Ещё": "More",
+    "Настучать темп пробелом": "Tap the tempo with Space",
+    "Участок": "Section",
+    "Начало выделения": "Set selection start",
+    "Конец выделения": "Set selection end",
+    "Скрыть вырезы": "Hide cuts",
+    "Показать вырезы": "Show cuts",
     "Сбросить все настройки песни…": "Reset all song settings…",
     "Сбросить настройки «{name}»? Будут удалены правки темпа, паузы, обрезки, метки, петли и настройки микшера. Исходный файл и дубли сохранятся.": "Reset “{name}”? This clears tempo edits, pauses, cuts, markers, loops and mixer settings. The source file and takes will be kept.",
     "Ослаблять клик при перегрузе": "Reduce click level on overload",

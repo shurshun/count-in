@@ -15,6 +15,47 @@ def settings(**changes):
     return replace(Settings("even", 1, "4/4", None, 0., fill=False), **changes)
 
 
+@pytest.mark.parametrize("pictures", [("png",), ("jpeg",), ("broken",), ("broken", "png")])
+def test_mp3_export_keeps_audio_tags_and_readable_covers(tmp_path, pictures):
+    from PySide6.QtGui import QImage
+
+    # Build ID3v2.3 directly so a missing decoder cannot prevent creating the input.
+    def frame(name, data):
+        return name + len(data).to_bytes(4, "big") + b"\0\0" + data
+
+    source = tmp_path / "input.mp3"
+    signal = .1 * np.sin(2*np.pi*440*np.arange(44100)/44100)
+    io.encode(signal.astype("f")[:, None], io.AudioInfo(44100, 1), source)
+    raw = source.read_bytes()
+    assert raw.startswith(b"ID3")
+    skip = 10 + sum(n << shift for n, shift in zip(raw[6:10], (21, 14, 7, 0)))
+    tag = frame(b"TIT2", b"\0Count-In")
+    expected = []
+    for kind in pictures:
+        if kind == "broken":
+            mime, data = b"image/png", b"missing image data"
+        else:
+            art = QImage(300, 300, QImage.Format_RGB32)
+            art.fill(0xff0088ff)
+            path = tmp_path / ("art." + kind)
+            assert art.save(str(path))
+            mime, data = b"image/" + kind.encode(), path.read_bytes()
+            expected.append(data)
+        tag += frame(b"APIC", b"\0" + mime + b"\0\x03" + kind.encode() + b"\0" + data)
+    size = bytes((len(tag) >> shift) & 127 for shift in (21, 14, 7, 0))
+    source.write_bytes(b"ID3\x03\0\0" + size + tag + raw[skip:])
+    dest = tmp_path / "result.mp3"
+    export.save_job(Job(None), Track(source, duration=1.), settings(count_enabled=False), None, destination=dest)
+    audio, info = io.decode(dest)
+    assert len(audio) == 44100 and .06 < np.std(audio) < .08
+    assert info.tags["title"] == "Count-In" and not info.unsized_covers
+    if expected:
+        assert info.cover_stream is not None
+        assert io.cover_bytes(dest, info.cover_stream, None) == expected[0]
+    else:
+        assert info.cover_stream is None
+
+
 @pytest.mark.skipif(rd.tone.native is None, reason="optional Rust extension")
 def test_file_mix_crosses_blocks_and_can_keep_full_click():
     sr = 44100
