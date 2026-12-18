@@ -73,6 +73,7 @@ class AudioInfo:
     duration: float = 0.0
     tags: dict[str, str] = field(default_factory=dict)  # lowercase keys: artist, album, date, ...
     cover_stream: int | None = None
+    source_channels: int | None = None
 
     @property
     def lossless(self) -> bool:
@@ -127,23 +128,26 @@ def cover_bytes(path: Path, index: int, check_cancel) -> bytes:
                                   if line[8:10] == b": ").decode("ascii"))
 
 
-def decode(path: str | Path, *, check_cancel=None) -> tuple[np.ndarray, AudioInfo]:
+def decode(path: str | Path, *, check_cancel=None, stereo_mix=False) -> tuple[np.ndarray, AudioInfo]:
     """Float32 PCM [n, channels] at the native rate.
 
     Clicks get placed on beats found in this same decoded stream, so the source's encoder delay never moves them.
     """
     info = probe(path, check_cancel=check_cancel)
+    if stereo_mix and info.channels > 2:
+        # Use the input channel layout for the downmix, including centre and surrounds.
+        info.source_channels, info.channels = info.channels, 2
     raw = _run([tool("ffmpeg"), "-v", "error", "-i", str(Path(path).absolute()), "-map", "0:a:0",
                 "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(info.channels), "-"], check_cancel=check_cancel)
     pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, info.channels).copy()
     return pcm, info
 
 
-def _codec_args(fmt: str, info: AudioInfo) -> list[str]:
+def _codec_args(fmt: str, info: AudioInfo, bits=0, kbps=320) -> list[str]:
     # A lossy source has no bit depth of its own; 24 bit keeps the decoded float without dither.
-    bits = info.bits if info.lossless and info.bits <= 24 else 24
+    bits = bits or (info.bits if info.lossless and info.bits <= 24 else 24)
     if fmt == "mp3":
-        return ["-c:a", "libmp3lame", "-b:a", "320k", "-compression_level", "0", "-id3v2_version", "3"]
+        return ["-c:a", "libmp3lame", "-b:a", f"{kbps}k", "-compression_level", "0", "-id3v2_version", "3"]
     if fmt == "flac":
         return ["-c:a", "flac", "-compression_level", "8",
                 "-sample_fmt", "s16" if bits == 16 else "s32", "-bits_per_raw_sample", str(bits)]
@@ -162,10 +166,47 @@ def format_of(path: str | Path) -> str:
     raise ValueError(f"unsupported output extension {ext}, use one of {', '.join(FORMATS.values())}")
 
 
-def encode(pcm: np.ndarray, info: AudioInfo, out: str | Path, tags_from: str | Path | None = None) -> None:
+RATES = (44100, 48000, 88200, 96000)
+MP3_RATES = (44100, 48000)
+BITRATES = (128, 192, 256, 320)
+
+
+def export_rate(fmt, sr, requested):
+    if fmt == "mp3":
+        # MPEG-1 Layer III cannot encode a 96 kHz source at its native rate.
+        return requested if requested in MP3_RATES else (44100 if sr % 44100 == 0 else 48000)
+    return requested or sr
+
+
+def _pipe_audio(args, blocks):
+    from tempfile import TemporaryFile
+
+    # stderr must drain even if the encoder exits early or reports many warnings.
+    with TemporaryFile() as err, subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                  stderr=err, creationflags=_NO_WINDOW) as process:
+        broken = False
+        try:
+            with process.stdin as stream:
+                for block in blocks:
+                    stream.write(memoryview(np.ascontiguousarray(block, dtype="<f4")).cast("B"))
+        except BrokenPipeError:
+            broken = True
+        except BaseException:
+            process.kill()
+            raise
+        if process.wait() or broken:
+            err.seek(max(0, err.tell()-1600))
+            raise RuntimeError(f"ffmpeg: {err.read().decode(errors='replace')}")
+
+
+def encode(pcm, info: AudioInfo, out: str | Path, tags_from: str | Path | None = None, *,
+           rate=0, bits=0, kbps=320) -> None:
     """Write mp3 (320k, LAME tag for gapless), FLAC, ALAC or WAV by the extension of `out`. Tags and cover come from tags_from."""
     fmt = format_of(out)
-    pcm = np.ascontiguousarray(pcm, dtype="<f4")
+    if bits not in (0, 16, 24) or kbps not in BITRATES or rate not in (0, *RATES):
+        raise ValueError("Invalid audio export settings")
+    if isinstance(pcm, np.ndarray):
+        pcm = np.ascontiguousarray(pcm, dtype="<f4")
     args = [tool("ffmpeg"), "-v", "error", "-y",
             "-f", "f32le", "-ar", str(info.sr), "-ac", str(pcm.shape[1]), "-i", "-"]
     if tags_from:
@@ -176,8 +217,14 @@ def encode(pcm: np.ndarray, info: AudioInfo, out: str | Path, tags_from: str | P
             args += ["-map", "1:v?", "-map", "-1:V?", "-c:v", "copy", "-disposition:v", "attached_pic"]
 
     # An absolute path cannot start with "-" and pass for an option.
-    args += [*_codec_args(fmt, info), str(Path(out).resolve())]
-    _run(args, stdin=memoryview(pcm).cast("B"))
+    target = export_rate(fmt, info.sr, rate)
+    if target != info.sr:
+        args += ["-ar", str(target)]
+    args += [*_codec_args(fmt, info, bits, kbps), str(Path(out).resolve())]
+    if isinstance(pcm, np.ndarray):
+        _run(args, stdin=memoryview(pcm).cast("B"))
+    else:
+        _pipe_audio(args, pcm)
 
 
 def output_path(song: Path, fmt: str, levels: dict[str, float], folder: Path | None = None, speed: float = 1.0,
@@ -202,12 +249,21 @@ def describe(info: AudioInfo) -> str:
         parts.append(f"{round(info.bitrate / 1000)} kbps")
     parts.append(_("{k:g} кГц", k=info.sr / 1000))
     parts.append({1: _("моно"), 2: _("стерео")}.get(info.channels) or _("{n} кан.", n=info.channels))
+    if info.source_channels:
+        parts[-1] = _("{n} кан. → стерео", n=info.source_channels)
     if info.lossless and info.bitrate and not info.codec.startswith("pcm_"):
-        parts.append(_("сжатие до {p:.0%}", p=info.bitrate / (info.sr * info.bits * info.channels)))
+        parts.append(_("сжатие до {p:.0%}", p=info.bitrate / (info.sr * info.bits * (info.source_channels or info.channels))))
     return " · ".join(parts)
 
 
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def valid_output_name(name: str) -> bool:
+    """Accept one portable file or folder name, never a relative path."""
+    return bool(name and not _UNSAFE.search(name) and not name.endswith((".", " "))
+                and not re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", name.split(".")[0].rstrip(), re.I)
+                and len(name.encode("utf-8")) <= 255)
 
 
 def safe_name(text: str) -> str:

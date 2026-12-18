@@ -24,22 +24,19 @@ def test_device_transport(frames, inputs):
     import sounddevice as sd
     ffi = sd._ffi
 
-    def render(x, y, adc, now, dac, flags):
-        assert dac-adc == pytest.approx(.015)
-        assert flags == (6 if i == 0 else 0)
-        if inputs:
-            np.testing.assert_array_equal(x, source)
-        else:
-            assert x is None
-        y[:] = block+i
-        return i == 15
-
-    q = _countin_dsp.DeviceCallback(frames, inputs, 2, RATE, render)
+    q = _countin_dsp.DeviceCallback(frames, inputs, 2, RATE)
     fn, data = q.address()
     process = ffi.cast("PaStreamCallback*", fn)
     times = ffi.new("PaStreamCallbackTimeInfo*")
     times.inputBufferAdcTime, times.outputBufferDacTime = 1., 1.015
-    block = np.arange(frames*2, dtype="f").reshape(frames, 2)
+    block = np.arange(frames*2, dtype="f").reshape(frames, 2)/(frames*64)
+    length = 16*frames
+    plan = _countin_dsp.MixPlan(length, 0, (1., 1.), (1., 1.))
+    samples = np.concatenate([block+i/32 for i in range(16)])
+    plan.add("music", _countin_dsp.Clip(samples), 0, (1., 1.))
+    tape = _countin_dsp.Tape(length, inputs) if inputs else None
+    q.publish(plan, length, RATE, [0, 1], 1., finish=True, ins=list(range(inputs)), tape=tape,
+              trim=-15.)
     out = np.empty_like(block)
     source = block[:, :inputs].copy()
 
@@ -50,7 +47,11 @@ def test_device_transport(frames, inputs):
     for i in range(16):
         source += 1
         assert tick(6 if i == 0 else 0) == int(i == 15)
-        np.testing.assert_array_equal(out, block+i)
+        np.testing.assert_array_equal(out, block+i/32)
+    if inputs:
+        captured = np.empty((length, inputs), "f")
+        assert tape.read(0, captured) == length
+        np.testing.assert_allclose(captured, np.concatenate([block[:, :inputs]+i+1 for i in range(16)]), atol=2e-6)
     calls, _, underflows, overflows, elapsed, errors = q.stats()
     assert (calls, underflows, overflows, errors) == (16, 1, 1, 0)
     assert elapsed > 0
@@ -61,8 +62,8 @@ def test_device_rejects_invalid_buffers():
     ffi = sd._ffi
     for layout in ((0, 0, 2), (128, 0, 0), (128, 129, 2)):
         with pytest.raises(ValueError):
-            _countin_dsp.DeviceCallback(*layout, RATE, None)
-    q = _countin_dsp.DeviceCallback(128, 1, 2, RATE, None)
+            _countin_dsp.DeviceCallback(*layout, RATE)
+    q = _countin_dsp.DeviceCallback(128, 1, 2, RATE)
     fn, data = q.address()
     process = ffi.cast("PaStreamCallback*", fn)
     times = ffi.new("PaStreamCallbackTimeInfo*")
@@ -225,3 +226,216 @@ def test_panned_monitor_and_send(width):
         return result
 
     compare(run)
+
+class Port:
+    """Drive PortAudio directly. No event loop, Qt timer or Python feeder."""
+    def __init__(self, frames, inputs, outputs, **control):
+        import sounddevice as sd
+        from countin.native_audio import Control
+        self.ffi = sd._ffi
+        self.time = self.ffi.new("PaStreamCallbackTimeInfo*")
+        self.frames = frames
+        self.out = np.empty((frames, outputs), "f")
+        self.owner = _countin_dsp.DeviceCallback(frames, inputs, outputs, RATE)
+        self.control = Control(self.owner, (0, 1), **control)
+        self.control.start()
+        address, data = self.owner.address()
+        self.callback = self.ffi.cast("PaStreamCallback*", address)
+        self.data = self.ffi.cast("void *", data)
+
+    def read(self, x=None, *, final=False):
+        ffi = self.ffi
+        self.time.outputBufferDacTime += self.frames/RATE
+        self.time.inputBufferAdcTime += self.frames/RATE
+        assert self.callback(ffi.NULL if x is None else ffi.from_buffer(x), ffi.from_buffer(self.out),
+                             self.frames, self.time, 0, self.data) == int(final)
+        return self.out.copy()
+
+
+@pytest.mark.parametrize("frames", [128, 256])
+def test_independent_clock_and_clicks(frames):
+    from countin.core import render
+    rng = np.random.default_rng(223)
+    x = rng.normal(0, .03, (2300, 2)).astype("f")
+    hit = np.linspace(.12, 0., 69, dtype="f")
+    bus = render.ClickBus([(render.Click(0., True), 212), (render.Click(.1, False), 549)], RATE)
+    def player():
+        p = Player()
+        p.sr, p.src = RATE, (render.Preroll(x, 100), {"click": (bus, 7)})
+        p.volume, p.click_pan = .3, -27
+        p.ticks = [(127, hit)]
+        p.periodic = (176., 201.5, hit)
+        p.set_loop((101, 869), intro=hit)
+        return p
+
+    reference, p = player(), player()
+    port = Port(frames, 0, 2, player=p)
+    for i in range(27):
+        out = np.empty_like(port.out)
+        reference._fill(out, frames, None, SimpleNamespace(output_underflow=False))
+        np.testing.assert_allclose(port.read(), out, atol=3e-6)
+    port.control.poll()
+    assert (p.pos, p.frames_played, p.laps) == (reference.pos, 27*frames, reference.laps)
+    p.seek(305, [])
+    port.read()
+    assert p.pos == 305+frames
+    port.control.close()
+
+
+@pytest.mark.parametrize("solo", [set(), {"guitar"}, {"bass"}])
+def test_native_mixer_matches_offline(solo):
+    x = np.random.default_rng(219).uniform(-.2, .2, (30000, 2)).astype("f")
+    p = Player()
+    p.sr = RATE
+    p.src = x, {"guitar": (x*.45, 15), "bass": (x*.25, -9)}
+    p.pans = {"guitar": 33, "bass": -100}
+    p.routing = {"guitar": .6, "bass": .75}, solo
+    p.eq = {"guitar": LOW, "mix": OTHER}
+    port = Port(128, 0, 2, player=p)
+    expected = p._mix_segment(*p.src, 0, 128*100, (), False)
+    actual = np.concatenate([port.read() for _ in range(100)])
+    np.testing.assert_allclose(actual, expected, atol=3e-6)
+    tap = np.empty((8192, 2), 'f')
+    port.owner.spectrum(tap)
+    p.eq.pop("mix")
+    dry = p._mix_segment(*p.src, 0, len(actual), (), False)
+    np.testing.assert_allclose(tap, dry[-len(tap):], atol=3e-6)
+    port.control.close()
+
+
+@pytest.mark.parametrize("frames", [128, 256])
+def test_native_reamp_monitor_and_capture(frames):
+    x = np.random.default_rng(225).uniform(-.25, .25, (frames*8, 3)).astype("f")
+    cap = Capture(x[:, :2], RATE, 0, .75, dry=x[:, 2], inputs=(2, 1), outputs=(3, 1, 4))
+    cap.monitor = True
+    cap.processor = WetFilter(RATE, 2, OTHER, 1.)
+    cap.di_processor = WetFilter(RATE, 1, LOW, 1.)
+    cap.probe = 0, np.zeros((len(x), 2), "f")
+    port = Port(frames, 3, 5, capture=cap)
+    out = np.concatenate([port.read(part) for part in np.split(x, 8)])
+    expected = .75*(x[:, :2] + WetFilter(RATE, 2, OTHER, 1.)(x[:, [2, 1]]))
+    np.testing.assert_allclose(out[:, [3, 1]], expected, atol=3e-6)
+    send = WetFilter(RATE, 1, LOW, 1.)(x[:, 2:])
+    np.testing.assert_allclose(out[:, 4], send[:, 0]*cap.send_gain, atol=3e-6)
+    assert not out[:, [0, 2]].any()
+    port.control.poll()
+    np.testing.assert_array_equal(cap.probe[1], x[:, [2, 1]])
+    cap.capture_next()
+    port.control.publish()
+    for i, part in enumerate(np.split(x, 8)):
+        port.read(part, final=i == 7)
+    port.control.close()
+    assert cap.origin == len(x) and cap.recorded == len(x)
+    np.testing.assert_array_equal(cap.input[:len(x)], x[:, [2, 1]])
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_duplex_without_ui_polling(block):
+    # The whole performance, including the return tail, must survive even
+    # when the main thread cannot update a single meter between start/stop.
+    rng = np.random.default_rng(227)
+    length = block*65 - 30
+    mix = rng.normal(0, .05, (length, 2)).astype("f")
+    x = rng.normal(0, .04, (block*66, 5)).astype("f")
+    cap = Capture(mix, RATE, 0, .5, inputs=(0, 2, 3), outputs=(1, 4))
+    port = Port(block, 5, 5, capture=cap)
+    port.time.outputBufferDacTime = 80/RATE
+    output = np.concatenate([port.read(part, final=i == 65) for i, part in enumerate(np.split(x, 66))])
+    port.control.close()
+    assert cap.delay == 80 and cap.recorded == length
+    np.testing.assert_array_equal(cap.input[:len(x)], x[:, [0, 2, 3]])
+    np.testing.assert_array_equal(output[:length, [1, 4]], mix*.5)
+    assert not output[:, [0, 2, 3]].any() and not output[length:].any()
+
+
+def test_latest_snapshot_and_continuous_extension():
+    p = Player()
+    samples = np.arange(12000, dtype="f").reshape(-1, 2)/16000
+    p.sr, p.src = RATE, (samples[:2400], {})
+    port = Port(128, 0, 2, player=p)
+    port.read()
+    p.seek(30, [])
+    p.seek(701, [])
+    np.testing.assert_array_equal(port.read(), samples[701:829])
+    assert p.replace_buffer(samples, {}, lambda i: i, continuous=True)
+    np.testing.assert_array_equal(port.read(), samples[829:957])
+    assert p.pos == 957
+    port.control.close()
+
+
+def test_native_loop_clamp_and_count_in():
+    p = Player()
+    tone = np.arange(4096, dtype="f").reshape(2048, 2)/8000
+    p.sr, p.src = RATE, (tone, {})
+    port = Port(128, 0, 2, player=p)
+    port.read()
+    p.set_loop((700, 1000), clamp_position=True)
+    np.testing.assert_array_equal(port.read(), tone[700:828])
+    intro = np.full(32, .07, "f")
+    p.set_loop((700, 1000), intro, start_intro=True)
+    out = port.read()
+    np.testing.assert_array_equal(out[:32, 0], intro)
+    np.testing.assert_array_equal(out[32:], tone[700:796])
+    assert p.pos == 796
+    port.control.close()
+
+
+@pytest.mark.parametrize("speed, semis, sr", [(.85, 0., 44100), (.9, 0., RATE), (.95, 0., RATE), (1.1, 3., RATE)])
+def test_streaming_signalsmith_pitch_and_length(speed, semis, sr):
+    from countin.core import render
+
+    t = np.arange(2 * sr + 31) / sr
+    x = (.15 * np.sin(2 * np.pi * 440 * t)).astype("f")[:, None]
+    old = render._reference_stretch(x, sr, speed, semis)
+    new = render.stretch(x, sr, speed, semis)
+    assert new.shape == old.shape == (round(len(x) / speed), 1)
+    assert abs(np.linalg.norm(new) / np.linalg.norm(old) - 1.) < .01
+    peaks = []
+    for samples in (old, new):
+        spectrum = np.abs(np.fft.rfft(samples[:, 0] * np.hanning(len(samples))))
+        peak = np.argmax(spectrum) * sr / len(samples)
+        peaks.append(peak)
+        assert abs(1200 * np.log2(peak / 440) - 100 * semis) < 5.
+    assert abs(peaks[0] - peaks[1]) <= sr / len(new)
+
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_progressive_mixer_before_all_pages_are_consumed(block):
+    from countin.core import render
+    from countin.preview import stretch_preview
+
+    x = np.random.default_rng(229).normal(0., .03, (RATE * 4, 2)).astype("f")
+    parts = {"bass": x * .5, "guitar": x * .25}
+    mix, stems = stretch_preview(x, parts, None, RATE, 0., 4., .95, 0., urgent=True, stream_at=.3)
+    assert isinstance(mix, render.StreamTrack) and mix.batch.ready >= round(2.05 * RATE)
+    assert all(v.batch is mix.batch for v in stems.values())
+    player = Player()
+    player.sr = RATE
+    player.src = (render.Preroll(mix, 43), {k: (v, 43) for k, v in stems.items()})
+    player.routing = ({"guitar": 0.}, set())
+    port = Port(block, 0, 2, player=player)
+    try:
+        result = np.concatenate([port.read() for _ in range(12288 // block)])
+    finally:
+        port.control.close()
+    expected, offline = stretch_preview(x, parts, None, RATE, 0., 4., .95, 0.)
+    np.testing.assert_array_equal(mix[:], expected)
+    np.testing.assert_array_equal(stems["guitar"][:], offline["guitar"])
+    target = np.pad(expected - offline["guitar"], ((43, 0), (0, 0)))
+    np.testing.assert_allclose(result, target[:len(result)], atol=2e-7)
+
+
+def test_native_pages_span_cuts_and_tempo_edits():
+    from countin.core import render, timeline
+
+    clock = timeline.Timeline(3., .9, (timeline.Edit(.413, .737, None), timeline.Edit(1., 2., 1.)))
+    tracks = [np.random.default_rng(i).normal(0., .03, (RATE * 3, 2)).astype("f") for i in range(3)]
+    regions = list(clock.stretch_regions(RATE, 0., 3.))
+    batch = _countin_dsp.Stretch(tracks, RATE, 0., regions, 1)
+    n = round(RATE * clock.length)
+    render._wait_stretch(batch, n, None)
+    for lane, offline in enumerate(clock.audio(tracks, RATE, 0., 3., 0.)):
+        np.testing.assert_allclose(batch.read(lane, 0, n), offline, atol=1e-7)
+    with pytest.raises(ValueError):
+        batch.read(0, 0, n + 1)
+    with pytest.raises(ValueError):
+        _countin_dsp.Stretch([tracks[0], tracks[1][1:]], RATE, 0., regions, 1)

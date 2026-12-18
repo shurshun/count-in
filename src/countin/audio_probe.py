@@ -84,6 +84,11 @@ def test(job, route, loopback):
         if cursor >= rate:
             raise sd.CallbackStop
 
+    if audio.native_available(sd, opts["blocksize"]):
+        from .takes import Capture
+        cap = Capture(output[:, slots], rate, 0, 1., inputs=inputs if loopback else (), outputs=slots)
+        cap.input = captured if loopback else None
+        opts["capture"] = cap
     if loopback:
         stream = audio.device_stream(sd, device=(src.index, out.index), channels=(channels, width),
                                      extra_settings=(source, dest), callback=callback, **opts)
@@ -95,6 +100,10 @@ def test(job, route, loopback):
         deadline = time.monotonic()+3
         while stream.active and time.monotonic() < deadline:
             time.sleep(.02)
+    if "capture" in opts:
+        cursor, dropped = cap.pos, cap.overrun
+        if cap.delay is not None:
+            stamps.append(cap.delay/rate)
     if dropped or cursor < rate:
         raise ValueError(_("Аудиопоток остановлен. Проверьте интерфейс."))
     if not loopback:

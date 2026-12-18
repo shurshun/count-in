@@ -17,6 +17,8 @@ _eq_pool = ThreadPoolExecutor(1, thread_name_prefix="eq-window")
 
 def stereo_peak(block):
     """Peak amplitudes before limiting. Mono sources drive both meters."""
+    if hasattr(tone.native, "stereo_peak") and block.dtype == np.float32:
+        return tone.native.stereo_peak(block)
     left = block[:, 0]
     l_peak = max(float(left.max()), -float(left.min()))
     if block.shape[1] == 1:
@@ -39,6 +41,7 @@ class Player:
         self.eq_preview = None  # (curves, audition channel) is never saved or exported
         self._last_eq = None
         self.stream = None
+        self._control = None
         self.output_adapter = None
         self.output_notice = ""
         self.sr = 0
@@ -75,6 +78,32 @@ class Player:
         self.periodic: tuple[float, float, np.ndarray] | None = None  # first sample, period, hit in unwrapped time
         self.lead: tuple[np.ndarray, int, np.ndarray] | None = None
         self.suppress_lead = False
+
+    def _clock(self, index, fallback):
+        # Direct reads stay current even between Qt timer ticks. Ignore the old
+        # clock while a new seek/speed snapshot waits for its first block.
+        control = self._control
+        if control:
+            values, _ = control.owner.state()
+            if values[0] == control.serial:
+                return values[index]
+        return fallback
+
+    @property
+    def pos(self):
+        return self._clock(1, self._pos)
+
+    @pos.setter
+    def pos(self, value):
+        self._pos = value
+
+    @property
+    def frames_played(self):
+        return self._clock(2, self._played)
+
+    @frames_played.setter
+    def frames_played(self, value):
+        self._played = value
 
     @property
     def gains(self):
@@ -123,6 +152,8 @@ class Player:
             self._audible_blocks.clear()
             self._transport_revision += 1
         if self.stream is not None:
+            if self._control:
+                self._control.locate()
             return
         self.master_peak = (0., 0.)
         self.dry = self.bad = 0
@@ -136,7 +167,7 @@ class Player:
         try:
             # Prime the first EQ window before the hardware starts consuming
             # samples, without advancing the transport or publishing peaks.
-            if (self.eq or self.eq_preview) and self.pos < len(base):
+            if not hasattr(stream, 'native_callback') and (self.eq or self.eq_preview) and self.pos < len(base):
                 self._mix_segment(base, stems, self.pos, min(len(base), self.pos+128), (), self.original)
             stream.start()
         except Exception:
@@ -152,13 +183,15 @@ class Player:
         """Swap at the next frame the callback will submit, while queued audio drains normally."""
         with self._fill_lock, self._transport_lock:
             previous, previous_stems = self.src
+            if self._control:
+                self._control.poll()
             old_pos = self.pos
             pos = map_sample(old_pos)
             if not 0 <= pos < len(base):
                 return False
             length = min(round(self.sr * .035), len(previous) - old_pos, len(base) - pos)
             self._fade = None
-            if length > 0 and not continuous:
+            if length > 0 and not continuous and not self._control:
                 old = self._segment(previous, previous_stems, old_pos, old_pos + length, self.ticks)
                 self._fade = pos, old, np.linspace(0, 1, length, dtype=np.float32)[:, None]
             self.src, self.pos, self.done = (base, stems), pos, False
@@ -175,6 +208,10 @@ class Player:
             if source_clock is not None:
                 self._source_clock = source_clock
             self._transport_revision += 1
+            if self._control:
+                distance = min(4096, len(previous) - old_pos - 1)
+                ratio = (map_sample(old_pos+distance)-pos)/distance if distance > 0 else 1.
+                self._control.locate((old_pos, ratio if ratio > 0 else 1., bool(continuous)))
             return True
 
     def seek(self, sample: int, ticks) -> None:
@@ -184,20 +221,32 @@ class Player:
             self._fade = None
             self._audible_blocks.clear()
             self._transport_revision += 1
+            if self._control:
+                self._control.locate()
 
     def set_loop(self, loop, intro=None, start_intro=False, *, clamp_position=False):
         with self._fill_lock, self._transport_lock:
+            if self._control:
+                self._control.poll()
+            # A running device can advance between any two status reads.
+            # Only a deliberate clamp or count-in should issue a seek.
+            clamp = clamp_position and loop is not None and not loop[0] <= self.pos < loop[1]
             if loop != self.loop or intro is None:
                 self.loop_intro_pos = None
             elif self.loop_intro_pos is not None and self.loop_intro_pos >= len(intro):
                 self.loop_intro_pos = None
             self.loop, self.loop_intro = loop, intro
-            if clamp_position and loop is not None and not loop[0] <= self.pos < loop[1]:
+            if clamp:
                 self.pos, self.ticks, self.done = loop[0], [], False
                 self._fade = None
             if start_intro and intro is not None:
                 self.pos, self.ticks, self.loop_intro_pos = loop[0], [], 0
             self._transport_revision += 1
+            if self._control:
+                if clamp or (start_intro and intro is not None):
+                    self._control.locate()
+                else:
+                    self._control.publish()
 
     def _segment(self, base: np.ndarray, stems: dict, a: int, b: int, ticks) -> np.ndarray:
         original = self.original

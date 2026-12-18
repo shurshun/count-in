@@ -11,7 +11,7 @@ MAX_BANDS = 10
 # Choose once, before any players, FFT windows or audio threads are created.
 try:
     import _countin_dsp as native
-    if getattr(native, "API_VERSION", None) != 1:
+    if getattr(native, "API_VERSION", None) != 4:
         raise ImportError("incompatible Count-In DSP extension")
 except (ImportError, OSError) as exc:
     import logging

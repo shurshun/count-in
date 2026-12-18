@@ -9,7 +9,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from html import escape
 from itertools import groupby
-from .core import timeline, zones as zn
+from .core import timeline, tone, zones as zn
 from .i18n import _
 from .theme import AMBER, GRAPHITE_LANE, GREEN, ICE, MINT, ORANGE, accent_color, is_dark, on_accent
 
@@ -17,6 +17,8 @@ from .theme import AMBER, GRAPHITE_LANE, GREEN, ICE, MINT, ORANGE, accent_color,
 def peaks_per_ms(pcm: np.ndarray, sr: int) -> np.ndarray:
     """Peak of every millisecond. Bins start at exact millisecond boundaries: whole-sample bins of sr // 1000
     run short at 44.1 kHz and draw a hit 0.4 s late by the third minute."""
+    if sr >= 1000 and zn._native_pcm(pcm):
+        return tone.native.peaks_ms(pcm, sr)
     if pcm.shape[1] <= 2:
         m = np.abs(pcm[:, 0])
         if pcm.shape[1] == 2:
@@ -443,11 +445,12 @@ class Wave(QWidget):
             return
         if bar.isHidden():
             bar.adjustSize()
-        if self.width() < bar.width()+12 or self.height() < bar.height()+self.RULER+8:
+        # Compact layouts can fit the actions even when there is no spare ruler margin.
+        if self.width() < bar.width()+12 or self.height() < bar.height()+4:
             bar.hide()
             return
         middle = (max(0., self.x_of(self.sel[0])) + min(self.width(), self.x_of(self.sel[1]))) / 2
-        top = min(31, max(4, (self.height()-bar.height()-self.RULER)//3))
+        top = min(31, max(2, (self.height()-bar.height()-self.RULER)//3))
         bar.move(max(6, min(self.width()-bar.width()-6, int(middle-bar.width()/2))), top)
         if bar.isHidden():
             bar.show()

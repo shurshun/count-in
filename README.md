@@ -161,7 +161,7 @@ uv run pytest                  # including a neural network run
 
 ### Build and release
 
-Desktop builds require Rust 1.89+ and Cargo on the build machine. PyInstaller builds the audio extension from `native/audio`. To run it from source, use `uv run python packaging/build_dsp.py`, then add `build/dsp` to `PYTHONPATH` before starting the app. Without the extension the source checkout uses NumPy.
+Desktop builds require Rust 1.89+ and Cargo on the build machine. PyInstaller builds the audio extension from `native/audio`. To run it from source, use `uv run python packaging/build_dsp.py`, then add `build/dsp` to `PYTHONPATH` before starting the app. Live device I/O requires the native extension. NumPy remains available for offline processing and reference tests.
 
 ```bash
 uv run pyinstaller packaging/countin.spec --noconfirm --distpath build/dist --workpath build/work  # app and CLI in one bundle
@@ -347,7 +347,7 @@ uv run pytest                  # вместе с прогоном нейросе
 
 #### Сборка и релиз
 
-Для сборки нужны Rust 1.89+ и Cargo. PyInstaller собирает аудиомодуль из `native/audio`. Для запуска из исходников выполните `uv run python packaging/build_dsp.py` и добавьте `build/dsp` в `PYTHONPATH`. Без модуля программа использует NumPy. Пользователям готового приложения устанавливать Rust не нужно.
+Для сборки нужны Rust 1.89+ и Cargo. PyInstaller собирает аудиомодуль из `native/audio`. Для запуска из исходников выполните `uv run python packaging/build_dsp.py` и добавьте `build/dsp` в `PYTHONPATH`. Для работы с аудиоустройством нужен нативный модуль. NumPy остаётся доступен для обработки файлов и сравнительных тестов. Пользователям готового приложения устанавливать Rust не нужно.
 
 ```bash
 uv run pyinstaller packaging/countin.spec --noconfirm --distpath build/dist --workpath build/work  # приложение и CLI в одном бандле

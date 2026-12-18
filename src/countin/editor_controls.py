@@ -3,6 +3,7 @@ import math
 
 from PySide6.QtCore import Qt, QRect, QRectF, QPoint, Signal
 from PySide6.QtGui import QColor, QIntValidator, QPainter
+from PySide6.QtWidgets import QStyle, QStyleOptionSlider
 from PySide6.QtWidgets import QWidget, QComboBox, QSlider, QLabel, QLineEdit, QVBoxLayout, QHBoxLayout, QSizePolicy, QFrame
 
 from .i18n import _
@@ -71,7 +72,10 @@ class GainEdit(QLineEdit):
         value, valid = self.validator().locale().toInt(self.text())
         self.hide()
         if apply and valid and self.hasAcceptableInput():
-            self.slider.setValue(value)
+            if isinstance(self.slider, Fader):
+                self.slider.user_level(value)
+            else:
+                self.slider.setValue(value)
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
@@ -153,8 +157,7 @@ class MuteSlider(QSlider):
         if self.muted != muted:
             self.muted = muted
             self.update()
-        # A fader manually dragged to the bottom must still be draggable up.
-        self.setEnabled(editable and (not muted or self.value() == self.minimum()))
+        self.setEnabled(editable)
 
     def initStyleOption(self, option):
         super().initStyleOption(option)
@@ -163,6 +166,8 @@ class MuteSlider(QSlider):
 
 
 class Fader(MuteSlider):
+    unmute = Signal()
+
     def __init__(self, name, minimum, maximum):
         super().__init__(Qt.Horizontal, minimum=minimum, maximum=maximum, accessibleName=name)
         self.setMinimumWidth(95)
@@ -170,15 +175,17 @@ class Fader(MuteSlider):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setPageStep(3)
+        self.actionTriggered.connect(self._adjust)
         self.setToolTip(_("{part}. Двойной щелчок возвращает 0 дБ. Крайнее левое положение выключает дорожку.", part=name))
 
-    def show_level(self, muted, label, meter):
-        self.show_mute(muted)
-        if muted and not meter.muted:
-            meter.clear()
-            if label.editor is not None:
-                label.editor.hide()
-        meter.muted = muted
+    def show_level(self, muted, label, meter=None, *, editable=True):
+        if label.editor is not None and (not editable or (muted and not self.muted)):
+            label.editor.hide()
+        self.show_mute(muted, editable)
+        if meter is not None:
+            if muted and not meter.muted:
+                meter.clear()
+            meter.muted = muted
         label.setEnabled(self.isEnabledTo(self.parentWidget()))
         v = self.value()
         db = f"{v:+d}" if v else "0"
@@ -186,9 +193,42 @@ class Fader(MuteSlider):
             db = "−∞"
         label.setText(db + _(" дБ"))
 
+    def user_level(self, value):
+        # Commit the new gain before opening the channel. Restoring a saved
+        # mix with setValue() must leave its mute state alone.
+        self.setValue(value)
+        if self.muted and self.value() > self.minimum():
+            self.unmute.emit()
+
+    def _adjust(self, action):
+        if not self.muted:
+            return
+        # Relative steps also start at the visible handle, not the stored gain.
+        if not self.isSliderDown() and action != self.SliderAction.SliderToMaximum.value:
+            delta = self.sliderPosition() - self.value()
+            if delta <= 0:
+                self.setSliderPosition(self.value())
+                return
+            self.setSliderPosition(self.minimum() + delta)
+        self.user_level(self.sliderPosition())
+
+    def mousePressEvent(self, event):
+        if self.muted and event.button() == Qt.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            pos = event.position().toPoint()
+            if not handle.contains(pos):
+                # Page steps would start at the hidden pre-mute gain.
+                groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+                self.user_level(QStyle.sliderValueFromPosition(
+                    self.minimum(), self.maximum(), pos.x()-groove.x()-handle.width()//2,
+                    max(1, groove.width()-handle.width()), opt.upsideDown))
+        super().mousePressEvent(event)
+
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.setValue(0)
+            self.user_level(0)
 
     def wheelEvent(self, event):
         if self.hasFocus():
@@ -265,6 +305,7 @@ class Meter(QWidget):
 
 
 def channel_strip(name, fader, meter, gain, mute, solo, tile, pan, mini):
+    fader.unmute.connect(lambda: mute.setChecked(False))
     strip = QFrame(objectName="channel")
     strip.setToolTip(fader.toolTip())
     layout = QHBoxLayout(strip)

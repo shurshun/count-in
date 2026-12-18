@@ -1,12 +1,33 @@
 """Three synchronized audition lanes for the selected take."""
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
                                QComboBox, QSizePolicy)
 
-from .editor_controls import MuteSlider
+from .editor_controls import Fader, GainLabel
 from .i18n import _
 from .practice_view import Pan
 from .take_mix import ReampScene
+from .theme import is_dark
+
+
+class RouteLabel(QLabel):
+    """Keep the device name readable even when the take list is open."""
+    def __init__(self):
+        super().__init__(objectName="secondary", alignment=Qt.AlignRight | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.summary = ""
+
+    def describe(self, device, channels):
+        self.summary = f"{device}  ·  {channels}"
+        self.setToolTip(self.summary)
+        self.fit()
+
+    def fit(self):
+        self.setText(self.fontMetrics().elidedText(self.summary, Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit()
 
 
 class ReampDeck(QFrame):
@@ -23,6 +44,8 @@ class ReampDeck(QFrame):
         self.direct = False
         self.stereo = True
         self.buttons = []
+        self.gains = []
+        self.previous = [0, 0]
         self.names = []
         top = QHBoxLayout(self)
         top.setContentsMargins(0, 0, 0, 0)
@@ -35,10 +58,8 @@ class ReampDeck(QFrame):
             top.addWidget(button)
         self.spread = QPushButton("↔ " + _("Разнести"), checkable=True)
         self.spread.toggled.connect(self.set_spread)
-        top.addWidget(self.spread)
         swap = _("Поменять гитары местами")
         self.swap = QPushButton("⇄", accessibleName=swap, toolTip=swap, clicked=self.swap_sides)
-        top.addWidget(self.swap)
         top.addStretch()
         self.background = QComboBox(accessibleName=_("Сопровождение"))
         for key, label in (("mix", _("Микс")), ("minus", _("Без оригинала")),
@@ -48,8 +69,11 @@ class ReampDeck(QFrame):
         self.background.setItemData(self.background.findData("click"),
             _("Только клик. Выберите гитару, чтобы добавить её к метроному."), Qt.ToolTipRole)
         top.addWidget(self.background)
+        top.addSpacing(8)
+        top.addWidget(self.spread)
+        top.addWidget(self.swap)
         self.controls = QFrame()
-        self.controls.setFixedWidth(156)
+        self.controls.setFixedWidth(188)
         self.pan_strip = QFrame()
         self.pan_strip.setFixedWidth(46)
         dials = QVBoxLayout(self.pan_strip)
@@ -58,14 +82,15 @@ class ReampDeck(QFrame):
         stack = QVBoxLayout(self.controls)
         stack.setContentsMargins(0, 23, 0, 5)
         stack.setSpacing(0)
+        dark = is_dark(QApplication.instance())
         for i, (name, color, ch) in enumerate((
-                (_("Минусовка"), "#318bd6", self.scene.backing),
-                (_("Оригинал"), "#aa79ed", self.scene.reference),
-                (_("Моя гитара"), "#12b49c", channel))):
-            lane = QFrame(objectName="well")
+                (_("Минусовка"), "#68b9f0" if dark else "#0862aa", self.scene.backing),
+                (_("Оригинал"), "#c39bff" if dark else "#7740bd", self.scene.reference),
+                (_("Моя гитара"), "#4fdcc2" if dark else "#007662", channel))):
+            lane = QFrame(objectName="channel")
             stack.addWidget(lane, 1)
             col = QVBoxLayout(lane)
-            col.setContentsMargins(6, 2, 6, 2)
+            col.setContentsMargins(6, 1, 6, 1)
             col.setSpacing(0)
             title = QLabel(name)
             title.setStyleSheet(f"color:{color};font-weight:650;font-size:12px")
@@ -77,18 +102,26 @@ class ReampDeck(QFrame):
             mute, solo = (QPushButton(t, checkable=True, objectName=kind, accessibleName=label+" · "+name,
                                       toolTip=label+" · "+name)
                           for t, kind, label in (("M","mute",_("Заглушить")), ("S","solo",_("Соло"))))
-            gain = MuteSlider(Qt.Horizontal, minimum=volume.minimum(), maximum=volume.maximum())
+            gain = Fader(name, volume.minimum(), volume.maximum())
+            gain.unmute.connect(lambda button=mute: button.setChecked(False))
+            gain.setStyleSheet(f"QSlider::sub-page:horizontal {{background:{color};border-radius:2px}}")
             gain.setValue(0)
-            gain.setFixedHeight(16)
             gain.setAccessibleName(_("Громкость") + " · " + name)
             gain.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            db = GainLabel(gain, 59)
+            db.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.gains.append((gain, db))
             pan = Pan(name)
             self.pans.append(pan)
             dials.addWidget(pan, 1, Qt.AlignCenter)
             for b in (mute, solo):
                 b.setFixedSize(24, 24)
                 line.addWidget(b, 0, Qt.AlignVCenter)
-            col.addWidget(gain)
+            level = QHBoxLayout()
+            level.setSpacing(4)
+            level.addWidget(gain, 1)
+            level.addWidget(db)
+            col.addLayout(level)
             self.buttons.append((mute,solo))
             mute.toggled.connect(lambda on, j=i: self.toggle(j, 0, on))
             solo.toggled.connect(lambda on, j=i: self.toggle(j, 1, on))
@@ -103,17 +136,15 @@ class ReampDeck(QFrame):
                         old.valueChanged.connect(new.setValue)
             else:
                 pan.valueChanged.connect(lambda value, c=ch: setattr(c, "pan", value))
-            gain.valueChanged.connect(lambda value, c=ch, f=gain: self.level(c, f, value))
-            mute.toggled.connect(lambda on, c=ch, f=gain: self.show_gain(c, f))
-            self.level(ch, gain, 0)
+            gain.valueChanged.connect(lambda value, j=i, c=ch: self.level(j, c, value))
+            self.level(i, ch, gain.value())
         self.sync()
 
     def monitoring(self, direct, stereo):
         self.direct, self.stereo = direct, stereo
         self.sync_spread()
-        gain, pan = self.mine_controls
-        self.show_gain(self.mine, gain)
-        pan.setEnabled(not direct)
+        self.show_gain(2, self.mine)
+        self.pans[2].setEnabled(not direct)
         self.names[2].parentWidget().setToolTip(
             _("Громкость и панорама Wet доступны при мониторинге через Count-In.") if direct else "")
 
@@ -150,14 +181,19 @@ class ReampDeck(QFrame):
         original.setValue(mine.value())
         mine.setValue(previous)
 
-    def level(self, channel, slider, value):
-        channel.level = 0. if value == slider.minimum() else 10**(value/20)
-        self.show_gain(channel, slider)
+    def level(self, row, channel, value):
+        # My guitar already follows the mixer strip, including mute at the bottom.
+        if channel is not self.mine:
+            bottom = value == self.gains[row][0].minimum()
+            channel.level = 0. if bottom else 10**(value/20)
+            if not bottom:
+                self.previous[row] = value
+            self.buttons[row][0].setChecked(bottom)
+        self.show_gain(row, channel)
 
-    def show_gain(self, channel, slider):
-        slider.show_mute(channel.muted, editable=not (channel is self.mine and self.direct))
-        db = "−∞" if channel.muted or not channel.level else f"{slider.value():+d}"
-        slider.setToolTip(db + _(" дБ"))
+    def show_gain(self, row, channel):
+        slider, db = self.gains[row]
+        slider.show_level(channel.muted, db, editable=not (channel is self.mine and self.direct))
 
     def available(self, ready):
         if ready != self.has_reference:
@@ -183,6 +219,10 @@ class ReampDeck(QFrame):
             self.buttons[row][1-index].setChecked(False)
         c = (self.scene.backing, self.scene.reference, self.mine)[row]
         c.muted, c.solo = (b.isChecked() for b in self.buttons[row])
+        gain, _ = self.gains[row]
+        if c is not self.mine and not c.muted and gain.value() == gain.minimum():
+            gain.setValue(self.previous[row])
+        self.show_gain(row, c)
         self.sync()
 
     def choose(self, key):

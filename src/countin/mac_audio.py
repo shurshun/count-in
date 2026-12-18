@@ -46,7 +46,7 @@ def _activity():
 class LiveStream:
     """Share interpreter limits across overlapping streams. Restore them on the last close."""
     _lock = threading.Lock()
-    _count = 0
+    _count = _fallbacks = 0
 
     def __init__(self, stream):
         self._stream = stream
@@ -54,13 +54,16 @@ class LiveStream:
         cls = type(self)
         with cls._lock:
             if not cls._count:
-                cls._end = _activity()
+                cls._end = _activity() if sys.platform == "darwin" else None
+            self._fallback = not hasattr(stream, "native_callback")
+            if self._fallback and not cls._fallbacks:
                 cls._interval = sys.getswitchinterval()
                 cls._thresholds = gc.get_threshold()
                 # A full collection can exceed an entire audio queue. Keep
                 # collecting young objects and postpone full scans while live.
                 gc.set_threshold(*cls._thresholds[:2], 2**31-1)
                 sys.setswitchinterval(min(.00075, cls._interval))
+            cls._fallbacks += int(self._fallback)
             cls._count += 1
 
     def __getattr__(self, name):
@@ -76,7 +79,9 @@ class LiveStream:
             cls = type(self)
             with cls._lock:
                 cls._count -= 1
-                if not cls._count:
+                cls._fallbacks -= int(self._fallback)
+                if self._fallback and not cls._fallbacks:
                     sys.setswitchinterval(cls._interval)
                     gc.set_threshold(*cls._thresholds)
+                if not cls._count and cls._end is not None:
                     cls._end()

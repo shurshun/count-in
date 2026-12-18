@@ -186,7 +186,9 @@ def stream_latency(route, default=None):
 
 
 def live_stream(stream):
-    if sys.platform == "darwin" and getattr(stream, "_ptr", None) and stream.blocksize <= 512:
+    if (sys.platform in ("darwin", "win32")
+            and (getattr(stream, "_ptr", None) or hasattr(stream, "native_callback"))
+            and 0 < stream.blocksize <= 512):
         from .mac_audio import LiveStream
         return LiveStream(stream)
     return stream
@@ -272,11 +274,14 @@ def output_stream(sd, player, sr, channels):
 
 
 def native_available(sd, block):
-    return (0 < block <= 8192 and hasattr(tone.native, "DeviceCallback")
-            and hasattr(sd, "_StreamBase") and hasattr(sd, "_ffi"))
+    available = (0 < block <= 8192 and hasattr(tone.native, "DeviceCallback")
+                 and hasattr(sd, "_StreamBase") and hasattr(sd, "_ffi"))
+    if not available and (getattr(sys, "frozen", False) or getattr(sd, "__name__", "") == "sounddevice"):
+        raise RuntimeError("Count-In requires the native audio engine")
+    return available
 
 
-def device_stream(sd, *, channels, callback, **config):
+def device_stream(sd, *, channels, callback, capture=None, **config):
     """Use the same PortAudio instance, channel maps and stream lifetime as sounddevice."""
     duplex = isinstance(channels, tuple)
     if not native_available(sd, config["blocksize"]):
@@ -285,25 +290,31 @@ def device_stream(sd, *, channels, callback, **config):
 
     frames = config["blocksize"]
     inputs, outputs = channels if duplex else (0, channels)
-    status, timing = SimpleNamespace(), SimpleNamespace()
-
-    def render(data, out, adc, now, dac, flags):
-        timing.inputBufferAdcTime, timing.currentTime, timing.outputBufferDacTime = adc, now, dac
-        status.input_overflow, status.output_underflow = bool(flags & 2), bool(flags & 4)
-        try:
-            if duplex:
-                callback(data, out, frames, timing, status)
-            else:
-                callback(out, frames, timing, status)
-        except sd.CallbackStop:
-            return True
-        return False
-
+    from .native_audio import Control
     if config["dtype"] != "float32":
         raise ValueError("Device callback requires float32")
-    owner = tone.native.DeviceCallback(frames, inputs, outputs, config["samplerate"], render)
+    owner = tone.native.DeviceCallback(frames, inputs, outputs, config["samplerate"])
+    if capture is not None:
+        control = Control(owner, capture.outputs, capture=capture)
+    elif isinstance(callback, OutputAdapter):
+        callback.drained = True
+        control = Control(owner, callback.slots, player=callback.player)
+    else:
+        control = Control(owner, tuple(range(outputs)), player=callback.__self__)
     address, data = owner.address()
+
     class DeviceStream(sd._StreamBase):
+        def start(self):
+            self.control.start()
+            return super().start()
+
+        def close(self, *args, **kwargs):
+            try:
+                return super().close(*args, **kwargs)
+            finally:
+                if hasattr(self, "control"):
+                    self.control.close()
+
         def __del__(self):
             # PortAudio only borrows userdata. Even an abandoned active stream
             # must close before the owner of the Rust callback can be released.
@@ -314,6 +325,7 @@ def device_stream(sd, *, channels, callback, **config):
                           callback=sd._ffi.cast("PaStreamCallback*", address),
                           userdata=sd._ffi.cast("void *", data), **config)
     stream.native_callback = owner
+    stream.control = control
     return stream
 
 

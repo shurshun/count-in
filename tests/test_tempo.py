@@ -11,6 +11,72 @@ import pytest
 from countin.core import daw, render, tempo, zones
 
 
+@pytest.mark.parametrize("middle", [60., 240.])
+def test_brief_octave_error_needs_a_return_to_the_original_clock(middle):
+    beats = np.r_[np.arange(0., 8., .5), np.arange(8., 16., 60 / middle), np.arange(16., 24., .5)]
+    sections = [tempo.Section(0., 120., "4/4", 0.),
+                tempo.Section(8., middle, "4/4", 8., certain=False),
+                tempo.Section(16., 120., "4/4", 16.)]
+    proposed = tempo.refine(sections, beats, 24.)
+    assert [s.bpm for s in proposed] == pytest.approx([120.] * len(proposed))
+    grid = tempo.bars(proposed, beats, 0., 24.)
+    assert [v for bar in grid for v in bar.beats] == pytest.approx(np.arange(0., 24., .5))
+    for options in (dict(fixed=True), dict(meter_manual=True), dict(certain=True, meter_known=True)):
+        explicit = [sections[0], replace(sections[1], **options), sections[2]]
+        assert tempo.refine(explicit, beats, 24.) == explicit
+
+
+def test_short_seams_and_repeated_half_steps_have_one_tick_per_pulse():
+    base = tempo.Section(0., 120., "4/4", 0.)
+    for at in (8.03, 8.25):
+        sections = [base, replace(base, start=at, anchor=at)]
+        beats = np.r_[np.arange(0., 8.1, .5), at, at + .5, np.arange(9., 16., .5)]
+        grid = tempo.bars(sections, beats, 0., 16.)
+        ticks = [t for b in grid for t in b.beats]
+        assert min(np.diff(ticks)) > .38 and max(np.diff(ticks)) < .62
+        assert all(b.start == b.beats[0] and b.end == c.start for b, c in zip(grid, grid[1:]))
+        manual = [replace(s, fixed=True) for s in sections]
+        assert at in [b.start for b in tempo.bars(manual, beats, 0., 16.)]
+
+
+def test_drum_tempo_uses_whole_section_and_ignores_silence():
+    sr = 8000
+    samples = np.zeros((sr * 32, 1), dtype="float32")
+    samples[::4000] = .8
+    samples[12*sr:20*sr] = 0
+    sections = [tempo.Section(0., 122., "4/4", 0.)]
+    beats = np.arange(0., 32., .5)
+
+    def drums(a, b):
+        return samples[round(a*sr):round(b*sr)], sr
+
+    assert tempo.refine(sections, beats, 32., drums)[0].bpm == pytest.approx(120., abs=.3)
+    samples.fill(0.)
+    assert tempo.refine(sections, beats, 32., drums) == sections
+
+
+def test_grid_comparison_finds_drift_at_equal_bpm_without_overwriting():
+    section = tempo.Section(0., 120., "4/4", 0., fixed=True)
+    original = tempo.bars([section], [], 0., 30.)
+    shifted = tempo.bars([replace(section, shift=.08)], [], 0., 30.)
+    assert not tempo.grid_differences(original, original)
+    assert tempo.grid_differences(shifted, original)[0][1:] == pytest.approx((120, 120, .08))
+    assert shifted[0].start == .08 and original[0].start == 0
+
+
+def test_comparison_matches_fallback_for_seams_ties_and_partial_windows(monkeypatch):
+    native = tempo.tone.native
+    if native is None:
+        pytest.skip("Rust extension not built")
+    original = tempo.bars([tempo.Section(0., 120., "4/4", 0.)], [], 0., 30.)
+    changed = tempo.bars([tempo.Section(0., 120., "4/4", .25),
+                          tempo.Section(10., 171., "4/4", 10.)], [], .25, 30.)
+    actual = tempo.grid_differences(changed, original)
+    assert actual and actual[0][3] == .25
+    monkeypatch.setattr(tempo.tone, "native", None)
+    assert actual == tempo.grid_differences(changed, original)
+
+
 def test_whole_song_groups_pulses_and_only_identifies_supported_meter():
     beats = np.r_[np.arange(1, 17, .5), np.arange(17, 33, 2/3), np.arange(33, 49, 2/9)]
     downs = np.r_[np.arange(1, 17, 2.), np.arange(17, 33, 2.), np.arange(33, 49, 4/3)]
@@ -20,6 +86,98 @@ def test_whole_song_groups_pulses_and_only_identifies_supported_meter():
     assert [s.bpm for s in sections] == pytest.approx([120, 90, 90])
     two_pulses = tempo.propose(np.arange(0, 32, .5), np.arange(0, 32), 32, 0, "4/4")
     assert not any(s.meter_known for s in two_pulses)
+
+
+def test_temporary_half_beat_fill_keeps_bar_15_in_phase_and_no_new_tempo_at_17():
+    # Eighth notes in a fill, then a run of offbeats instead of quarter notes.
+    p = 60 / 127.5
+    slots = np.r_[np.arange(53), np.arange(53, 57.5, .5), np.arange(57.5, 75), np.arange(75, 96)]
+    beats = slots * p + np.where(slots % 1, .004, 0)
+    sections = [
+        tempo.Section(0, 127.4, "4/4", 0., meter_known=True),
+        tempo.Section(48*p, 122.1, "4/4", 48*p, certain=False),
+        tempo.Section(63.5*p, 128.2, "4/4", 63.5*p),
+    ]
+    refined = tempo.refine(sections, beats, 96*p)
+    assert len(refined) == 1
+    assert refined[0].bpm == pytest.approx(127.5, abs=.02)
+    grid = tempo.bars(refined, beats, 0., 96*p)
+    assert grid[14].beats == pytest.approx(np.arange(56, 60) * p, abs=.005)
+    assert grid[16].start == pytest.approx(64*p, abs=.005)
+    assert [t for bar in grid for t in bar.beats] == pytest.approx(np.arange(96) * p, abs=.005)
+
+
+def test_offbeat_run_across_automatic_section_seam_requires_return_and_consistent_evidence():
+    beats = np.arange(80, dtype=float) * .5
+    beats[24:48] -= .25
+    beats[48:] -= .0025
+    sections = [tempo.Section(0., 120., "4/4", 0.), tempo.Section(11.75, 120., "4/4", 11.75)]
+    grid = tempo.bars(sections, beats, 0., 40.)
+    assert [t for b in grid for t in b.beats] == pytest.approx(np.arange(80) * .5, abs=.003)
+    assert all(b.start == b.beats[0] and b.end == c.start for b, c in zip(grid, grid[1:]))
+    assert grid[-1].end == 40.
+    assert tempo.bars(sections, beats[:45], 0., 22.)[6].start == 11.75
+    for change in [dict(fixed=True), dict(meter_manual=True), dict(meter="3/4")]:
+        manual = [sections[0], replace(sections[1], **change)]
+        assert tempo.bars(manual, beats, 0., 40.)[6].start == 11.75
+    beats[34] += .09
+    assert tempo.bars(sections, beats, 0., 40.)[6].start == 11.75
+
+
+def test_jitter_correction_requires_a_full_run_of_drum_attacks():
+    sr = 8000
+    pulses = np.arange(24) * .5
+    detected = pulses.copy()
+    detected[12] += .066
+    sections = [tempo.Section(0., 120., "4/4", 0.)]
+    audio = np.zeros((sr * 12, 1), dtype="float32")
+    audio[::sr // 2] = .8
+
+    def drums(a, b):
+        return audio[round(a * sr):round(b * sr)], sr
+
+    def clicks():
+        return [t for b in tempo.bars(sections, detected, 0., 12., drums) for t in b.beats]
+
+    assert clicks() == pytest.approx(pulses, abs=.004)
+    audio[6 * sr] = 0.
+    assert clicks() == pytest.approx(detected)
+
+
+def test_refinement_keeps_tempo_meter_and_manual_boundaries():
+    beats = np.r_[np.arange(0., 16., .5), np.arange(16., 64., .4)]
+    sections = [
+        tempo.Section(0., 120., "4/4", 0.),
+        tempo.Section(16., 150., "4/4", 16.),
+        tempo.Section(32., 150., "3/4", 32.),
+        tempo.Section(44., 150., "3/4", 44., fixed=True),
+        tempo.Section(56., 150., "3/4", 56., meter_manual=True),
+    ]
+    assert tempo.refine(sections, beats, 64.) == sections
+
+
+def test_cached_drums_can_veto_a_merge_but_missing_or_silent_drums_cannot(tmp_path, monkeypatch):
+    import soundfile as sf
+    from countin.core import stemcache
+
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path)
+    folder = tmp_path / "cached"
+    folder.mkdir()
+    sr = 8000
+    beats = np.arange(0., 16., .5)
+    sections = [tempo.Section(t, 120., "4/4", t) for t in (0., 8.)]
+
+    def drums(start, end):
+        return stemcache.drum_excerpt({None: "cached"}, sr, 16*sr, start, end)
+
+    assert len(tempo.refine(sections, beats, 16., drums)) == 1
+    samples = np.zeros(16*sr, dtype="float32")
+    samples[:8*sr:1000] = .5  # Sixteenths at 120 BPM, then silence.
+    sf.write(folder / "drums.flac", samples, sr)
+    assert len(tempo.refine(sections, beats, 16., drums)) == 1
+    samples[8*sr::800] = .5  # A competing 150 BPM pulse in the second excerpt.
+    sf.write(folder / "drums.flac", samples, sr)
+    assert tempo.refine(sections, beats, 16., drums) == sections
 
 
 @pytest.mark.parametrize("anchor", [0., 6.])
@@ -166,6 +324,34 @@ def test_legacy_pause_times_and_undo_survive_new_song_map(tmp_path, monkeypatch)
         QSettings.setDefaultFormat(fmt)
 
 
+def test_grid_cache_and_drum_pages(tmp_path, monkeypatch):
+    import soundfile as sf
+    from countin.core import analyze, songs, stemcache
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path)
+    sr, length = 8000, 8000*20
+    beats = np.arange(.1, 20, .5)
+    a = analyze.Analysis(beats, beats[::4], 120., .1, 1., 1., 1., 4)
+    def load():
+        reader = stemcache.DrumReader({None: "source"}, sr, length, lambda: None)
+        legacy = tempo.candidates(beats, beats[::4], 20., .1, "4/4")
+        return songs.proposed_grid("hash", a, sr, length, "4/4", reader, legacy), reader
+    load()
+    (tmp_path / "source").mkdir()
+    audio = np.random.default_rng(42).normal(0, .05, (length, 2)).astype(np.float32)
+    sf.write(tmp_path / "source" / "drums.flac", audio, sr)
+    grid, reader = load()
+    assert reader.page is not None
+    reference = stemcache.drum_excerpt({None:"source"}, sr, length, 4., 12.)
+    assert np.array_equal(reader(4., 12.)[0], reference[0])
+    cached, reader = load()
+    assert grid == cached and reader.page is None
+    (tmp_path / "grid-dev" / "hash.json").write_text("{}", encoding="utf-8")
+    assert load()[1].page is not None
+    a.beats[3] += .003
+    assert load()[1].page is not None
+
+
 def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypatch):
     from PySide6.QtCore import QEvent, QSettings
     from PySide6.QtWidgets import QApplication, QPushButton
@@ -230,12 +416,20 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
         assert detections == [(128000, 8000)]
         assert track.sections == edited and track.proposed == original and track.t0 == 1.35
         assert reopened.lane.overrides and reopened.reset_tempo_map_b.isEnabled()
+        assert not reopened.beat_note.isHidden()
+        reopened.beat_note.menu().popup(reopened.beat_note.mapToGlobal(reopened.beat_note.rect().bottomLeft()))
+        app.processEvents()
+        assert reopened.grid_comparison.isVisible()
+        assert "BPM" in reopened.grid_comparison.toPlainText()
+        reopened.beat_note.menu().close()
+        assert track.sections == edited
 
         reopened._edit_tempo_section(0, reopened.wave.mapToGlobal(reopened.wave.rect().center()))
         reset_section = next(b for b in reopened.findChildren(QPushButton) if b.text() == _("Сбросить участок"))
         assert reset_section.isEnabled()
         reset_section.click()
         assert track.sections[0].bpm == original[0].bpm and track.sections[0].meter == original[0].meter
+        assert track.bars[0].accent and track.bars[0].start == track.t0 == 1.35
         assert track.sections[tempo.index(track.sections, 8)].bpm == 142
         partially_reset = track.sections.copy()
         reopened.reset_tempo_map_b.click()
@@ -243,10 +437,12 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
         assert track.markers == [(3., "Verse")] and track.edits == edits
         assert [(z.start, z.end, z.count_in) for z in track.zones] == [(4.2, 5.8, True)]
         assert not reopened.lane.overrides and not reopened.reset_tempo_map_b.isEnabled()
+        assert reopened.grid_comparison.isHidden()
         reopened._flush_song()
         assert tempo.from_json(songs.load(track.key)["sections"], track.duration) == original
         reopened._undo()
         assert track.sections == partially_reset and track.t0 == 1.35
+        assert track.bars[0].accent and track.bars[0].start == track.t0
 
         reopened.close()
         sf.write(renamed, np.zeros(16 * 8000), 8000)
@@ -260,3 +456,77 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
         app.setOrganizationName(org)
         app.setApplicationName(name)
         QSettings.setDefaultFormat(fmt)
+
+
+@pytest.mark.parametrize("delta", [-.045, .004])
+@pytest.mark.parametrize("duration", [11., 36.])
+def test_fitted_first_pulse_owns_the_accent_at_the_intro_seam(delta, duration):
+    first = 6.
+    beats = np.arange(first + delta, duration, .5)
+    sections = [tempo.Section(0., 110., "4/4", first, certain=False),
+                tempo.Section(first + delta, 120., "4/4", first + delta)]
+    fitted = tempo.refine(sections, beats, duration, downs=beats[::4])
+    bars = tempo.bars(fitted, beats, first, duration)
+    assert fitted[0].bpm == pytest.approx(120.)
+    assert bars[0].accent and bars[0].beats[0] == first
+    assert bars[0].beats[1] == pytest.approx(first + delta + .5)
+    assert len(bars[0].beats) == 4
+
+
+def test_short_intro_preserves_manual_and_pickup_boundaries():
+    beats = np.arange(1.96, 7., .5)
+    for flags in [dict(fixed=True), dict(meter_manual=True), dict(shift=.02), dict(pickup_start=.5)]:
+        sections = [tempo.Section(0., 110., "4/4", 2., **flags),
+                    tempo.Section(1.96, 120., "4/4", 1.96)]
+        assert tempo.refine(sections, beats, 7., downs=beats[::4]) == sections
+
+
+def test_sustained_rate_change_does_not_average_the_intro_with_the_verse():
+    pulses = np.r_[np.arange(24)*.48, 24*.48 + np.arange(80)*.5]
+    sections = [tempo.Section(0., 120., "4/4", 0.)]
+    fitted = tempo.refine(sections, pulses, 52., downs=pulses[::4])
+    assert [s.bpm for s in fitted] == pytest.approx([125., 120.])
+    assert [s.start for s in fitted] == pytest.approx([0., 24*.48])
+    for kwargs in (dict(fixed=True), dict(shift=.02), dict(meter_manual=True), dict(pickup_start=.03)):
+        locked = [replace(sections[0], **kwargs)]
+        assert tempo.refine(locked, pulses, 52., downs=pulses[::4]) == locked
+    assert tempo.refine(sections, pulses, 52., downs=pulses[::4] + .22) == sections
+
+
+def test_bar_phase_recovery_preserves_pulses_and_ignores_an_isolated_fill():
+    pulses = np.arange(128) * .5
+    sections = [tempo.Section(0., 120., "4/4", 0.)]
+    downs = np.r_[pulses[:32:4], pulses[33::4]]
+    fitted = tempo.refine(sections, pulses, 64., downs=downs)
+    assert [s.start for s in fitted] == [0., 16.5]
+    bars = tempo.bars(fitted, pulses, 0., 64.)
+    assert [t for bar in bars for t in bar.beats] == pytest.approx(pulses)
+    assert any(bar.start == 16.5 and bar.accent for bar in bars)
+    noisy = pulses[::4].copy()
+    noisy[8] += .5
+    assert tempo.refine(sections, pulses, 64., downs=noisy) == sections
+
+
+def test_echoes_cannot_add_extra_beats_to_a_verified_intro():
+    beats = np.arange(0., 34., .5)
+    noisy = np.sort(np.r_[beats, np.arange(.12, 7.9, .25)])
+    sections = [tempo.Section(0., 200., "4/4", 0., certain=False),
+                tempo.Section(8., 120., "4/4", 8.)]
+    fitted = tempo.refine(sections, noisy, 34., downs=beats[::4])
+    assert fitted[0].bpm == pytest.approx(120.)
+    grid = tempo.bars(fitted, noisy, 0., 34.)
+    assert [bar.start for bar in grid[:5]] == pytest.approx([0., 2., 4., 6., 8.])
+    assert all(len(bar.beats) == 4 for bar in grid[:4])
+
+
+def test_sparse_intro_between_consistent_pulses_needs_independent_bar_support():
+    beats = np.arange(0., 36., .3)
+    sections = [tempo.Section(0., 200., "4/4", 0.),
+                tempo.Section(1.8, 175., "4/4", 1.8, certain=False),
+                tempo.Section(8.4, 200., "4/4", 8.4)]
+    sparse = np.delete(beats, [1, 2, 3, 5, 7, 9])
+    sparse = np.sort(np.r_[sparse, 3.52, 4.57, 5.21])
+    fixed = tempo.refine(sections, sparse, 36., downs=beats[::4])
+    assert [s.start for s in fixed] == [0., 8.4]
+    assert fixed[0].bpm == pytest.approx(200.)
+    assert len(tempo.refine(sections, sparse, 36., downs=beats[1::4])) == 3

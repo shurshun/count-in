@@ -344,7 +344,7 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
         if done:
             raise sd.CallbackStop
 
-    config = dict(samplerate=rate, dtype="float32", blocksize=route.buffer or audio.PROFILES[route.profile][0],
+    config = dict(capture=cap, samplerate=rate, dtype="float32", blocksize=route.buffer or audio.PROFILES[route.profile][0],
                   latency=audio.stream_latency(route))
     if inputs:
         stream = audio.device_stream(sd, device=(src.index, out.index), channels=(ni, no),
@@ -456,8 +456,10 @@ def record_panel(w, initial_mode):
     trash_icon = glyph("trash", QColor("#ee7986" if dark else "#b52b44"))
     remove.setIcon(trash_icon)
     remove.setFixedWidth(36)
-    header = add_row(layout, track_title, star, remove, undo, None, filters, audio_button, trim_button, options)
-    header.setStretch(0, 1)
+    device = reamp.RouteLabel()
+    header = add_row(layout, track_title, star, remove, undo, None, filters, device, audio_button, trim_button, options)
+    header.setStretch(0, 2)
+    header.setStretch(6, 5)
     track_title.setMaximumWidth(230)
     graph = QHBoxLayout()
     graph.setSpacing(6)
@@ -490,7 +492,7 @@ def record_panel(w, initial_mode):
     timebox.addWidget(timecode)
     timebox.addWidget(rate_text)
     transport.addLayout(timebox, 1)
-    transport.addStrut(56)
+    transport.addStrut(52)
     keys = QHBoxLayout()
     keys.setSpacing(8)
     transport.addLayout(keys)
@@ -617,16 +619,43 @@ def record_panel(w, initial_mode):
             player.select_voice(wet_playback, processor)
 
     eq = take_eq.GuitarEQ(w, update_audio, lambda: auto_match())
-    body.addWidget(eq, 3)
+    eq.hide()
     stream = capture = None
     timer = QTimer(dialog, interval=60)
     player = take_mix.TakePlayer()
     channel = take_mix.TakeChannel()
     strip, meter_take, clear_mix, exclusive_mix = take_mix.strip(w, channel, volume, eq)
     deck = reamp.ReampDeck(channel, strip, volume)
-    layout.insertWidget(1, deck)
+    match = QPushButton("Guitar Match", checkable=True, autoDefault=False)
+    expand = QPushButton("⛶", accessibleName=_("Развернуть спектр"), checkable=True, autoDefault=False)
+    expand.setFixedWidth(34)
+    tools = QHBoxLayout()
+    tools.addWidget(deck, 1)
+    tools.addWidget(match)
+    tools.addWidget(expand)
+    layout.insertLayout(1, tools)
     graph.insertWidget(0, deck.controls)
     graph.addWidget(deck.pan_strip)
+    graph.addWidget(eq, 3)
+    graph.setStretchFactor(wave, 4)
+
+    def show_match():
+        opened = reamping and match.isChecked()
+        expanded = opened and expand.isChecked()
+        eq.setVisible(opened)
+        wave.setVisible(not expanded)
+        expand.setVisible(opened)
+        expand.setText("↙" if expanded else "⛶")
+        expand.setToolTip(_("Вернуть дорожки") if expanded else _("Развернуть спектр"))
+        expand.setAccessibleName(expand.toolTip())
+
+    def toggle_match(opened):
+        if not opened:
+            expand.setChecked(False)
+        show_match()
+
+    match.toggled.connect(toggle_match)
+    expand.toggled.connect(show_match)
     deck.changed.connect(wave.redraw)
     output_title = QLabel(_("Слушать через"), objectName="secondary")
     for j, widget in enumerate((output_title, eq.direct, eq.monitor)):
@@ -636,7 +665,7 @@ def record_panel(w, initial_mode):
         QPushButton#mute:checked {background:#ff8793; color:#281821}
         QPushButton#solo:checked {background:#ffcd6b; color:#251e11}
     """)
-    for button in (deck.findChildren(QPushButton)+eq.findChildren(QPushButton)+[eq.direct, eq.monitor]):
+    for button in (deck.findChildren(QPushButton)+eq.findChildren(QPushButton)+[eq.direct, eq.monitor, match, expand]):
         button.setAutoDefault(False)
         if button.objectName() not in ("mute", "solo"):
             button.setStyleSheet("QPushButton {padding:3px 8px; border-radius:12px;}")
@@ -697,13 +726,13 @@ def record_panel(w, initial_mode):
         deck.controls.setVisible(reamping)
         deck.pan_strip.setVisible(reamping)
         wave.deck = deck if reamping else None
-        sidebar = reamping and takes.count() > 0
+        sidebar = reamping and multiple
         labels.setVisible(sidebar or multiple)
         wave.tracks = takes if multiple and not reamping else None
         filters.setVisible(takes.count() > 1 or filters.currentIndex() != 0)
         star.setVisible((sidebar or not multiple) and takes.currentItem() is not None)
         remove.setVisible((sidebar or not multiple) and takes.currentItem() is not None)
-        wave.setMinimumHeight(168 if reamping else 150 if multiple and not options.isChecked() else 110)
+        wave.setMinimumHeight(166 if reamping else 150 if multiple and not options.isChecked() else 110)
         if sidebar or multiple:
             takes.fit_rows()
         wave.redraw()
@@ -810,16 +839,35 @@ def record_panel(w, initial_mode):
             text = f"{route.input.split(' · ')[-1]}  ·  DI {route.di or '—'}  ·  Wet {label(route.wet) or '—'}"
         routing.setText(f"{text}  ·  Out {label(route.playback)}  ·  Send {route.send or '—'}")
         routing.setToolTip(f"{route.input} → {route.output}")
+        output = route.output.split(" · ")[-1] or _("Системный выход")
+        device.describe(output, f"DI {route.di or '—'}  ·  Send {route.send or '—'}  ·  Wet {label(route.wet) or '—'}  ·  Out {label(route.playback)}")
         audio_button.setToolTip(routing.text())
         capture_button.setToolTip(_("Сохранить следующий полный круг Wet вместе с DI в новом дубле.")
                                   if route.wet else _("Для сохранения результата выберите Wet Return в настройках звука."))
         rec.setToolTip(f"{record_title()}  ·  {speed}%")
 
+    def match_blocker():
+        if clip is None:
+            return _("Выберите дубль для сравнения.")
+        if (w._full_stems() or {}).get("guitar") is None:
+            return _("Нет оригинальной гитары. Подготовьте дорожки в микшере.")
+        if not recorded.isChecked():
+            if di.isChecked() and recorded.isEnabled():
+                return _("DI без обработки. Выберите «Запись Wet».")
+            if not (route.send and route.input and route.wet):
+                return _("Нет Wet. Откройте «Звук» и задайте Send и Wet Return.")
+            if not wet.isChecked():
+                return _("DI без обработки. Выберите Wet · USB.")
+            if not eq.monitor.isChecked():
+                return _("Прямой Wet обходит EQ. Отключите прямой мониторинг и выберите Count-In.")
+        if eq.key != "wet":
+            return _("Для подбора выберите канал Wet в EQ.")
+        return ""
+
     def auto_match():
-        guitar = (w._full_stems() or {}).get("guitar")
-        if guitar is None:
-            eq.note.setText(_("Сначала подготовьте дорожки в микшере."))
+        if not reamping or match_blocker() or eq.job is not None:
             return
+        guitar = w._full_stems()["guitar"]
         deck.choose("mine")
         lo, hi = interval()
         if recorded.isChecked():
@@ -827,27 +875,22 @@ def record_panel(w, initial_mode):
             eq.analyse(player.signal(clip[lo:lo+n], True), wave.rate, guitar, sr, take_clock,
                        passage, take_state.get("semis", 0), offset+lo/wave.rate, 0, hi-lo)
             return
-        if not route.wet or not route.send:
-            eq.note.setText(_("Для сохранения результата выберите Wet Return в настройках звука."))
-            return
-        if not wet.isChecked():
-            compare(True)
         if capture is None:
             start(True, after=auto_match)
             return
         cap = capture
-        if cap is None or not cap.wet or cap.input is not None:
+        if not cap.wet or not cap.monitor or cap.input is not None:
             return
         first = cap.pos + cap.sr//8
         n = min(cap.lap, cap.sr*8)
         if not cap.repeat:
             n = min(n, cap.lap-first)
         if n < cap.sr//5:
-            eq.note.setText(_("Включите цикл и повторите подбор."))
+            eq.set_note(_("Включите цикл и повторите подбор."))
             return
         eq.cancel()
         cap.probe = first, np.zeros((n, len(cap.inputs)), np.float32)
-        eq.note.setText(_("Слушаю возврат Wet…"))
+        eq.set_note(_("Слушаю возврат Wet…"))
         refresh()
 
     def collect_probe(cap):
@@ -863,7 +906,7 @@ def record_panel(w, initial_mode):
             eq.analyse(data, cap.sr, guitar, sr, take_clock, passage, take_state.get("semis", 0),
                        start_offset, first % cap.lap, cap.lap)
         else:
-            eq.note.setText(_("Сначала подготовьте дорожки в микшере."))
+            eq.set_note(_("Сначала подготовьте дорожки в микшере."))
 
     def interval():
         return wave.span if wave.preview else (0, wave.frames)
@@ -922,6 +965,9 @@ def record_panel(w, initial_mode):
         wet.setEnabled((valid or live) and not armed and (bool(route.send) and not player.wet_only if reamping else stored))
         recorded.setVisible(reamping and stored)
         recorded.setEnabled(valid and stored)
+        if live and capture.probe is not None and match_blocker():
+            capture.probe = None
+            eq.set_note()
         probing = live and capture.probe is not None
         for widget in (deck, deck.controls, deck.pan_strip):
             widget.setEnabled((valid or live) and not armed and not probing)
@@ -932,7 +978,6 @@ def record_panel(w, initial_mode):
             wave.redraw()
         eq.setEnabled(reamping and (valid or live) and not armed)
         direct_wet = reamping and wet.isChecked() and not eq.monitor.isChecked()
-        eq.auto.setEnabled(not direct_wet and not armed and not probing)
         eq.monitor.setEnabled(wet.isChecked() and bool(route.wet) and not armed)
         eq.direct.setEnabled(eq.monitor.isEnabled())
         deck.monitoring(direct_wet, len(route.playback) == 2)
@@ -943,8 +988,12 @@ def record_panel(w, initial_mode):
             eq.channel.model().item(eq.channel.findData(key)).setEnabled(enabled)
         if not available[eq.key] and (live or valid):
             eq.choose("di" if di.isChecked() else "wet")
-        else:
-            eq.sync()
+        blocker = match_blocker() if reamping else ""
+        if blocker and eq.job is not None:
+            eq.cancel()
+            eq.set_note()
+        eq.match_ready = reamping and not blocker and not armed and not probing
+        eq.sync()
         if reamping:
             wet.setText("Wet · USB")
             listen.hide()
@@ -956,15 +1005,14 @@ def record_panel(w, initial_mode):
         for widget in (output_title, eq.direct, eq.monitor):
             widget.setVisible(reamping)
         routing.setVisible(not reamping)
+        device.setVisible(reamping)
 
         if reamping:
-            hint = ""
-            if eq.monitor.isEnabled() and eq.monitor.isChecked():
-                hint = eq.monitor.toolTip()
-            elif direct_wet:
-                hint = _("Прямой Wet обходит EQ и панораму Count-In.")
+            source = _("Запись Wet") if recorded.isChecked() else "Wet · USB"
+            hint = blocker or _("{source} ↔ гитара песни. EQ меняет только Wet.", source=source)
             eq.hint.setText(hint)
-            eq.hint.setVisible(bool(hint))
+            eq.hint.setVisible(not eq.note.text())
+            eq.auto.setToolTip(hint)
             export.setEnabled(valid and not wet.isChecked())
         wet.setToolTip(_("Wet — USB Input {send} на Cortex. После остановки верните In 1.", send=route.send)
                        if reamping and "quad cortex" in route.output.casefold() else "")
@@ -1177,7 +1225,7 @@ def record_panel(w, initial_mode):
         configure(w, dialog)
         route = audio.Route.load()
         eq.monitor.setChecked(False)
-        if reamping and not route.send:
+        if reamping and wet.isChecked() and not route.send:
             compare(False)
         show_route()
         refresh()
@@ -1414,7 +1462,7 @@ def record_panel(w, initial_mode):
         n = cap.recorded
         if was_reamp and n != len(cap.backing):
             if cap.probe is not None:
-                eq.note.clear()
+                eq.set_note()
             if cap.wet and "quad cortex" in route.output.casefold():
                 status.setText(_("Верните вход пресета на Cortex в исходное положение (обычно In 1)."))
             return
@@ -1451,6 +1499,8 @@ def record_panel(w, initial_mode):
                 active = stream.active
             except audio.driver().PortAudioError:
                 active = False
+            if hasattr(stream, "control"):
+                stream.control.poll()
             if capture.dry is not None:
                 collect_probe(capture)
             if not active:
@@ -1710,6 +1760,8 @@ def record_panel(w, initial_mode):
             player.src[1]["studio"][0].with_mix = mix
 
     def compare(use_wet, saved_wet=False):
+        eq.cancel()
+        eq.set_note()
         apply_eq.setChecked(False)
         di.setChecked(not use_wet and not saved_wet)
         wet.setChecked(use_wet)
@@ -1718,7 +1770,7 @@ def record_panel(w, initial_mode):
         if capture is not None:
             if capture.probe is not None and not use_wet:
                 capture.probe = None
-                eq.note.clear()
+                eq.set_note()
             capture.wet = use_wet
             update_audio()
         elif audition is not None:
@@ -1739,7 +1791,7 @@ def record_panel(w, initial_mode):
                 capture = None
                 idle()
                 seek(frame)
-                eq.note.clear()
+                eq.set_note()
             else:
                 finish()
         elif audition is not None:
@@ -1887,6 +1939,7 @@ def record_panel(w, initial_mode):
     repeat.toggled.connect(loop_changed)
     listen.clicked.connect(mode)
     eq.monitor.toggled.connect(lambda: refresh() if reamping else None)
+    eq.channel.activated.connect(refresh)
     remove.clicked.connect(lambda: delete_take(takes.currentItem()) if takes.currentItem() else None)
 
     def show_edit(on):
@@ -1992,6 +2045,8 @@ def record_panel(w, initial_mode):
         nonlocal a, b, folder, span, speed
         cancel_prepare()
         if reamping != (value == "reamp"):
+            eq.cancel()
+            eq.set_note()
             if audition is not None:
                 pause()
             deck.spread.setChecked(False)
@@ -1999,14 +2054,12 @@ def record_panel(w, initial_mode):
             takes.thumbnails = reamping
             takes.setFixedWidth(166 if reamping else 210)
             backing_label.setVisible(not reamping)
-            layout.setSpacing(3 if reamping else 6)
+            layout.setSpacing(1 if reamping else 6)
             if reamping:
                 body.insertWidget(0, labels)
-                eq.layout().addWidget(meter_box)
             else:
                 graph.insertWidget(1, labels)
-                layout.insertWidget(layout.indexOf(extras), meter_box)
-            meter_box.show()
+                match.setChecked(False)
             mode(True)
             update_cards()
             eq.monitor.setChecked(False)
@@ -2033,8 +2086,9 @@ def record_panel(w, initial_mode):
                 select_take()
         for widget in (rec, pass_label, passes, each):
             widget.setVisible(value == "record")
-        for widget in (send_label, send_gain, capture_button, compare_button, eq):
+        for widget in (send_label, send_gain, capture_button, compare_button, match):
             widget.setVisible(reamping)
+        show_match()
         latency.setText("Δ" if reamping else _("Поправка задержки"))
         latency.setToolTip(_("Поправка задержки"))
         take_level.setText("Gain" if reamping else _("Громкость дубля"))
@@ -2046,6 +2100,7 @@ def record_panel(w, initial_mode):
 
     dialog.stems_ready = stems_ready
     dialog.repeat = repeat
+    dialog.transport_buttons = dict(start=home, stop=stop, play=playback, loop=repeat)
     dialog.clear_mix = clear_mix
     dialog.mix_strip = strip
     dialog.exclusive_mix = exclusive_mix

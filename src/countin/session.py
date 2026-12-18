@@ -40,6 +40,8 @@ class Track:
     extra: np.ndarray | None = None  # the player's own guitar, EQ'd and lined up with the song; preview and save mix it in
     sections: list[tempo.Section] = field(default_factory=list)
     proposed: list[tempo.Section] = field(default_factory=list)
+    legacy_proposed: list[tempo.Section] = field(default_factory=list, kw_only=True)
+    proposed_bars: list[zn.Bar] = field(default_factory=list, kw_only=True)
     dismissed_times: list = field(default_factory=list)
     energy: np.ndarray | None = None  # cumulative mean-square energy in ~10 ms blocks for changed bar edges
     edits: tuple[timeline.Edit, ...] = ()
@@ -76,6 +78,10 @@ class Settings:
     semis: float = 0.0  # transposition in semitones, tempo kept
     split: bool = False  # backing track with the click alone on the left and the music in mono on the right
     normalize: bool = False  # the saved backing track at −14 LUFS, peaks at most −1 dB
+    output_rate: int = 0
+    output_bits: int = 0
+    mp3_kbps: int = 320
+    limit_click: bool = True
     threshold: float = zn.QUIET_DB  # dB below the song average that counts as a pause
     count_voice: str = COUNT_VOICE_DEFAULT
     practice: timeline.Edit | None = None
@@ -102,4 +108,5 @@ class Settings:
 def preview_settings(s: Settings) -> Settings:
     """Remove export settings and live mixer controls from the playback render identity."""
     return replace(s, levels={}, pans={}, eq={}, click_bus_db=0., click_pan=0, threshold=0., fmt=None, out_root=None, group=None,
-                   pre_roll="keep", split=False, normalize=False, suppress_lead=False)
+                   pre_roll="keep", split=False, normalize=False, suppress_lead=False,
+                   output_rate=0, output_bits=0, mp3_kbps=320, limit_click=True)
