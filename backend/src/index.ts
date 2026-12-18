@@ -252,7 +252,9 @@ async function upload(env: Env, t: Token, id: string, req: Request) {
   if (j.input_bytes) return j.input_bytes === size ? json({ ok: true }) : fail(409, "different input already uploaded");
   if (j.status !== "uploading") return fail(409, "not waiting for input");
   const key = inputKey(id);
-  const uploaded = await env.AUDIO.put(key, req.body, { onlyIf: new Headers({ "If-None-Match": "*" }) })
+  const sourceId = req.headers.get("X-Countin-Source");
+  const customMetadata = sourceId && /^[0-9a-f]{32}$/.test(sourceId) ? {sourceId} : {};
+  const uploaded = await env.AUDIO.put(key, req.body, { customMetadata, onlyIf: new Headers({ "If-None-Match": "*" }) })
     ?? await env.AUDIO.head(key);
   if (!uploaded) return fail(503, "input unavailable, retry the upload");
   if (uploaded.size !== size) return fail(409, "different input already uploaded");
@@ -336,6 +338,11 @@ async function recordRunpodStatus(env: Env, j: any, r: any, source: "poll" | "we
   const update = env.DB.prepare(`UPDATE jobs SET status = ?, progress = ?, finished_at = ?, gpu_seconds = ?, error = ?
     WHERE id = ? AND status IN ('queued', 'running') AND NOT (status = 'running' AND ? = 'queued')`)
     .bind(next, progress, ended ? now() : null, gpuSeconds, error, j.id, next);
+  // Publish the complete manifest before a client can observe the finished job.
+  if (next === "done") {
+    try { await promote(env, j); }
+    catch { console.warn("Optional shared cache promotion failed"); }
+  }
   const result = next === "done" ? (await env.DB.batch([
     update,
     env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at)
@@ -346,10 +353,6 @@ async function recordRunpodStatus(env: Env, j: any, r: any, source: "poll" | "we
   if (!ended) {
     await env.RUNPOD_QUEUE.send({ id: j.id, op: "poll" }, { delaySeconds: POLL_S });
     return;
-  }
-  if (next === "done") {
-    try { await promote(env, j); }
-    catch { console.warn("Optional shared cache promotion failed"); }
   }
   note(`${j.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: j.name, job: j.id, status: next,
     gpu_s: gpuSeconds, wait_s: now() - j.started_at, worker: r.workerId ?? null, source, error });

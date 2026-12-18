@@ -3027,7 +3027,7 @@ class PrefsDialog(CredentialDialog):
             for n, text in ((0, _("Авто · готовые дорожки")), (2, _("2 · быстрее")), (4, "4"), (8, _("8 · чище"))):
                 self.overlap.addItem(text, n)
             self.overlap.setCurrentIndex(self.overlap.findData(cloud_overlap()))
-            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества."))
+            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества. После облачного разделения другие пользователи с ключом и тем же файлом смогут скачать дорожки без расхода лимита."))
             self.overlap.currentIndexChanged.connect(lambda _i: QSettings().setValue(CLOUD_OVERLAP, self.overlap.currentData()))
             g4.addWidget(self.overlap, 1, 1)
             self.cloud_l = QLabel(_("проверяю ключ…"), objectName="field", wordWrap=True)

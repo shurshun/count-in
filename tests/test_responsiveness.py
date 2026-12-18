@@ -124,8 +124,7 @@ def test_cloud_fallback_reuses_local_stems_without_running_the_model(tmp_path, m
     def no_gpu(*args):
         pytest.fail("local separation should not run with cached local stems")
 
-    monkeypatch.setattr(cloud, "shared_parts", lambda *a: None)
-    monkeypatch.setattr(cloud, "separate", cloud_unavailable)
+    monkeypatch.setattr(cloud, "separate_song", cloud_unavailable)
     monkeypatch.setattr(worker, "separator", no_gpu)
     local, overlap, cached = gui._stems(gui.Job(None), pcm, 8000, "fixture", song=source,
                                       stem_keys=keys, info=audio.AudioInfo(8000, 2))

@@ -251,7 +251,7 @@ class _Upload(io.BytesIO):
         return chunk
 
 
-def _call(method: str, path: str, token: str, body: bytes | dict | None = None, timeout: float = 30, progress=None, *, sink=None):
+def _call(method: str, path: str, token: str, body: bytes | dict | None = None, timeout: float = 30, progress=None, *, sink=None, source_id=None):
     """JSON for API routes, bytes for files. progress(done, total) follows the bytes of a file going up or down."""
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "Count-In"}
     data = None
@@ -260,6 +260,8 @@ def _call(method: str, path: str, token: str, body: bytes | dict | None = None, 
     elif body is not None:
         data, headers["Content-Type"] = body, "audio/flac"
         headers["Content-Length"] = str(len(body))
+        if source_id:
+            headers["X-Countin-Source"] = source_id
         if progress:
             data = _Upload(body, progress)
     req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
@@ -327,13 +329,17 @@ def shared_request(token, verifier, source_id, quality, part="lookup"):
 
 def shared_parts(source, source_id, quality, sr, shape, report, cancelled, cache_flac, *, token=None):
     """A cache-only lookup. It never posts a job, sends audio or consumes credits."""
-    import soundfile as sf
-    from ..i18n import _
-
     token = token or key()
     if not token:
         raise CloudError("no key")
-    proof_key = shared_verifier(source, cancelled)
+    return _shared_download(token, shared_verifier(source, cancelled), source_id, quality,
+                            sr, shape, report, cancelled, cache_flac)
+
+
+def _shared_download(token, proof_key, source_id, quality, sr, shape, report, cancelled, cache_flac):
+    import soundfile as sf
+    from ..i18n import _
+
     payload = shared_request(token, proof_key, source_id, quality)
     try:
         info = _call("POST", "/v1/shared", token, payload)
@@ -347,7 +353,8 @@ def shared_parts(source, source_id, quality, sr, shape, report, cancelled, cache
     files = info.get("parts", {})
     if (chosen not in OVERLAPS or quality not in (0, chosen)
             or set(files) != {"guitar", "vocals", "bass", "piano", "drums"}
-            or (info.get("frames"), info.get("channels")) != shape or info.get("sr") != sr):
+            or (len(source_id) == 32 and ((info.get("frames"), info.get("channels")) != shape
+                                         or info.get("sr") != sr))):
         raise CloudError("unexpected shared stem metadata")
 
     def fetch(name):
@@ -380,6 +387,55 @@ def shared_parts(source, source_id, quality, sr, shape, report, cancelled, cache
     if cache_flac is not None:
         cache_flac.update(compressed)
     return parts, chosen
+
+
+def audio_identity(source_id, flac):
+    """Bind the source/model hash to the exact normalized audio sent to the GPU."""
+    digest = hashlib.sha256(flac).hexdigest()
+    verifier = hashlib.sha256(f"count-in:audio:v2/{source_id}/{digest}".encode()).hexdigest()
+    return hashlib.sha256(verifier.encode()).hexdigest(), verifier
+
+
+def separate_song(source, source_id, song_hash, pcm, sr, quality, report, cancelled, cache_flac,
+                  *, track_title=None, local_work=None, token=None):
+    """Check the original catalog, then GPU results. Only a miss can create a job."""
+    from ..i18n import _
+
+    token = token or key()
+    if not token:
+        raise CloudError("no key")
+    found = shared_parts(source, source_id, quality, sr, pcm.shape, report, cancelled, cache_flac, token=token)
+    if found and found[1] == 2:
+        return found  # Original local seeds were separated without GPU normalization.
+    with local_work(_("Подготовка песни к загрузке")) if local_work else nullcontext():
+        gain = _upload_gain(pcm)
+        if not found:
+            if cancelled():
+                raise Cancelled
+            flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
+            identifier, verifier = audio_identity(source_id, flac)
+    if not found:
+        if cancelled():
+            raise Cancelled
+        found = _shared_download(token, verifier, identifier, quality, sr, pcm.shape,
+                                 report, cancelled, cache_flac)
+    if found:
+        parts, chosen = found
+        if gain != 1.0:
+            for part in parts.values():
+                part /= gain
+            if cache_flac is not None:
+                cache_flac.clear()
+        return parts, chosen
+    overlap = quality or 8
+    return separate(pcm, sr, song_hash, report, cancelled, overlap, track_title=track_title,
+                    cache_flac=cache_flac, local_work=local_work, token=token,
+                    prepared=(flac, gain, source_id)), overlap
+
+
+def _upload_gain(pcm):
+    peak = max(float(pcm.max()), -float(pcm.min())) if pcm.size else 0.0
+    return 1.0 / peak if peak > 1.0 else 1.0
 
 
 def _flac(x: np.ndarray, sr: int) -> bytes:
@@ -432,7 +488,7 @@ def _request_id(scope):
 
 def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overlap: int = 8,
              *, track_title: str | None = None,
-             cache_flac: dict[str, bytes] | None = None, local_work=None) -> dict[str, np.ndarray]:
+             cache_flac: dict[str, bytes] | None = None, local_work=None, token=None, prepared=None) -> dict[str, np.ndarray]:
     """Stems for the whole song, sample-aligned with pcm. report(text, done, total) shows progress;
     cancelled() stops waiting (the GPU job still finishes and stays in the cache)."""
     import soundfile as sf
@@ -440,7 +496,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     from ..i18n import _
     from ..update import current_version
 
-    token = key()
+    token = token or key()
     if not token:
         raise CloudError("no key")
 
@@ -453,7 +509,8 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
         delay = 1
         while not stopped():
             try:
-                return _call(method, path, token, body, progress=transfer)
+                return _call(method, path, token, body, progress=transfer,
+                             source_id=prepared[2] if prepared and method == "PUT" else None)
             except _TemporaryCloudError:
                 if stopped():
                     raise Cancelled
@@ -469,8 +526,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
     local_work = local_work or (lambda _stage: nullcontext())
     # Recalculate on resumed jobs too, without allocating a whole-track absolute-value array.
     with local_work(_("Подготовка песни к загрузке")):
-        peak = max(float(pcm.max()), -float(pcm.min())) if pcm.size else 0.0
-        gain = 1.0 / peak if peak > 1.0 else 1.0
+        gain = prepared[1] if prepared else _upload_gain(pcm)
 
     progress(_("Проверка песни на сервере"), 0, 0)
     scope = (hashlib.sha256(token.encode()).digest(), song_hash, overlap, len(pcm), sr)
@@ -506,7 +562,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
 
             with local_work(_("Подготовка песни к загрузке")):
                 progress(_("Подготовка песни к загрузке"), 0, 0)
-                flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
+                flac = prepared[0] if prepared else _flac(pcm * gain if gain != 1.0 else pcm, sr)
             mb = len(flac) / 1e6
             request("PUT", job["upload"], flac, recover=check_upload,
                     transfer=lambda d, n: progress(_("Загрузка песни на сервер, {mb:.0f} МБ", mb=mb),

@@ -771,7 +771,7 @@ EN = {
     "Авто · готовые дорожки": "Auto · cached stems",
     "2 · быстрее": "2 · faster",
     "8 · чище": "8 · cleaner",
-    "Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества.": "Auto checks this computer, then the server for ready stems. If neither has a match, separation runs at 8×. Choose 2×, 4× or 8× to require that exact quality.",
+    "Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества. После облачного разделения другие пользователи с ключом и тем же файлом смогут скачать дорожки без расхода лимита.": "Auto checks this computer, then the server for ready stems. If neither has a match, separation runs at 8×. Choose 2×, 4× or 8× to require that exact quality. After cloud separation, other key holders with the same file can download its stems without using their quota.",
     "Подготовка песни к загрузке": "Preparing the song for upload",
     "Загрузка песни на сервер, {mb:.0f} МБ": "Uploading the song, {mb:.0f} MB",
     "Песня загружена, отправляю на обработку": "Song uploaded, sending it for separation",
