@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from countin import gui
-from countin.core import io as audio, lead_guitar, playback_cache, stemcache
+from countin import gui, music
+from countin.core import cloud, io as audio, lead_guitar, playback_cache, stemcache
 
 
 def test_loop_count_in_inserts_click_only_blocks_and_keeps_wraps():
@@ -85,6 +85,8 @@ def test_lead_toggle_keeps_other_parts_and_respects_guitar_mute_and_solo():
     player.gains = {"guitar": 0.}
     assert player._segment(base, stems, 0, 4, []) == pytest.approx(np.full_like(guitar, .2))
     player.solo = {"guitar"}
+    assert not player._segment(base, stems, 0, 4, []).any()
+    player.gains = {"guitar": 1.}
     assert player._segment(base, stems, 0, 4, []) == pytest.approx(np.full_like(guitar, .15))
 
 
@@ -99,6 +101,36 @@ def test_prepared_lead_stays_aligned_in_the_new_short_preview(tmp_path):
         starter_at=9., prepared_lead=(guitar, guitar))
     assert state.starter
     np.testing.assert_array_equal(state.lead, stems["guitar"][0])
+
+
+def test_cloud_fallback_reuses_local_stems_without_running_the_model(tmp_path, monkeypatch):
+    from countin.core import worker
+
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "cache")
+    source = tmp_path / "song.wav"
+    source.write_bytes(b"fixture identity")
+    pcm = np.full((64, 2), .125, np.float32)
+    parts = {name: pcm for name, *_ in gui.PARTS}
+    local_key = stemcache.key(source)
+    stemcache.save(local_key, parts, 8000)
+    _, keys = stemcache.source_keys(source, lambda: None)
+    from countin import separation
+    monkeypatch.setattr(separation, "cloud_on", lambda: True)
+    monkeypatch.setattr(separation, "cloud_overlap", lambda: 8)
+
+    def cloud_unavailable(*args, **kwargs):
+        raise cloud.CloudError("quota")
+
+    def no_gpu(*args):
+        pytest.fail("local separation should not run with cached local stems")
+
+    monkeypatch.setattr(cloud, "shared_parts", lambda *a: None)
+    monkeypatch.setattr(cloud, "separate", cloud_unavailable)
+    monkeypatch.setattr(worker, "separator", no_gpu)
+    local, overlap, cached = gui._stems(gui.Job(None), pcm, 8000, "fixture", song=source,
+                                      stem_keys=keys, info=audio.AudioInfo(8000, 2))
+    assert overlap is None and cached and local.keys() == parts.keys()
+    np.testing.assert_array_equal(local["guitar"], pcm)
 
 
 def test_new_seek_wins_over_an_inflight_audio_callback(monkeypatch):
@@ -205,10 +237,10 @@ def test_play_can_retry_a_failed_device_start(monkeypatch):
 
 def test_interrupted_encoder_keeps_existing_output(tmp_path, monkeypatch):
     track = gui.Track(tmp_path / "source.wav")
-    track.path.touch()
+    import soundfile as sf
+    sf.write(track.path, np.zeros((8000, 1), np.float32), 8000)
     settings = gui.Settings("even", 1, "4/4", None, 0, fill=False, fmt="wav")
-    info = audio.AudioInfo(8000, 1, codec="pcm_s16le")
-    monkeypatch.setattr(audio, "decode", lambda _path: (np.zeros((8000, 1), np.float32), info))
+    info = audio.probe(track.path)
     output = gui.target_path(track.path, settings, info)
     output.write_bytes(b"existing export")
 
@@ -226,6 +258,29 @@ def test_file_without_audio_gets_a_normal_open_error(monkeypatch):
     monkeypatch.setattr(audio, "_run", lambda *_args, **_kwargs: b'{"streams":[]}')
     with pytest.raises(RuntimeError):
         audio.probe("video.m4a")
+
+
+def test_music_import_retries_status_and_download_on_same_job(tmp_path, monkeypatch):
+    requests = []
+
+    def call(method, path, token, body=None, **_kwargs):
+        requests.append((method, path))
+        if method == "POST":
+            return {"id": "existing"}
+        if requests.count((method, path)) == 1:
+            raise cloud._TemporaryCloudError("503")
+        if path.endswith("/audio"):
+            return b"audio"
+        return {"status": "ready", "filename": "track.flac"}
+
+    job = gui.Job(None)
+    monkeypatch.setattr(job.cancelled, "wait", lambda _seconds: False)
+    monkeypatch.setattr(cloud, "_call", call)
+    monkeypatch.setattr(music, "imports_dir", lambda: tmp_path)
+    saved = music.import_track(job, "test-token", {"id": 12, "title": "Track"})
+    assert saved.read_bytes() == b"audio"
+    assert requests == [("POST", "/v1/music/jobs"), *[("GET", "/v1/music/jobs/existing")] * 2,
+                        *[("GET", "/v1/music/jobs/existing/audio")] * 2]
 
 
 def test_stretched_loop_reuses_short_audio_and_does_not_mutate_source(tmp_path):

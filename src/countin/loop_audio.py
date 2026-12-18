@@ -37,7 +37,7 @@ def count_pattern(s: Settings, entry: float, period: float, meter: str) -> list[
     return [replace(c, voice=s.count_voice, gain=c.gain * count_gain) for c in clicks]
 
 
-def count_clicks(t: Track, s: Settings) -> list[rd.Click]:
+def count_clicks(t: Track, s: Settings, clock=None) -> list[rd.Click]:
     period = 60.0 / t.bpm
     if not s.count_enabled:
         return []
@@ -45,7 +45,7 @@ def count_clicks(t: Track, s: Settings) -> list[rd.Click]:
     pickup = t.sections[0].pickup_start if t.sections else None
     if pickup is None and t.analysis and abs(t.t0 - t.analysis.first_downbeat) < 0.001:
         pickup = t.analysis.pickup_start
-    if pickup is not None and pickup < t.t0:
+    if pickup is not None and pickup < t.t0 and (clock is None or clock.contains(pickup)):
         clicks = rd.before_pickup(clicks, pickup, period * rd.meter_shape(s.meter)[0])
     return clicks
 
@@ -70,11 +70,12 @@ def song_clicks_for(t: Track, s: Settings, clock: timeline.Timeline | None = Non
 
     period = 60.0 / t.bpm
     song_clicks = []
-    if s.click_all and t.sections:
+    native = s.click_all and t.sections and hasattr(rd.tone.native, "metronome")
+    if s.click_all and t.sections and not native:
         gain = 10 ** (s.click_db / 20)
         song_clicks = [rd.Click(at, i == 0 and b.accent, gain, s.click_voice) for b in t.bars
                        for i, at in enumerate(b.beats)]
-    elif s.click_all and (t.bars or (t.analysis and t.analysis.manual)):
+    elif s.click_all and not native and (t.bars or (t.analysis and t.analysis.manual)):
         from .core import daw
 
         song_clicks = daw.song_clicks(song_grid_beats(t), t.t0, period, rd.meter_shape(s.meter)[0], s.click_voice,
@@ -99,6 +100,11 @@ def song_clicks_for(t: Track, s: Settings, clock: timeline.Timeline | None = Non
         elif count:
             spans.append((start_count, b))
         fills.extend(count)
+    if native:
+        ticks = rd.tone.native.metronome([(b.beats, bool(b.accent)) for b in t.bars], spans,
+                                         clock.pieces if clock else None, clock.speed if clock else 1.)
+        gain = 10 ** (s.click_db / 20)
+        return [rd.Click(at, accent, gain, s.click_voice, "metronome") for at, accent in ticks] + fills
     return [c for c in place(song_clicks) if not any(a - 1e-8 <= c.time < b - 1e-8 for a, b in spans)] + fills
 
 
@@ -106,13 +112,34 @@ def clicks_for(t: Track, s: Settings) -> list[rd.Click]:
     return count_clicks(t, s) + song_clicks_for(t, s)
 
 
+def entry_beat(t: Track, clock: timeline.Timeline) -> float:
+    """A cut edge can be between beats. Use the next surviving pulse, in source time."""
+    if clock.contains(t.t0):
+        return t.t0
+    for bar in t.bars:
+        for beat in bar.beats:
+            if beat >= t.t0 and clock.contains(beat):
+                return beat
+    return clock.source_at(0.)
+
+
+def edited_count(t: Track, s: Settings, clock: timeline.Timeline) -> list[rd.Click]:
+    if not s.count_enabled:
+        return []
+    entry = entry_beat(t, clock)
+    rate = clock.rate_at(entry)
+    at = clock.output_at(entry)
+    if entry != t.t0:
+        section = t.sections[tempo.index(t.sections, entry)] if t.sections else None
+        period = section.period if section else 60 / t.bpm
+        return count_pattern(s, at, period / rate, section.meter if section else s.meter)
+    return [replace(c, time=at + (c.time - entry) / rate) for c in count_clicks(t, s, clock)]
+
+
 def edited_clicks(t: Track, s: Settings, clock: timeline.Timeline) -> list[rd.Click]:
-    downbeat = edited_downbeat(t, clock)
-    rate = clock.rate_at(t.t0)
-    lead = [replace(c, time=downbeat + (c.time - t.t0) / rate) for c in count_clicks(t, s)]
-    return lead + song_clicks_for(t, s, clock)
+    return edited_count(t, s, clock) + song_clicks_for(t, s, clock)
 
 
 def edited_downbeat(t: Track, clock: timeline.Timeline) -> float:
-    at = clock.output_at(t.t0)
+    at = clock.output_at(entry_beat(t, clock))
     return at if at < clock.length - .001 else 0.0

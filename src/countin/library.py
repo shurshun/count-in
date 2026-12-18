@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal
+from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
@@ -219,9 +219,50 @@ class LibraryIndex(QObject):
 
     def __init__(self, window):
         super().__init__(window)
-        self.job = None
+        self.job = self.batch = None
+        self.batch_status = ""
         self.files = {}
         self.imported = set()
+
+    batch_changed = Signal()
+
+    def start_batch(self, paths):
+        from .separation import prepare_library
+        if self.batch or not paths:
+            return
+        job = self.batch = Job(prepare_library, paths, priority=4)
+        job.signals.progress.connect(self._batch_progress)
+        job.signals.done.connect(self._batch_done)
+        job.signals.failed.connect(self._batch_finish)
+        job.signals.cancelled.connect(self._batch_cancelled)
+        self._batch_progress(_("Проверяю кэш…"), 0, 0)
+        QThreadPool.globalInstance().start(job, -1)
+
+    def cancel_batch(self):
+        if self.batch:
+            self.batch.cancelled.set()
+            self.batch_changed.emit()
+
+    def _batch_progress(self, text, n, total):
+        self.batch_status = text + (f" · {n * 100 // total}%" if total else "")
+        self.batch_changed.emit()
+
+    def _batch_done(self, result):
+        ready, created, failed, evicted = result
+        status = _("В кэше: {n} · новых: {m}", n=ready, m=created)
+        if failed:
+            status += _(" · ошибок: {n}", n=len(failed)) + " — " + ", ".join(failed)
+        if evicted:
+            status += _(" · увеличьте лимит кэша")
+        self._batch_finish(status)
+
+    def _batch_cancelled(self):
+        self._batch_finish(_("Остановлено. Готовые дорожки сохранены."))
+
+    def _batch_finish(self, status):
+        self.batch = None
+        self.batch_status = status
+        self.batch_changed.emit()
 
     def start(self, *, foreground=False):
         db = studio.stored("library", {})
@@ -286,7 +327,7 @@ def card_grid():
     return grid
 
 
-def add_card(grid, p, data, icons):
+def add_card(grid, p, data, icons, item=None):
     title = data.get("title") or re.sub(r" - [0-9a-f]{8}$", "", Path(p).stem)
     if data.get("star"):
         title = "★ " + title
@@ -294,7 +335,11 @@ def add_card(grid, p, data, icons):
     if p not in icons:
         cover = studio.artwork(p)
         icons[p] = QIcon(str(cover)) if data.get("has_cover", True) and cover.is_file() else QIcon()
-    item = QListWidgetItem(icons[p], text, grid)
+    if item is None:
+        item = QListWidgetItem(icons[p], text, grid)
+    else:
+        item.setIcon(icons[p])
+        item.setText(text)
     item.setSizeHint(grid.gridSize())
     item.setToolTip(f"{text}\n{p}")
     item.setData(Qt.UserRole, p)
@@ -410,6 +455,12 @@ class LibraryDialog(QDialog):
         self.details.setFixedHeight(44)
         self.count = QLabel(objectName="secondary")
         studio.row(layout, self.details, None, self.count).setStretch(0, 1)
+        self.prepare = QPushButton(clicked=self._batch_click)
+        self.batch_label = QLabel(objectName="secondary", textFormat=Qt.PlainText)
+        self.batch_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        studio.row(layout, self.batch_label, self.prepare).setStretch(0, 1)
+        window.library_index.batch_changed.connect(self._batch_state)
+        self._batch_state()
         self.star = QPushButton("★", toolTip=_("Избранное"))
         self.study = QPushButton(_("Разучиваю"))
         self.done_b = QPushButton(_("Выучено"))
@@ -428,7 +479,9 @@ class LibraryDialog(QDialog):
         self.folder.clicked.connect(self.show_folder)
         self.load.clicked.connect(lambda: self.choose(False))
         self.resume.clicked.connect(lambda: self.choose(True))
-        self.search.textChanged.connect(self.refresh)
+        self._order, self._rows = [], {}
+        self._search_timer = QTimer(self, singleShot=True, interval=100, timeout=self.refresh)
+        self.search.textChanged.connect(lambda: self._search_timer.start() if len(self.files) > 500 else self.refresh())
         self.sort.currentIndexChanged.connect(self.refresh)
         self.modes.idClicked.connect(self.refresh)
         self.grid.itemSelectionChanged.connect(self.describe)
@@ -443,15 +496,35 @@ class LibraryDialog(QDialog):
         if index.start(foreground=True) and index.files:
             self.updated(None)
 
+    def _batch_click(self):
+        from .gui import ensure_assets
+        index = self.owner.library_index
+        if index.batch:
+            index.cancel_batch()
+            return
+        paths = tuple(Path(p) for p, meta in self.files.items() if not meta.get("missing"))
+        if paths and ensure_assets(self, "separator"):
+            index.start_batch(paths)
+
+    def _batch_state(self):
+        index = self.owner.library_index
+        job = index.batch
+        self.prepare.setText(_("Остановить") if job else _("Разделить все локально"))
+        self.prepare.setEnabled(not job.cancelled.is_set() if job else
+                                any(not meta.get("missing") for meta in self.files.values()))
+        self.batch_label.setText(index.batch_status)
+        self.batch_label.setToolTip(index.batch_status)
+
     def updated(self, changed):
         index = self.owner.library_index
         self.files, self.imported = index.files, index.imported
+        self._batch_state()
         if changed is None:
             self.icons.clear()
         else:
             for p in changed:
                 self.icons.pop(p, None)
-        self.refresh()
+        self.refresh(changed=changed)
 
     def failed(self, error):
         self.empty.setText(_("Не удалось прочитать библиотеку"))
@@ -512,7 +585,8 @@ class LibraryDialog(QDialog):
         self.details.setText(self.details.fontMetrics().elidedText(line, Qt.ElideRight, self.width()-155) + "\n" + tech)
         self.details.setToolTip(f"{line}\n{tech}\n{p}")
 
-    def refresh(self):
+    def refresh(self, *, changed=None):
+        self._search_timer.stop()
         group = self.modes.checkedId()
         needle = self.search.text().casefold().strip()
         selected = set(self.paths())
@@ -544,12 +618,19 @@ class LibraryDialog(QDialog):
             when = data.get("modified", 0) if group == 5 else data.get("opened") or data.get("modified", 0)
             return -when, title
 
+        paths = sorted(entries, key=order)
         with QSignalBlocker(self.grid):
-            self.grid.clear()
-            for p in sorted(entries, key=order):
-                data = entries[p]
-                item = add_card(self.grid, p, data, self.icons)
-                item.setSelected(p in selected)
+            if self._order == paths and changed is not None:
+                for p in changed:
+                    if p in self._rows:
+                        add_card(self.grid, p, entries[p], self.icons, self.grid.item(self._rows[p]))
+            else:
+                self.grid.clear()
+                self._order = paths
+                self._rows = {p: i for i, p in enumerate(paths)}
+                for p in paths:
+                    item = add_card(self.grid, p, entries[p], self.icons)
+                    item.setSelected(p in selected)
             if entries and not self.grid.selectedItems():
                 self.grid.setCurrentRow(0)
         self.pages.setCurrentWidget(self.grid if entries else self.empty)

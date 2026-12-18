@@ -69,7 +69,46 @@ def test_prefix_matches_render_range_when_duration_rounds_down(tmp_path, monkeyp
     song = gui.Track(tmp_path / "song.wav", duration=duration, bpm=120., t0=0.)
     settings = gui.Settings("even", 1, "4/4", None, 0., speed=.85, fill=False)
     job = Job(None, work=AudioWork())
+    pcm = np.random.default_rng(28).normal(0, .03, (frames, 2)).astype("f")
     with job.local_work("test"):
-        *_, state = preview.preview_job(job, song, settings, np.zeros((frames, 2), np.float32),
-                                        sr, None, False, prefix_at=0.)
-    assert not state.prefix and state.input_span == (0, frames - 1)
+        _, short, *_, state = preview.preview_job(job, song, settings, pcm, sr, None, False, prefix_at=0.)
+        _, full, *_, complete = preview.preview_job(job, song, settings, pcm, sr, None, False)
+    assert complete.input_span == (0, frames)
+    prefix = preview._prefix_frames(frames, sr, .85, 0., 2, 1)
+    assert state.prefix and state.input_span == (0, prefix - round(.4 * sr))
+    np.testing.assert_array_equal(short[:len(short)], full[:len(short)])
+
+
+def test_late_seek_renders_only_the_cursor_neighbourhood(tmp_path, monkeypatch):
+    sr = 8000
+    frames = 128 * sr
+    monkeypatch.setattr(render, "_dsp_budget", lambda *_: (2, 512 << 20))
+    assert preview._prefix_frames(frames, sr, .8, 51., 2, 1) == 64 * sr
+    track = gui.Track(tmp_path / "song.wav", duration=128., bpm=120., t0=0.)
+    settings = gui.Settings("even", 1, "4/4", None, 0., speed=.8, fill=False)
+    pcm = np.ones((frames, 2), np.float32) * .1
+    *_, state = preview.preview_job(Job(None), track, settings, pcm, sr, None, False,
+                                    starter_at=51., prefix_at=51.)
+    assert state.starter and not state.prefix
+    assert state.input_span == (round(45.5 * sr), 63 * sr)
+
+
+def test_parallel_tempo_edit_cache_matches_one_worker(tmp_path, monkeypatch):
+    from countin.core import timeline
+
+    sr = 8000
+    song = np.random.default_rng(9).normal(0, .03, (4*sr, 2)).astype("f")
+    parts = {"bass": song * .3, "guitar": song * .5}
+    clock = timeline.Timeline(4., .85, (timeline.Edit(1., 2., .9),))
+    settings = gui.Settings("even", 1, "4/4", None, 0., speed=.85, fill=False)
+
+    def run(workers):
+        monkeypatch.setattr(render, "_dsp_budget", lambda *_: (workers, 384 << 20))
+        return preview._render_to_cache(Job(None), tmp_path / f"{workers}.npy",
+                                        round(clock.length * sr), song, parts, clock, sr, 0., 4., settings)
+
+    base, stems = run(1)
+    parallel, parallel_stems = run(2)
+    np.testing.assert_array_equal(base, parallel)
+    for name in parts:
+        np.testing.assert_array_equal(stems[name], parallel_stems[name])

@@ -1,6 +1,8 @@
 """Beat and downbeat detection with beat_this over the whole song, plus a sub-frame grid fit for the song start."""
 
 from dataclasses import dataclass, field
+import logging
+import threading
 from functools import lru_cache
 
 import numpy as np
@@ -10,6 +12,7 @@ from .render import leading_silence
 
 FPS = 50  # beat_this frame rate, 20 ms per frame
 GRID_BEATS = 16
+LOW_CONFIDENCE = 0.4
 
 
 class RhythmError(ValueError):
@@ -48,6 +51,56 @@ def _model():
     return Audio2Frames(checkpoint_path=str(ckpt), device="cpu")
 
 
+_mps = None
+_warm_lock = threading.Lock()
+_log = logging.getLogger("countin")
+
+
+def warm_beats():
+    """Publish only a working model. First open can still take the CPU path."""
+    import platform
+    if platform.system() != "Darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
+        return
+    global _mps
+    if not _warm_lock.acquire(False):
+        return
+    try:
+        import torch
+        if _mps is not None or not torch.backends.mps.is_available():
+            return
+        from beat_this.inference import Audio2Frames
+        candidate = Audio2Frames(checkpoint_path=str(assets.path("final0.ckpt")), device="mps")
+        with torch.inference_mode():
+            result = candidate(np.zeros(441000, np.float32), 44100)
+            if all(torch.isfinite(y).all().item() for y in result):
+                _mps = candidate
+    except Exception:
+        _log.warning("Beat warm-up unavailable, keeping CPU", exc_info=True)
+    finally:
+        _warm_lock.release()
+
+
+def _logits(mono, sr):
+    global _mps
+    model = _mps
+    if model is not None and _warm_lock.acquire(False):
+        try:
+            import torch
+            with torch.inference_mode():
+                b, d = (y.cpu() for y in model(mono, sr))
+                if not torch.isfinite(b).all() or not torch.isfinite(d).all():
+                    raise ValueError("Invalid beat predictions")
+                _log.info("Beat detection on MPS")
+                return b, d
+        except Exception:
+            _mps = None
+            _log.warning("Beat detection failed on MPS, retrying on CPU", exc_info=True)
+        finally:
+            _warm_lock.release()
+    _log.info("Beat detection on CPU")
+    return _model()(mono, sr)
+
+
 def _refine(times: np.ndarray, logits: np.ndarray) -> np.ndarray:
     """Parabolic interpolation of the logit peak around each detected frame."""
     out = []
@@ -71,7 +124,7 @@ def detect(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
     from beat_this.model.postprocessor import Postprocessor
 
     mono = pcm.mean(axis=1)
-    beat_logits, down_logits = _model()(mono, sr)
+    beat_logits, down_logits = _logits(mono, sr)
     beats, downs = Postprocessor(type="minimal", fps=FPS)(beat_logits, down_logits)
     bl = beat_logits.cpu().numpy()
     return _refine(np.asarray(beats), bl), _refine(np.asarray(downs), down_logits.cpu().numpy()), 1 / (1 + np.exp(-bl))
@@ -94,9 +147,59 @@ def fit_grid(beats: np.ndarray, start: int, n: int = GRID_BEATS) -> tuple[float,
     good = np.abs(resid) < 0.25 * period
     if good.sum() < 3:
         raise RhythmError("beats do not fit a steady grid")
-    slope, phase = np.polyfit(k[good], seg[good], 1)
-    jitter = float(np.std(seg[good] - (phase + k[good] * slope)))
-    return float(slope), float(phase), jitter, float(good.mean())
+    return (*_grid_line(k[good], seg[good]), float(good.mean()))
+
+
+def _grid_line(slots, times):
+    from . import tone
+
+    if hasattr(tone.native, "grid_line"):
+        return tone.native.grid_line(np.ascontiguousarray(slots, dtype=float),
+                                     np.ascontiguousarray(times, dtype=float))
+    slope, phase = np.polyfit(slots, times, 1)
+    return float(slope), float(phase), float(np.std(times - (phase + slots * slope)))
+
+
+def _opening_grid(beats, downs, period):
+    """Fit the first eight pulse slots, then check subsequent bars without refitting.
+
+    A missing hit or a detected eighth can change the number of peaks without
+    changing bar duration. Require a unique grouping and charge extra downbeat
+    labels against agreement, even if they fall on real beats.
+    """
+    from . import tone
+    if hasattr(tone.native, "opening_grid"):
+        return tone.native.opening_grid(np.ascontiguousarray(beats[:max(32, GRID_BEATS)], dtype=float),
+                                        np.ascontiguousarray(downs[:8], dtype=float), period, GRID_BEATS)
+    if len(downs) < 5 or abs(beats[0] - downs[0]) > .1 * period:
+        return None
+    slots = np.arange(8)
+    peaks = beats[:GRID_BEATS]
+    distance = np.abs((peaks[:, None] - peaks[0]) / period - slots)
+    nearest = distance.argmin(axis=0)
+    keep = distance[nearest, slots] < .18
+    if keep.sum() < 7:
+        return None
+    p, phase, jitter = _grid_line(slots[keep], peaks[nearest[keep]])
+    if phase < 0 or abs(p / period - 1) > .05 or abs(phase - downs[0]) > .06 * p:
+        return None
+    # A short fit on its own can look good by chance. Check the pulse beyond
+    # it and reject competing bar phases with equally many repeated labels.
+    follow = (beats[:32] - phase) / p
+    if (np.min(abs(follow[:, None] - np.arange(8, 16)), axis=0) < .12).sum() < 6:
+        return None
+    markers = (downs[1:8] - phase) / p
+    result = None
+    for width in range(2, 9):
+        expected = width * np.arange(1, 5)
+        gaps = abs(markers[:, None] - expected)
+        if np.any(gaps.min(axis=0) > .15):
+            continue
+        if result is not None:
+            return None
+        votes = int(gaps[:, -1].argmin()) + 1
+        result = p, phase, jitter, float(keep.mean()), width, 4 / votes
+    return result
 
 
 def snap_onset(pcm: np.ndarray, sr: int, t: float, radius: float = 0.025, min_rise_db: float = 12.0) -> float | None:
@@ -131,6 +234,53 @@ def snap_onset(pcm: np.ndarray, sr: int, t: float, radius: float = 0.025, min_ri
     thr = 10 ** ((env[j : j + 4].max() + rise[j] / 2) / 20)
     hit = np.flatnonzero(x[s : s + block] > thr)
     return (lo + s + (hit[0] if len(hit) else 0)) / sr
+
+
+def first_attack(pcm, sr, analysis):
+    """Find a sustained rise near beat one. Never discard a pickup or a musical intro."""
+    t = analysis.first_downbeat
+    if analysis.manual or analysis.pickup_start is not None or t < .005:
+        return None
+    ms = max(1, round(sr / 1000))
+    # Inspect at most the first two seconds of silence plus 120 ms of pre-attack sound.
+    if t > 2.12 or t + .04 > len(pcm) / sr:
+        return None
+    start = max(0, round((t - .120) * sr))
+    if start and leading_silence(pcm[:start], sr) < start / sr:
+        return None
+    block = pcm[start:round((t + .040) * sr)]
+    from .zones import _native_pcm
+    from . import tone
+
+    center = round(t * sr) - start
+    if _native_pcm(block):
+        edge = tone.native.attack_edge(block, center, ms)
+        if edge is None:
+            return None
+        offset, silent = edge
+        frame = start + offset
+    else:
+        energy = np.r_[0., np.cumsum(np.mean(block**2, axis=1, dtype=float))]
+        db = 10 * np.log10((energy[4*ms:] - energy[:-4*ms]) / (4*ms) + 1e-12)
+        floor = max(-65., float(np.median(db[:min(18*ms, center//2)])))
+        left, right = max(0, center-25*ms), center+25*ms
+        if np.max(db[left:right]) < max(-46., floor+6):
+            return None
+        # The first rise must persist for nine ms. A pick tick alone is not an entrance.
+        high = db >= floor + 2
+        low_count = np.r_[0, np.cumsum(~high)]
+        steady = low_count[9*ms:] == low_count[:-9*ms]
+        candidates = np.flatnonzero((db[left:right] > floor+3) & steady[left:right])
+        if not len(candidates) or candidates[0] == 0:
+            return None
+        frame = start + left + int(candidates[0]) + 2*ms
+        silent = floor <= -55
+    if silent:
+        # A silent bed crosses an RMS threshold before the actual attack.
+        exact = snap_onset(pcm, sr, frame / sr, radius=.005)
+        if exact is not None:
+            frame = round(exact * sr)
+    return frame / sr if frame > 3*ms else None
 
 
 def beat_period(a: "Analysis", beats_per_bar: int) -> tuple[float, str | None]:
@@ -202,20 +352,43 @@ def analyze(pcm: np.ndarray, sr: int, detection=None) -> Analysis:
 
     counts = [int(np.sum((beats >= a - 0.05) & (beats < b - 0.05))) for a, b in zip(downs[:9], downs[1:9])]
     bpb = int(np.bincount(counts).argmax()) if counts else 0
-    if counts and np.mean(np.array(counts) == bpb) < 0.7:
-        notes.append("bar length varies between downbeats")
-
     # Bar phase: later downbeats should land a whole number of bars after t0.
     agreement, alt = 1.0, None
     later = downs[1:5]
     if bpb and len(later):
         slots = np.round((later - t0) / period).astype(int) % bpb
         agreement = float(np.mean(slots == 0))
-        if agreement < 0.5:
-            alt = t0 + int(np.bincount(slots).argmax()) * period
-            notes.append(f"later downbeats disagree with the first one; candidate {alt:.3f} s")
+
+    uncertain = activation * regularity * agreement < LOW_CONFIDENCE
+    # The tempo editor caps the pulse at 320 BPM. Test half-time only
+    # when the primary detector exceeded that range, never by default.
+    doubled = period < 60 / 320
+    pulse = period * 2 if doubled else period
+    opening = _opening_grid(beats[start:], downs, pulse) if uncertain else None
+    if opening is not None:
+        p, phase, error, support, width, votes = opening
+        local = max(0., 1 - error / .02) * support
+        if local * votes > regularity * agreement:
+            period, t0, regularity, bpb, agreement = p, phase, local, width, votes
+        elif doubled and local > 0 and p >= 60 / 320 and abs(phase - t0) < .05 * p:
+            # A division change need not displace the more precise original anchor.
+            period, bpb, agreement = p, width, votes
+            regularity = min(regularity, local)
+        counts = np.rint(np.diff(downs[:9]) / period).astype(int).tolist()
+    if counts and np.mean(np.array(counts) == bpb) < 0.7:
+        notes.append("bar length varies between downbeats")
+    if agreement < 0.5:
+        alt = t0 + int(np.bincount(slots).argmax()) * period
+        notes.append(f"later downbeats disagree with the first one; candidate {alt:.3f} s")
 
     snapped = snap_onset(pcm, sr, t0)
+    if uncertain and start == 0 and snapped is None and 0 < t0 < 2 and t0 + .08 < len(pcm) / sr:
+        # Don't put the marker in leading silence when both predictions
+        # coincide with a fade-in. Never move it across a pickup.
+        entrance = leading_silence(pcm[:round((t0 + .08) * sr)], sr)
+        if (.010 < entrance - t0 < .075 and abs(entrance - downs[0]) < .010
+                and abs(entrance - beats[0]) < .010):
+            t0 = float(entrance)
     snap_ms = 0.0
     if snapped is not None:
         snap_ms = (snapped - t0) * 1000

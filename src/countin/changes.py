@@ -8,6 +8,54 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.12", "2026-12-19", [
+        ("**Playback.** Start on any count-in beat, switch speed sooner and try 95%. The beat grid follows fills more closely. Trim the intro and the count-in follows the first attack.",
+         "**Воспроизведение.** Начинай с любой доли отсчёта, быстрее меняй скорость и попробуй 95%. Метроном точнее следует за сбивками. При обрезке вступления отсчёт подстраивается под первую атаку."),
+        ("**Editing.** Set one tempo for the song or edit individual sections. Set selection edges with I and O, add fades and collapse cuts. Pauses now default to even clicks. Saved patterns are preserved.",
+         "**Монтаж.** Задай темп для всей песни или отдельных участков. Ставь границы выделения клавишами I и O, добавляй фейды и сворачивай вырезанные участки. По умолчанию в паузах звучат ровные удары. Сохранённые настройки остаются в силе."),
+        ("**Record and reamp.** Choose interface channels, record DI and Wet together or separately, compare takes and loop a DI through your processor. Compare both guitars with Guitar Match.",
+         "**Запись и реампинг.** Выбирай каналы интерфейса, записывай DI и Wet вместе или по отдельности, сравнивай дубли и отправляй DI в процессор по кругу. Сравнить звучание гитар поможет Guitar Match."),
+        ("**Mixer.** Your guitar has its own channel. Move a muted fader to bring a track back. Control playback in the EQ window.",
+         "**Микшер.** У твоей гитары свой канал. Сдвинь ползунок приглушённой дорожки, чтобы включить её с новой громкостью. Управлять воспроизведением можно прямо в окне EQ."),
+        ("**Library.** Separate songs locally in the background and set a cache limit. Count-In checks for ready stems before processing a song again.",
+         "**Библиотека.** Разделяй песни локально в фоне и выбирай размер кэша. Перед повторным разделением программа проверяет, есть ли готовые дорожки."),
+        ("**Save.** Edit file names and folders, sample rate, bit depth or MP3 bitrate in the export window. Fixed MP3 export with embedded artwork.",
+         "**Сохранение.** Меняй имя, папку, частоту дискретизации, разрядность или битрейт MP3 в окне экспорта. Исправили сохранение MP3 с обложками."),
+    ]),
+    ("0.12.12.dev171", "2026-12-18", [
+        ("**Tempo and meter.** Edit the BPM below the tempo track and preview the beat grid. Set one tempo for the entire song without losing meter changes.",
+         "**Темп и размер.** Меняй BPM прямо под темпо-треком и проверяй сетку на волне. Можно задать единый темп на всю песню с сохранением смен размера."),
+        ("**Pauses.** Tap the tempo with Space or type it directly. Choose the number of beats per bar with one click.",
+         "**Паузы.** Настучи темп пробелом или введи число. Количество долей в такте можно выбрать одним нажатием."),
+        ("**Editing.** Set selection edges separately with I and O, add fades and collapse cut regions.",
+         "**Монтаж.** Задавай границы выделения по отдельности клавишами I и O, добавляй фейды и сворачивай вырезанные участки."),
+        ("**Library.** Separate songs locally in the background. Ready tracks are skipped when you resume. Adjust the stem cache limit in Settings.",
+         "**Библиотека.** Разделяй песни локально в фоне. При повторном запуске готовые дорожки пропускаются. Лимит кэша дорожек можно изменить в настройках."),
+        ("**Fixes.** Fixed MP3 export with embedded artwork and a tempo field error when closing an editor quickly.",
+         "**Исправления.** Исправили экспорт MP3 с обложками и ошибку поля BPM при быстром закрытии редактора."),
+    ]),
+    ("0.12.12.dev170", "2026-12-18", [
+        ("**Playback.** Try the new 95% speed button. Count-In prepares audio ahead of playback so you can start during the count-in and switch speeds sooner.",
+         "**Воспроизведение.** Добавили кнопку 95%. Программа готовит звук с опережением, чтобы быстрее запускать песню с любой доли отсчёта и менять скорость."),
+        ("**Tempo and count-in.** Improved beat tracking around fills and tempo changes. Trim the intro to the first attack and the count-in follows the new start.",
+         "**Темп и отсчёт.** Метроном точнее следует за ударными после сбивок и на сменах темпа. Если обрезать вступление до первой атаки, отсчёт подстроится под новое начало."),
+        ("**Save.** Edit the name and choose a folder directly in the export window. Use it once or remember your settings. Choose a sample rate and bit depth or MP3 bitrate.",
+         "**Сохранение.** Меняй имя и папку прямо в окне экспорта. Папку можно выбрать разово или запомнить. Доступны частота дискретизации и разрядность или битрейт MP3."),
+        ("**Mixer and EQ.** Move a muted fader to bring the track back at the new level. Control playback directly in the EQ window.",
+         "**Микшер и EQ.** Сдвинь ползунок приглушённой дорожки, чтобы включить её с новой громкостью. В окне эквалайзера появились кнопки управления воспроизведением."),
+        ("**Reamp.** Compare both guitars on separate tracks, spread them across the stereo field and open Guitar Match when you need it.",
+         "**Реампинг.** Сравнивай гитары на отдельных дорожках, разведи их по панораме и открывай Guitar Match, когда нужно подобрать звук."),
+    ]),
+    ("0.12.12.dev169", "2026-12-17", [
+        ("**Record.** Capture dry (DI) and processed (Wet) guitar together or use either input alone. Listen back to Wet by default, compare takes and trim silence. The backing and click stay out of the recording.",
+         "**Запись.** Записывай чистую (DI) и обработанную (Wet) гитару вместе или по отдельности. Если есть Wet, он звучит первым при прослушивании. Можно сравнить дубли и обрезать тишину. Микс и клик в запись не попадут."),
+        ("**Reamp.** Loop a take through your processor and compare it with the original guitar. Switching between DI and Wet keeps your place.",
+         "**Реампинг.** Зацикли дубль, пропусти его через процессор и сравни с оригинальной гитарой. Переключение DI и Wet сохраняет позицию."),
+        ("**Mixer.** Your guitar has its own channel. Adjust track or mix EQ, listen to an isolated frequency band and save presets.",
+         "**Микшер.** У твоей гитары появился отдельный канал. Настрой эквалайзер дорожки или всего микса, прослушай отдельную полосу и сохрани пресет."),
+        ("**Audio devices.** Choose input and output channels. When your interface is disconnected, playback can use the system output without changing recording settings.",
+         "**Аудиоустройства.** Выбери каналы входа и выхода. При отключении интерфейса песня играет через системный выход, а настройки записи сохраняются."),
+    ]),
     ("0.12.11", "2026-12-15", [
         ("**Waveform tips.** The tip on the left now adapts to the available space as you resize the window or when the text changes.",
          "**Подсказки на волне.** Карточка слева подстраивается под длину текста и высоту волны. Если места совсем мало, наведи курсор на индикатор обработки."),
@@ -345,4 +393,8 @@ def rich(text: str) -> str:
 
 def since(seen: str, current: str) -> list:
     """Releases newer than `seen`, up to `current`."""
-    return [r for r in RELEASES if version_key(seen) < version_key(r[0]) <= version_key(current)]
+    def key(version):
+        dev = re.search(r"\.dev(\d+)", version)
+        return (*version_key(version), int(dev[1]) if dev else float("inf"))
+    return [r for r in RELEASES if key(seen) < key(r[0]) <= key(current)
+            and (".dev" in current or ".dev" not in r[0])]

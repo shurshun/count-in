@@ -27,28 +27,28 @@ from PySide6.QtWidgets import (
 )
 
 from .export import (
-    export_audio, export_job, export_zones, find_zones, multitrack_dir, save_job, source_revision,
+    backing_levels, export_audio, export_job, export_zones, find_zones, multitrack_dir, save_job, source_revision,
     target_path,
 )
 from .jobs import AudioWork, Cancelled, Job
 from .loop_audio import (
     audible_edits, clicks_for, count_clicks, count_pattern, edit_clock, edited_clicks,
-    edited_downbeat, pause_count, song_clicks_for, song_grid_beats,
+    edited_count, edited_downbeat, entry_beat, pause_count, song_clicks_for, song_grid_beats,
 )
 from .player import Player, stereo_peak
 from .preview import (
     PREVIEW_AFTER, PREVIEW_FROM, PreviewState, STARTER_CACHE_LIMIT, STARTER_SECONDS, _thin_lead,
-    cache_playback_job, prepare_lead_job, preview_job, render_live_clicks, stretch_preview,
+    cache_playback_job, full_render_seconds, prepare_lead_job, preview_job, render_live_clicks, stretch_preview,
     tap_audio_job,
 )
 from .separation import (
-    PARTS, _covers, _stems, pref_bool,
-    separate_job,
+    CLOUD_KEY, CLOUD_OVERLAP, PARTS, _covers, _stems, cloud_key, cloud_on, cloud_overlap, pref_bool,
+    separate_job, backing_mix,
 )
 from .session import (
     COUNT_VOICE_DEFAULT, GuitarProImport, METRONOME_VOICE_DEFAULT, Settings, Track, preview_settings,
 )
-from .theme import GREEN, MINT, ORANGE, accent_color, contrast, is_dark, luminance, on_accent, window_color
+from .theme import GREEN, MINT, ORANGE, ChoiceDelegate, accent_color, contrast, is_dark, luminance, on_accent, window_color
 from .waveform import Overview, PlayheadLayer, Wave, peaks_per_ms
 from . import changes, i18n, update
 from .diagnostics import metrics
@@ -58,11 +58,12 @@ from .help import HELP, TIPS
 from .tempo_lane import TempoLane
 from . import library, practice_view, studio
 from .core import practice
+from . import audio_devices
 from .core.stems import balanced
 from .core import analyze as an
 from .core import io
 from .core import render as rd
-from .core import guitar_pro, songs, tempo, timeline
+from .core import guitar_pro, songs, tempo, timeline, tone
 from .core import zones as zn
 from .core import assets
 from .core.io import resource
@@ -71,6 +72,7 @@ log = logging.getLogger("countin")
 
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}
 SPECULATIVE_DELAY_MS = 1200
+SPEED_PRESETS = (75, 85, 90, 95, 100)
 MUTE = -41  # level slider bottom means "remove"
 # Parts the backing-track card can turn down: (stem name in the model, label, icon, mute tooltip)
 # Why each job runs, shown under its progress title
@@ -95,7 +97,7 @@ PHRASES = (
     "Каждая нейросеть мечтает стать барабанщиком",
     "Темп держим, даже когда очень хочется ускориться",
 )
-FORMAT_NAMES = {None: "Как у исходника", "mp3": "MP3 320 kbps", "flac": "FLAC", "alac": "ALAC (.m4a)", "wav": "WAV"}
+FORMAT_NAMES = {None: "Как у исходника", "mp3": "MP3", "flac": "FLAC", "alac": "ALAC", "wav": "WAV"}
 
 # What the centred progress card says under its title
 BUSY_WHY = {
@@ -108,6 +110,26 @@ STYLE = """
 QMainWindow, QStackedWidget > QWidget, #header { background: @WINDOW@; }
 QStatusBar { background: @SIDEBAR@; border-top: 1px solid @BORDER@; }
 QStatusBar QLabel { padding: 0 8px; }
+/* Use the list delegate on macOS too. The native menu delegate ignores the popup text color. */
+QComboBox { combobox-popup:0; background:@CARD@; color:@INK@; border:1px solid @BORDER@;
+            border-radius:7px; padding:3px 30px 3px 9px; }
+QComboBox:disabled {color:@FIELD@;}
+QComboBox QAbstractItemView {background:@CARD@; color:@INK@; border:1px solid @BORDER@;
+    outline:0; padding:3px; selection-background-color:@CHOICE@; selection-color:@CHOICE_INK@;}
+QComboBox QAbstractItemView::item {padding:5px 9px; border-radius:5px;}
+QComboBox QAbstractItemView::item:disabled {color:@FIELD@;}
+QComboBox QAbstractItemView::item:hover {background:@HOVER@;}
+QComboBox QAbstractItemView::item:selected {background:@CHOICE@; color:@CHOICE_INK@;}
+QComboBox QAbstractItemView QScrollBar:vertical {background:@CARD@; width:10px; margin:0;}
+QComboBox QAbstractItemView QScrollBar::handle:vertical {background:@FIELD@; border-radius:4px; min-height:20px;}
+QComboBox QAbstractItemView QScrollBar::add-line:vertical,
+QComboBox QAbstractItemView QScrollBar::sub-line:vertical {height:0;}
+QComboBox QAbstractItemView QScrollBar::add-page:vertical,
+QComboBox QAbstractItemView QScrollBar::sub-page:vertical {background:transparent;}
+QComboBox:hover:enabled, QComboBox:focus { border-color:@LINK@; }
+QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:center right;
+                      width:30px; border:none; background:transparent; }
+QComboBox::down-arrow { image:url("@CHEVRON@"); width:12px; height:8px; }
 QPushButton#update { background: #0a84ff; color: white; border: none; border-radius: 10px; font-weight: 700;
                      min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; padding: 0; }
 QPushButton#update:hover { background: #409cff; }
@@ -142,8 +164,18 @@ QPushButton#saveMode:focus { border:1px solid @ACCENT@; padding:5px 9px; }
 QFrame#songKey { background:rgba(164,215,241,.11); border-radius:12px; }
 #optionTitle { font-weight: 600; font-size: 16px; }
 #optionNote { font-size: 13px; color: @FIELD@; }
-QFrame#target { background: rgba(127,127,127,0.11); border-radius: 9px; }
-#targetName { font-weight: 600; }
+QDialog#exportDialog { background: @CARD@; }
+#exportDialog QLabel, #exportDialog QRadioButton, #exportDialog QCheckBox, #exportDialog QPushButton { color:@INK@; }
+#exportDialog QLabel:disabled, #exportDialog QCheckBox:disabled, #exportDialog QLabel#field,
+#exportDialog QLabel#optionNote { color:@FIELD@; }
+#exportDialog QPushButton[seg]:checked, #exportDialog QPushButton#primary { color:@ACCENT_TEXT@; }
+#exportDialog QPushButton#saveMode[editingFolder="true"] { background:transparent; border:none; }
+#exportDialog QScrollArea, #exportDialog QWidget#exportPanel { background: transparent; }
+#exportDialog QFrame#saveRail { background: @SIDEBAR@; }
+#exportDialog QLineEdit#targetName { background: @WINDOW@; color:@INK@; border:1px solid @BORDER@;
+                                   border-radius:7px; font-size:14px; padding:7px 10px; }
+#exportDialog QLineEdit#targetName:focus { border-color:@LINK@; }
+#exportDialog QLabel#nameWarning { color:@WARN@; font-size:13px; }
 #field { color: @FIELD@; }
 QPushButton[seg] { border: 1px solid rgba(127,127,127,0.35); background: rgba(127,127,127,0.06);
                    padding: 3px 11px; min-height: 18px; border-radius: 0; }
@@ -151,9 +183,9 @@ QPushButton[seg="first"] { border-top-left-radius: 6px; border-bottom-left-radiu
 QPushButton[seg="last"] { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
 QPushButton[seg]:checked { background: @ACCENT@; color: @ACCENT_TEXT@; border-color: @ACCENT@; }
 QPushButton#primary { background: @ACCENT@; color: @ACCENT_TEXT@; border: none;
-                      border-radius: 9px; padding: 8px 26px; font-size: 15px; font-weight: 600; min-height: 22px; }
+                      border-radius: 9px; padding: 7px 20px; font-size: 14px; font-weight: 600; min-height: 22px; }
 QPushButton#primary:disabled { background: rgba(127,127,127,0.25); }
-QPushButton#tool { border: 1px solid @BORDER@; border-radius: 9px; padding: 8px 18px; font-size: 15px;
+QPushButton#tool { border: 1px solid @BORDER@; border-radius: 9px; padding: 6px 14px; font-size: 14px; font-weight:600;
                    background: @CARD@; min-height: 22px; }
 QFrame#editTools { background:@CARD@; border:1px solid @BORDER@; border-radius:11px; }
 QFrame#editGroup { background:rgba(64,133,245,.13); border-radius:19px; }
@@ -193,7 +225,9 @@ QFrame#console QPushButton[seg]:!checked { background:transparent; }
 QFrame#console QPushButton[seg]:!checked:enabled:hover { background:rgba(127,127,127,.14); }
 QFrame#console QPushButton#solo { border:1px solid @BORDER@; border-radius:14px; padding:0; }
 QFrame#console QPushButton#solo:checked { background:@ACCENT@; color:@ACCENT_TEXT@; }
-QPushButton#tool:disabled { color: gray; }
+QPushButton#tool:hover { border-color:@ACCENT@; }
+QPushButton#tool:pressed { background:rgba(128,145,166,65); }
+QPushButton#tool:disabled { color: @FIELD@; }
 QPushButton#headBtn { border: 1px solid @BORDER@; border-radius: 9px; background: rgba(127,127,127,0.10);
                       font-size: 14px; font-weight: 600; min-height: 28px; padding: 0 12px; }
 QPushButton#headBtn:hover { background: rgba(127,127,127,0.22); }
@@ -382,8 +416,6 @@ def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, se
     search levels' parts, which may differ from what plays; with fit set the threshold first gets fitted to that
     mix (zones.auto_threshold). Runs off the UI thread: on a six-minute song this is about 0.4 s.
     Returns the waveform, pause results and quiet channels for the current sequence."""
-    from .core import stems
-
     memo = {} if memo is None else memo
     if st is not None and memo.get("analyzed_stems") is not st:
         memo["quiet"] = quiet_stems(st, sr)
@@ -394,7 +426,7 @@ def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, se
         job.check_cancel()
         if not st or not (gains or balance):
             return pcm[span]
-        return stems.attenuate(pcm[span], {n: v[span] for n, v in st.items()}, gains, balance)
+        return backing_mix(pcm[span], {n: v[span] for n, v in st.items()}, gains, balance)
 
     if old_wave is not None and old_wave[0] is st and old_wave[1] == wave_key:
         env = old_wave[2]
@@ -414,7 +446,7 @@ def mix_job(job: "Job", seq: int, pcm: np.ndarray, sr: int, st, levels: dict, se
         if old is not None and old[0] is st and old[1] is bars and old[2] == key:
             heads, tails = old[3]
         else:
-            heads, tails = zn.pause_levels(pcm, sr, bars, ref, mix=lambda span: mixed(span, sl))
+            heads, tails = backing_levels(pcm, sr, bars, ref, st, sl, job.check_cancel)
             memo["pauses"] = (st, bars, key, (heads, tails))
         fitted = zn.threshold_from_levels(heads) if fit else None
         if fitted is not None:
@@ -511,7 +543,7 @@ def preload_song(job, path):
     if not 0 < info.duration * info.sr * info.channels * 4 <= 96 * 1024**2:
         return None
     key, keys = stemcache.source_keys(path, job.check_cancel)
-    audio, info = io.decode(path, check_cancel=job.check_cancel)
+    audio, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True)
     if revision == source_revision(path):
         return path, revision, key, keys, audio, info
 
@@ -526,23 +558,26 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         from .core import stemcache
 
         if preload and preload[:2] == (track.path, before):
-            key, stem_cache_key, pcm, info = preload[2:]
+            key, stem_keys, pcm, info = preload[2:]
             metrics.record("setlist-hit")
         else:
-            key, stem_cache_key = stemcache.source_keys(track.path, job.check_cancel)
-            pcm, info = io.decode(track.path, check_cancel=job.check_cancel)
+            key, stem_keys = stemcache.source_keys(track.path, job.check_cancel)
+            pcm, info = io.decode(track.path, check_cancel=job.check_cancel, stereo_mix=True)
         track.info = info
         sr = info.sr
         track.duration = len(pcm) / sr
         if before != source_revision(track.path):
             raise ValueError(_("Исходный файл изменился при открытии. Откройте песню заново."))
-        track.source_revision, track.key, track.stem_cache_key = before, key, stem_cache_key
+        track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
         job.signals.decoded.emit((track, pcm, sr))
         _card, art = library.read_card(track, before, key, job.check_cancel)
         if art is not None:
             job.signals.artwork.emit(track, art)
-        cached = songs.load_analysis(track.key, sr, len(pcm)) if track.key else None
+        analysis_key = track.key
+        if analysis_key and info.source_channels:
+            analysis_key += "-stereo"
+        cached = songs.load_analysis(analysis_key, sr, len(pcm)) if analysis_key else None
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
             track.analysis, track.tonal = cached
@@ -558,14 +593,19 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
             track.tonal = an.detect_key(pcm, sr)
             if track.key:
                 try:
-                    songs.save_analysis(track.key, sr, len(pcm), track.analysis, track.tonal)
+                    songs.save_analysis(analysis_key, sr, len(pcm), track.analysis, track.tonal)
                 except (OSError, TypeError, ValueError):
                     log.warning("analysis cache not saved", exc_info=True)
         job.check_cancel()
         track.bars = zn.bars_from(track.analysis.beats, track.analysis.downbeats, track.duration)
         track.ref_db = zn.level_db(pcm)
-        track.proposed = tempo.propose(track.analysis.beats, track.analysis.downbeats, track.duration,
-                                       track.analysis.first_downbeat, default_meter)
+
+        a = track.analysis
+        track.legacy_proposed = tempo.candidates(a.beats, a.downbeats, track.duration, a.first_downbeat, default_meter)
+        track.proposed, track.proposed_bars = songs.proposed_grid(
+            track.key, a, sr, len(pcm), default_meter, stemcache.DrumReader(stem_keys, sr, len(pcm), job.check_cancel),
+            track.legacy_proposed)
+        job.check_cancel()
         block = max(1, sr // 100)
         chunks = pcm[:len(pcm) // block * block].reshape(-1, block, pcm.shape[1])
         power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
@@ -583,7 +623,7 @@ def warm_models():
     """Starts the separation process and loads its models there, so the first separation does not wait for
     them; on a Mac's first run it also builds the Core ML model. They stay loaded for the life of the app.
     PortAudio loads here too, so the first Play does not wait about 0.3 s for it."""
-    threading.Thread(target=lambda: __import__("sounddevice"), name="portaudio", daemon=True).start()
+    threading.Thread(target=audio_devices.driver, name="portaudio", daemon=True).start()
     try:
         from .core import worker
 
@@ -595,7 +635,8 @@ def warm_models():
 
 def zones_job(job: Job, t: Track, s: Settings, pcm: np.ndarray, sr: int, cached):
     """Separates the whole song when needed and finds the pauses. Returns (track, zones, key, (0, stems))."""
-    st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, sr, _("{name}: поиск пауз", name=t.path.name))
+    st = cached[1] if _covers(cached, 0, len(pcm)) else _stems(job, pcm, sr, _("{name}: поиск пауз", name=t.path.name),
+                                                           song=t.path, info=t.info, stem_keys=t.stem_keys)[0]
     job.report(_("Поиск пауз"))
     return t, find_zones(t, pcm, sr, st, s), zones_key(s), (0, st)
 
@@ -789,6 +830,11 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
         tri(9, 1.5)
     elif kind == "play":
         tri(15.5, 5)
+    elif kind == "pause":
+        for x in (4, 10.5):
+            p.drawRoundedRect(QRectF(x, 3, 3.5, 12), 1, 1)
+    elif kind == "record":
+        p.drawEllipse(QRectF(3, 3, 12, 12))
     elif kind == "left":
         tri(4.5, 13)
     elif kind == "right":
@@ -801,6 +847,9 @@ def glyph(kind: str, color: QColor, size: int = 18) -> QIcon:
         lines((4, 9, 14, 9))
     elif kind == "close":
         lines((5, 5, 13, 13), (13, 5, 5, 13))
+    elif kind == "trash":
+        lines((2.5, 4.5, 15.5, 4.5), (7, 2, 11, 2), (4, 5, 5, 16),
+              (14, 5, 13, 16), (5, 16, 13, 16), (7.5, 8, 7.5, 12), (10.5, 8, 10.5, 12))
     elif kind == "clock":
         p.setBrush(Qt.NoBrush)
         lines((9, 5, 9, 9), (9, 9, 12, 10.5))
@@ -1109,6 +1158,16 @@ def card(title: str, *buttons: QWidget) -> tuple[QFrame, QGridLayout]:
     return f, g
 
 
+class MixButton(QPushButton):
+    shifted = Signal()
+
+    def nextCheckState(self):
+        if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+            self.shifted.emit()
+        else:
+            super().nextCheckState()
+
+
 class MuteButton(QPushButton):
     """Mute the channel and restore its last gain when unmuted."""
 
@@ -1288,7 +1347,17 @@ OUT_DIR, OUT_GROUP = "output/dir", "output/group"
 OUT_REVEAL = "output/reveal"
 FILL_KEY = "fill/enabled"
 UPDATE_CHANNEL_KEY = "updates/channel"
-FILL_BUILD_KEY = "fill/buildup"
+FILL_BUILD_KEY = "defaults/pause_buildup"  # old fill/buildup also stored incidental UI state
+
+
+def default_pause_build():
+    st = QSettings()
+    if st.contains(FILL_BUILD_KEY):
+        return pref_bool(FILL_BUILD_KEY, False)
+    # Only Save as default wrote defaults/style together with the legacy flag.
+    return st.contains("defaults/style") and pref_bool("fill/buildup", False)
+
+
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
 SCALE_KEY = "editor/scale"
@@ -1659,7 +1728,7 @@ class TapDialog(QDialog):
 
     def _check(self):
         """Two beats without a tap: the tapping is over, the click takes over at the tapped tempo."""
-        if self.player.done:
+        if self.player.finished:
             self.timer.stop()
         elif self.valid and not self.clicking and self._now() - self.taps[-1] > 2 * 60.0 / (self.bpm * self.speed):
             self.clicking = True
@@ -1671,33 +1740,190 @@ class TapDialog(QDialog):
         super().done(r)
 
 
-class ZoneDialog(QDialog):
-    """Tempo and beats per bar of one pause; reset goes back to the detected bars."""
+class TempoSpin(QDoubleSpinBox):
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if event.reason() == Qt.MouseFocusReason:
+            # The line edit places the cursor after the spin box receives focus.
+            QTimer.singleShot(0, self, self.selectAll)
 
-    def __init__(self, parent, start: float, end: float, bpm: float, beats: int, count_in: bool = False):
+
+class PauseWave(QWidget):
+    """Show the section or pause grid over the original audio."""
+    def __init__(self, env, start, end):
+        super().__init__(objectName="well")
+        self.env = env[round(start*1000):round(end*1000)] if env is not None else None
+        self.start, self.end = start, end
+        self.marks = []
+        self.setFixedHeight(82)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        dark = is_dark(QApplication.instance())
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#121e2c" if dark else "#eaf1f9"))
+        p.drawRoundedRect(self.rect(), 9, 9)
+        w = self.width() - 24
+        if w <= 0 or self.end <= self.start:
+            return
+        p.setPen(QColor("#6589a7" if dark else "#87a9c7"))
+        p.drawLine(12, 41, 12+w, 41)
+        if self.env is not None and len(self.env):
+            idx = np.arange(w) * len(self.env) // w
+            peaks = np.maximum.reduceat(self.env, idx)
+            p.drawLines([QLineF(12+x, 41-h, 12+x, 41+h) for x, h in enumerate(32*peaks)])
+        accent = accent_color(QApplication.instance())
+        marks = self.marks
+        if len(marks) * 7 > w:
+            marks = [(sec, first) for sec, first in marks if first]
+            marks = marks[::max(1, math.ceil(len(marks) * 7 / w))]
+        for sec, first in marks:
+            x = 12 + w * (sec - self.start) / (self.end - self.start)
+            h = 31 if first else 18
+            p.setPen(QPen(ORANGE if first else accent, 3 if first else 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QLineF(x, 41-h, x, 41+h))
+
+
+class ZoneDialog(QDialog):
+    def __init__(self, parent, start, end, bpm, beats, count_in=False, *, zone=None):
         super().__init__(parent)
         self.setWindowTitle(_("Пауза {a}–{b}", a=fmt_short(start), b=fmt_short(end)))
+        studio.decorate(self, 594, reusable=True)
         self.removed = self.reset = False
-        g = QGridLayout(self)
-        self.bpm = QDoubleSpinBox(minimum=30, maximum=320, decimals=1, value=bpm, suffix=" BPM")
-        self.beats = QSpinBox(minimum=1, maximum=12, value=beats)
-        g.addWidget(QLabel(_("Темп"), objectName="field"), 0, 0)
-        g.addWidget(self.bpm, 0, 1)
-        g.addWidget(QLabel(_("Долей в такте"), objectName="field"), 1, 0)
-        g.addWidget(self.beats, 1, 1)
-        self.count_in = QCheckBox(_("Отсчёт перед вступлением"), checked=count_in)
+        self.taps = []
+        self.original = bpm, beats
+        self.zone = zone
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 15, 18, 15)
+        v.setSpacing(13)
+        studio.row(v, QLabel(fmt_short(start)), None, QLabel(fmt_short(end-start), objectName="secondary"),
+                   None, QLabel(fmt_short(end)))
+        self.preview = PauseWave(getattr(getattr(parent, "wave", None), "env", None), start, end)
+        v.addWidget(self.preview)
+        self.bpm = TempoSpin(minimum=30, maximum=320, decimals=1, value=bpm, keyboardTracking=False,
+                             alignment=Qt.AlignCenter, accessibleName=_("Темп"))
+        self.bpm.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.bpm.setFixedSize(135, 48)
+        self.bpm.setStyleSheet("QDoubleSpinBox {font-size:30px; font-weight:600; border:0; "
+                               "border-radius:9px; padding:0; background:rgba(118,145,176,30)}")
+        self.half = QPushButton("÷2", clicked=lambda: self._scale(.5), toolTip=_("Уменьшить темп вдвое"))
+        self.double = QPushButton("×2", clicked=lambda: self._scale(2), toolTip=_("Удвоить темп"))
+        self.tap = QPushButton(_("Темп на слух"), clicked=self._tap, toolTip=_("Настучать темп пробелом"))
+        self.tap.setMinimumWidth(148)
+        self.tap.setStyleSheet("QPushButton {background:rgba(40,148,245,50)}"
+                               "QPushButton:pressed {background:rgba(40,148,245,110)}")
+        studio.row(v, self.half, self.bpm, QLabel("BPM", objectName="secondary"), self.double, None, self.tap)
+        self.pulse = QLabel(objectName="reading")
+        studio.row(v, QLabel(_("Долей в такте")), None, self.pulse)
+        self.beats = QButtonGroup(self)
+        self.more = QComboBox(accessibleName=_("Долей в такте"))
+        self.more.setMinimumHeight(36)
+        self.more.addItem(_("Ещё"), None)
+        for n in (1, 9, 10, 11, 12):
+            self.more.addItem(str(n), n)
+        choices = QHBoxLayout()
+        choices.setSpacing(6)
+        for n in range(2, 9):
+            btn = QPushButton(str(n), checkable=True)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self.beats.addButton(btn, n)
+            choices.addWidget(btn)
+        choices.addWidget(self.more)
+        v.addLayout(choices)
+        self.beats.idClicked.connect(self._meter)
+        self.more.activated.connect(lambda i: self._meter(self.more.itemData(i) or self.meter))
+        self.count_label = QLabel(_("Отсчёт перед вступлением"), wordWrap=True)
+        self.count_in = Switch(self.count_label.text(), count_in)
+        self.count_label.setBuddy(self.count_in)
         self.count_in.setToolTip(_("Конец паузы займёт отсчёт в темпе и размере следующего фрагмента."))
-        g.addWidget(self.count_in, 2, 0, 1, 2)
-        h = QHBoxLayout()
-        for text, slot in ((_("Убрать паузу"), self._remove), (_("Как в песне"), self._reset)):
-            b = QPushButton(text, objectName="tool", clicked=slot)
-            if slot == self._reset:
-                b.setToolTip(_("Убрать ручной темп и размер, чтобы пауза снова шла по долям песни"))
-            h.addWidget(b)
-        h.addStretch()
-        ok = QPushButton(_("Готово"), objectName="primary", clicked=self.accept, default=True)
-        add_buttons(h, self, ok)
-        g.addLayout(h, 3, 0, 1, 2)
+        studio.row(v, self.count_label, self.count_in).setStretch(0, 1)
+        remove = QPushButton(_("Убрать паузу"), clicked=self._remove)
+        remove.setStyleSheet("QPushButton {color:%s}" % ("#ff949c" if is_dark(QApplication.instance()) else "#ad2339"))
+        reset = QPushButton(_("Как в песне"), clicked=self._reset)
+        reset.setToolTip(_("Убрать ручной темп и размер, чтобы пауза снова шла по долям песни"))
+        ok = QPushButton(_("Готово"), objectName="go", default=True, clicked=self.accept)
+        studio.row(v, studio.close_button(self), remove, None, reset, ok)
+        self._meter(beats)
+        self.bpm.valueChanged.connect(self._refresh)
+        self.bpm.lineEdit().textEdited.connect(self._typing)
+        for control in self.findChildren(QWidget):
+            control.installEventFilter(self)
+            if isinstance(control, QPushButton):
+                control.setAutoDefault(False)
+                control.setProperty("dialogAction", True)
+        ok.setDefault(True)
+        self.bpm.setFocus()
+        self.bpm.selectAll()
+
+    def _typing(self, text):
+        self.taps.clear()
+        value, valid = self.bpm.locale().toDouble(text)
+        if valid and 30 <= value <= 320:
+            self._refresh(value)
+
+    def _meter(self, n):
+        self.meter = n
+        btn = self.beats.button(n)
+        if btn:
+            btn.setChecked(True)
+            self.more.setCurrentIndex(0)
+        else:
+            self.beats.setExclusive(False)
+            if self.beats.checkedButton():
+                self.beats.checkedButton().setChecked(False)
+            self.beats.setExclusive(True)
+            self.more.setCurrentIndex(self.more.findData(n))
+        self._refresh()
+
+    def _refresh(self, value=None):
+        value = self.bpm.value() if value is None else value
+        self.half.setEnabled(value >= 60)
+        self.double.setEnabled(value <= 160)
+        self.pulse.setText(" ".join(["<span style='color:#eb9418'>▮</span>"] + ["•"]*(self.meter-1)))
+        wave = self.preview
+        if self.zone is not None:
+            z = replace(self.zone)
+            if abs(value - self.original[0]) > .05:
+                z.bpm = value
+            if self.meter != self.original[1]:
+                z.beats = self.meter
+            wave.marks = [(t, i == 0 and bar.accent) for bar in zn.zone_bars(self.parent().current.bars, z)
+                          for i, t in enumerate(bar.beats)]
+        else:
+            wave.marks = [(t, i % self.meter == 0) for i, t in enumerate(np.arange(wave.start, wave.end, 60/value))]
+        wave.update()
+
+    def _scale(self, factor):
+        self.taps.clear()
+        self.bpm.setValue(self.bpm.value()*factor)
+
+    def _tap(self):
+        now = time.monotonic()
+        if self.taps and now - self.taps[-1] > 2.5:
+            self.taps.clear()
+        self.taps = (self.taps + [now])[-12:]
+        value = tempo.tapped_bpm(self.taps, 1.)
+        if value is not None:
+            self.bpm.setValue(value)
+        self.tap.setText(_("Темп на слух") + f" · {len(self.taps)}")
+        QTimer.singleShot(2600, self, self._tap_idle)
+
+    def _tap_idle(self):
+        if not self.taps or time.monotonic() - self.taps[-1] >= 2.5:
+            self.tap.setText(_("Темп на слух"))
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and e.key() == Qt.Key_Space:
+            if e.type() == QEvent.KeyPress and not e.isAutoRepeat():
+                self._tap()
+            e.accept()
+            return True
+        return super().eventFilter(obj, e)
+
+    def accept(self):
+        self.bpm.interpretText()
+        super().accept()
 
     def _remove(self):
         self.removed = True
@@ -1713,6 +1939,20 @@ EXPORT_MODE, EXPORT_PARTS, EXPORT_CLICK, EXPORT_TEMPO, EXPORT_FORMAT = (
 EXPORT_SPLIT, EXPORT_CLICKWAV, EXPORT_NORM = "export/split", "export/clickwav", "export/normalize"
 
 
+EXPORT_RATE = "export/rate"
+EXPORT_BITS = "export/bits"
+EXPORT_KBPS = "export/kbps"
+EXPORT_LIMIT = "export/limit_click"
+
+
+def export_value(key, choices, default):
+    try:
+        value = int(QSettings().value(key, default))
+    except (ValueError, TypeError):
+        return default
+    return value if value in choices else default
+
+
 def export_format() -> str | None:
     """The backing-track format chosen in the save dialog; None follows the source. A format saved with the
     defaults by an older version still counts until the dialog saves its own."""
@@ -1724,11 +1964,22 @@ def export_format() -> str | None:
 class ExportDialog(QDialog):
     """Choose an audio mix or a DAW folder. Persist preferences only on acceptance."""
 
-    def __init__(self, parent, target):
+    def __init__(self, parent, target, *, has_eq=False, source=None):
         super().__init__(parent)
         self.setWindowTitle(_("Сохранить"))
         self.target = target
+        self.source = source
+        self.setObjectName("exportDialog")
+        self.setSizeGripEnabled(True)
+        self.setStyleSheet("""
+            #exportDialog QLabel#optionTitle { font-size: 19px; }
+            #exportDialog QCheckBox, #exportDialog QComboBox, #exportDialog QLabel { font-size: 14px; }
+            #exportDialog QPushButton[seg] { min-height: 28px; padding: 3px 7px; border-radius: 7px; }
+            #exportDialog QComboBox { min-height: 30px; }
+            #exportDialog QScrollArea { border: none; }
+        """)
         self.modes = QButtonGroup(self)
+        ink = QColor("#eff5fc" if is_dark(QApplication.instance()) else "#192637")
         rail = QFrame(objectName="saveRail")
         sidebar = QVBoxLayout(rail)
         sidebar.setContentsMargins(7, 9, 7, 9)
@@ -1737,36 +1988,53 @@ class ExportDialog(QDialog):
                                            ("tracks", _("Мультитрек")))):
             b = QPushButton(title, objectName="saveMode", checkable=True, autoDefault=False)
             b.setCursor(Qt.PointingHandCursor)
-            b.setIcon(QIcon(part_icon(kind, self.palette().text().color(), 18)))
+            b.setIcon(QIcon(part_icon(kind, ink, 18)))
             b.setIconSize(QSize(18, 18))
             self.modes.addButton(b, i)
             sidebar.addWidget(b)
         sidebar.addStretch()
+        sidebar.addWidget(QFrame(objectName="hline"))
+        self.folder_settings = QPushButton(_("Сохранение"), objectName="saveMode", autoDefault=False,
+                                           checkable=True, clicked=self._show_folder)
+        self.folder_settings.setIcon(QIcon(part_icon("save", ink, 18)))
+        sidebar.addWidget(self.folder_settings)
         self.modes.idClicked.connect(self._pick)
         self.heading = QLabel(objectName="optionTitle")
-        self.pages = QStackedWidget()
-        backing = QWidget()
-        fmt = QVBoxLayout(backing)
+        self.backing = QWidget()
+        fmt = QVBoxLayout(self.backing)
         fmt.setContentsMargins(0, 0, 0, 0)
         fmt.setSpacing(10)
         self.fmt = Segmented([(_(name), key) for key, name in FORMAT_NAMES.items()], export_format(), stretch=True)
+        self.fmt.layout().setSpacing(6)
         self.fmt.changed.connect(self._update)
         for b in self.fmt.group.buttons():
             b.setAutoDefault(False)
         fmt.addWidget(QLabel(_("Формат"), objectName="field"))
         fmt.addWidget(self.fmt)
+        self.limit_click = Switch(_("Ослаблять клик при перегрузе"), pref_bool(EXPORT_LIMIT, True))
+        self.limit_click.setToolTip(_("Уменьшает громкость только тех ударов, которые перегружают микс. Максимум 12 дБ."))
+        self.quality = QComboBox()
+        self.quality_label = QLabel(objectName="field")
+        self.rate = QComboBox(accessibleName=_("Частота дискретизации"))
+        self.quality_label.setBuddy(self.quality)
+        self.bits = export_value(EXPORT_BITS, (16, 24), 0)
+        self.kbps = export_value(EXPORT_KBPS, io.BITRATES, 320)
+        self.lossless_rate = export_value(EXPORT_RATE, io.RATES, 0)
+        self.mp3_rate = export_value("export/mp3_rate", io.MP3_RATES, 0)
+        self.mp3 = None
+        self.rate.currentIndexChanged.connect(self._quality_changed)
+        self.quality.currentIndexChanged.connect(self._quality_changed)
         self.routing = QLabel(_("L   Клик в наушники      ·      R   Музыка в зал (моно)"), objectName="optionNote")
         fmt.addWidget(self.routing)
-        self.norm = QCheckBox(_("Ровная громкость −14 LUFS, как в стримингах"), checked=pref_bool(EXPORT_NORM, False))
+        self.norm = Switch(_("Ровная громкость −14 LUFS, как в стримингах"), pref_bool(EXPORT_NORM, False))
         self.norm.setToolTip(_("Бэктреки из разных альбомов звучат одинаково громко. Пики не поднимаются выше −1 дБ, "
                                "поэтому динамичная песня может остаться чуть тише."))
-        fmt.addWidget(self.norm)
 
         self.boxes = {
-            EXPORT_PARTS: QCheckBox(_("Дорожки отдельными файлами (WAV)")),
-            EXPORT_CLICK: QCheckBox(_("Сетка кликов (MIDI)")),
-            EXPORT_TEMPO: QCheckBox(_("Темповая карта (MIDI)")),
-            EXPORT_CLICKWAV: QCheckBox(_("Клик отдельным WAV")),
+            EXPORT_PARTS: Switch(_("Дорожки отдельными файлами (WAV)")),
+            EXPORT_CLICK: Switch(_("Сетка кликов (MIDI)")),
+            EXPORT_TEMPO: Switch(_("Темповая карта (MIDI)")),
+            EXPORT_CLICKWAV: Switch(_("Клик отдельным WAV")),
         }
         tips = {
             EXPORT_PARTS: _("Гитара, вокал, бас, барабаны, пианино и всё остальное, на полной громкости. Без галочки пишется один WAV с выбранными уровнями дорожек"),
@@ -1780,33 +2048,41 @@ class ExportDialog(QDialog):
             box.setChecked(pref_bool(key, key != EXPORT_CLICKWAV))
             box.setToolTip(tips[key])
             box.toggled.connect(self._update)
-            files.addWidget(box)
+            self._switch_row(files, box)
 
-        fmt.addStretch()
-        self.pages.addWidget(backing)
-        multi = QWidget()
+        self.multi = QWidget()
         files.setContentsMargins(0, 0, 0, 0)
         files.insertWidget(0, QLabel(_("WAV 32 бит float и MIDI с первого такта"), objectName="optionNote"))
-        files.addStretch()
-        multi.setLayout(files)
-        self.pages.addWidget(multi)
+        self.multi.setLayout(files)
 
         # What gets written and where
         self.kind_l = QLabel(objectName="field")
-        self.name_l = QLabel(objectName="targetName")
+        self.name_l = QLineEdit(objectName="targetName")
+        self.name_l.textEdited.connect(self._rename)
+        self.names = {}
+        self.extension = QLabel(objectName="field")
+        self.warning = QLabel(objectName="nameWarning", wordWrap=True)
         self.dir_l = QLabel(objectName="optionNote")
-        box = QFrame(objectName="target")
+        self.dir_l.setTextFormat(Qt.PlainText)
+        self.dir_l.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.pick_folder = QPushButton(_("Папка…"), objectName="small", autoDefault=False, clicked=self._choose_dir)
+        self.pick_folder.setIcon(glyph("folder", ink))
+        box = QWidget()
         g = QGridLayout(box)
-        g.setContentsMargins(14, 9, 14, 9)
+        g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(10)
-        g.setVerticalSpacing(2)
-        g.addWidget(self.kind_l, 0, 0)
-        for label in (self.name_l, self.dir_l):
-            label.setTextFormat(Qt.PlainText)
-            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        g.addWidget(self.name_l, 0, 1)
-        g.addWidget(self.dir_l, 1, 1)
-        g.setColumnStretch(1, 1)
+        g.setVerticalSpacing(5)
+        g.addWidget(self.kind_l, 0, 0, 1, 2)
+        self.kind_l.setBuddy(self.name_l)
+        g.addWidget(self.warning, 2, 0, 1, 3)
+        g.addWidget(self.dir_l, 3, 0, 1, 2)
+        g.addWidget(self.pick_folder, 3, 2)
+        g.setColumnStretch(0, 1)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_row.addWidget(self.name_l, 1)
+        name_row.addWidget(self.extension)
+        g.addLayout(name_row, 1, 0, 1, 3)
 
         self.ok = QPushButton(_("Сохранить"), objectName="primary", clicked=self._accept, default=True)
         h = QHBoxLayout()
@@ -1818,48 +2094,241 @@ class ExportDialog(QDialog):
         content = QVBoxLayout()
         content.setSpacing(12)
         content.addWidget(self.heading)
-        content.addWidget(self.pages)
+        self.options = QWidget()
+        options = QVBoxLayout(self.options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.setSpacing(10)
+        options.addWidget(self.backing)
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(14)
+        fields.setVerticalSpacing(5)
+        fields.addWidget(QLabel(_("Частота дискретизации"), objectName="field"), 0, 0)
+        fields.addWidget(self.rate, 1, 0)
+        fields.addWidget(self.quality_label, 0, 1)
+        fields.addWidget(self.quality, 1, 1)
+        for col in (0, 1):
+            fields.setColumnStretch(col, 1)
+        options.addLayout(fields)
+        self.norm_label = self._switch_row(options, self.norm)
+        self.limit_label = self._switch_row(options, self.limit_click)
+        options.addWidget(self.multi)
+        self.apply_eq = Switch(_("Применить эквалайзер"))
+        self.apply_eq.setEnabled(has_eq)
+        self.apply_eq.setToolTip(_("Только для этого экспорта. Настройки прослушивания не изменятся.")
+                                 if has_eq else _("Сначала настройте EQ в микшере."))
+        self._switch_row(options, self.apply_eq)
+        content.addWidget(self.options)
+        self.folder_panel = self._folder_panel()
+        content.addWidget(self.folder_panel)
+        content.addStretch()
+        content.addWidget(QFrame(objectName="hline"))
         content.addWidget(box)
+        self.export_layouts = v, content, fmt, files, options
         body = QHBoxLayout()
         body.setSpacing(18)
         body.addWidget(rail)
-        body.addLayout(content, 1)
-        v.addLayout(body)
+        panel = QWidget(objectName="exportPanel")
+        panel.setLayout(content)
+        content.setContentsMargins(4, 4, 8, 4)
+        content.setSizeConstraint(QLayout.SetMinimumSize)
+        self.scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self.scroll.setWidget(panel)
+        panel.setAutoFillBackground(False)
+        body.addWidget(self.scroll, 1)
+        v.addLayout(body, 1)
         v.addWidget(QFrame(objectName="hline"))
         v.addLayout(h)
         self._pick(2 if QSettings().value(EXPORT_MODE, "backing") == "multi" else int(pref_bool(EXPORT_SPLIT, False)))
-        self.setMinimumWidth(650)
-        self.adjustSize()
+        area = self.screen().availableGeometry()
+        width, height = min(840, area.width()-36), min(570, area.height()-68)
+        self.setMinimumSize(min(640, width), min(360, height))
+        self.resize(width, height)
+
+    @staticmethod
+    def _switch_row(layout, switch):
+        row = QHBoxLayout()
+        label = QLabel(switch.accessibleName(), wordWrap=True, toolTip=switch.toolTip())
+        label.setBuddy(switch)
+        label.setEnabled(switch.isEnabled())
+        row.addWidget(label, 1)
+        row.addWidget(switch)
+        layout.addLayout(row)
+        return label
+
+    def _folder_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        self.root_dir = output_prefs()[0]
+        self.next_to = QRadioButton(_("Рядом с исходным файлом"))
+        self.to_dir = QRadioButton(_("В папку"))
+        (self.to_dir if self.root_dir else self.next_to).setChecked(True)
+        layout.addWidget(self.next_to)
+        row = QHBoxLayout()
+        row.addWidget(self.to_dir)
+        self.root_label = QLabel(objectName="field", textFormat=Qt.PlainText)
+        self.root_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.root_label, 1)
+        row.addWidget(QPushButton(_("Выбрать…"), objectName="small", autoDefault=False, clicked=self._choose_dir))
+        layout.addLayout(row)
+        self.group = QCheckBox(_("Раскладывать по папкам"), checked=pref_bool(OUT_GROUP, False))
+        layout.addWidget(self.group)
+        levels = QHBoxLayout()
+        self.levels = {}
+        for key, title in OUT_LEVELS.items():
+            level = QCheckBox(_(title), checked=pref_bool(key, True))
+            self.levels[key] = level
+            levels.addWidget(level)
+            level.toggled.connect(self._update)
+        levels.addStretch()
+        layout.addLayout(levels)
+        self.open_after = Switch(_("Открывать папку после сохранения"), pref_bool(OUT_REVEAL, True))
+        self.remember = Switch(_("Использовать эти настройки по умолчанию"))
+        self._switch_row(layout, self.open_after)
+        self._switch_row(layout, self.remember)
+        self.to_dir.toggled.connect(self._directory_mode)
+        self.group.toggled.connect(self._update)
+        return panel
+
+    def _directory_mode(self, on):
+        if on and not self.root_dir:
+            self._choose_dir()
+        else:
+            self._update()
+
+    def _choose_dir(self):
+        path = QFileDialog.getExistingDirectory(self, _("Папка для сохранения"),
+                                                str(self.root_dir or self.default_target.parent))
+        if path:
+            self.root_dir = Path(path)
+            self.to_dir.setChecked(True)
+        elif not self.root_dir:
+            self.next_to.setChecked(True)
+        self._update()
+
+    def _show_folder(self, on):
+        self.folder_settings.setChecked(on)
+        for button in self.modes.buttons():
+            button.setProperty("editingFolder", on)
+            button.style().unpolish(button)
+            button.style().polish(button)
+        self.folder_panel.setVisible(on)
+        self.options.setVisible(not on)
+        self.ok.setText(_("Готово") if on else _("Сохранить"))
+        self.heading.setText(_("Папка для сохранения") if on else self.mode_title)
+        self.scroll.verticalScrollBar().setValue(0)
+        self._update()
+
+    def _quality_changed(self, *_):
+        if self.mp3:
+            self.mp3_rate = self.rate.currentData()
+            self.kbps = self.quality.currentData()
+        elif self.modes.checkedId() == 2:
+            self.lossless_rate = self.rate.currentData()
+        else:
+            self.lossless_rate = self.rate.currentData()
+            self.bits = self.quality.currentData()
+
+    def _quality_options(self, multi):
+        mp3 = not multi and (self.fmt.value() or getattr(self.source, "format", None)) == "mp3"
+        if self.mp3 == mp3 and self.quality.isEnabled() == (not multi):
+            return
+        self.mp3 = mp3
+        sr = getattr(self.source, "sr", 0)
+        with QSignalBlocker(self.rate), QSignalBlocker(self.quality):
+            self.rate.clear()
+            self.quality.clear()
+            auto = io.export_rate("mp3" if mp3 else "wav", sr, 0) if sr else 0
+            self.rate.addItem(_("Авто · {hz} Гц", hz=auto) if auto else _("Авто"), 0)
+            for hz in (io.MP3_RATES if mp3 else io.RATES):
+                self.rate.addItem(_("{hz} Гц", hz=hz), hz)
+            self.rate.setCurrentIndex(self.rate.findData(self.mp3_rate if mp3 else self.lossless_rate))
+            self.quality.setEnabled(not multi)
+            label = _("Битрейт") if mp3 else _("Разрядность")
+            self.quality_label.setText(label)
+            self.quality.setAccessibleName(label)
+            if multi:
+                self.quality.addItem("32-bit float", 32)
+            elif mp3:
+                for kbps in io.BITRATES:
+                    self.quality.addItem(f"{kbps} kbps", kbps)
+                self.quality.setCurrentIndex(self.quality.findData(self.kbps))
+            else:
+                self.quality.addItem(_("Авто"), 0)
+                for bits in (16, 24):
+                    self.quality.addItem(f"{bits}-bit", bits)
+                self.quality.setCurrentIndex(self.quality.findData(self.bits))
 
     def _pick(self, mode):
         button = self.modes.button(mode)
         button.setChecked(True)
         button.setFocus()
-        self.heading.setText(button.text())
-        self.pages.setCurrentIndex(int(mode == 2))
+        channels = getattr(self.source, "source_channels", None)
+        suffix = " · " + _("{n} кан. → стерео", n=channels) if channels else ""
+        self.mode_title = button.text() + suffix
+        self.backing.setVisible(mode != 2)
+        self.multi.setVisible(mode == 2)
         self.routing.setVisible(mode == 1)
+        self.norm_label.setVisible(mode != 2)
+        self.norm.setVisible(mode != 2)
+        self.limit_label.setVisible(mode == 0)
+        self.limit_click.setVisible(mode == 0)
+        self._show_folder(False)
+
+    def _rename(self, text):
+        self.names[self.modes.checkedId()] = text
         self._update()
 
     def _update(self, *_args):
         mode = self.modes.checkedId()
         multi = mode == 2
-        self.ok.setEnabled(not multi or any(b.isChecked() for b in self.boxes.values()))
-        out = self.target(self.fmt.value(), multi, mode == 1)
-        self.kind_l.setText(_("Папка") if multi else _("Файл"))
-        folder = str(out.parent)
-        if out.parent.is_relative_to(Path.home()):
-            folder = str(Path("~") / out.parent.relative_to(Path.home()))
-        self.name_l.setToolTip(str(out))
+        self._quality_options(multi)
+        self.default_target = self.target(self.fmt.value(), multi, mode == 1)
+        use_dir = self.to_dir.isChecked() and self.root_dir is not None
+        self.group.setEnabled(use_dir)
+        for level in self.levels.values():
+            level.setEnabled(use_dir and self.group.isChecked())
+        root = self.root_dir if use_dir else self.default_target.parent
+        if use_dir and self.group.isChecked():
+            root = io.organized_dir(root, getattr(self.source, "tags", {}),
+                                    *(level.isChecked() for level in self.levels.values()))
+        self.kind_l.setText(_("Имя папки") if multi else _("Имя файла"))
+        ext = "" if multi else self.default_target.suffix
+        self.extension.setText(ext)
+        self.extension.setVisible(bool(ext))
+        auto_name = self.default_target.name if multi else self.default_target.stem
+        name = self.names.get(mode, auto_name)
+        if self.name_l.text() != name:
+            self.name_l.setText(name)
+            self.name_l.setCursorPosition(0)
+        stem = name.strip()
+        if ext and mode in self.names and Path(stem).suffix.lower() in io.FORMATS.values():
+            stem = Path(stem).stem if Path(stem).name == stem else stem
+        valid = io.valid_output_name(stem + ext) and bool(stem) and stem not in (".", "..")
+        self.warning.setText(_("Введите допустимое имя без пути.") if not valid else "")
+        self.warning.setVisible(not valid)
+        self.ok.setEnabled(self.folder_settings.isChecked() or
+                           (valid and (not multi or any(b.isChecked() for b in self.boxes.values()))))
+        out = root / (stem + ext) if valid else self.default_target
+        self.destination = out if valid else None
+        folder = str(Path("~") / root.relative_to(Path.home())) if root.is_relative_to(Path.home()) else str(root)
+        self.name_l.setToolTip(str(out) if valid else self.warning.text())
         self.dir_l.setToolTip(folder)
-        self._file_name, self._folder = out.name, folder
+        self.root_label.setToolTip(str(self.root_dir or _("не выбрана")))
         self._elide_target()
 
     def _elide_target(self):
-        for label, text, elide in ((self.name_l, self._file_name, Qt.ElideMiddle),
-                                    (self.dir_l, self._folder, Qt.ElideLeft)):
-            label.setText(label.fontMetrics().elidedText(text, elide, label.width()))
+        for label in (self.root_label, self.dir_l):
+            label.setText(label.fontMetrics().elidedText(label.toolTip(), Qt.ElideMiddle, label.width()))
 
     def resizeEvent(self, event):
+        compact = self.height() < 470
+        outer, content, fmt, files, options = self.export_layouts
+        self.heading.setVisible(not compact or bool(getattr(self.source, "source_channels", None)))
+        outer.setContentsMargins(*((12, 6, 12, 6) if compact else (18, 18, 18, 16)))
+        for layout, normal in ((outer, 10), (content, 12), (fmt, 8), (files, 12), (options, 14)):
+            layout.setSpacing(4 if compact else normal)
         super().resizeEvent(event)
         self._elide_target()
 
@@ -1877,12 +2346,28 @@ class ExportDialog(QDialog):
             super().keyPressEvent(e)
 
     def _accept(self):
+        if self.folder_settings.isChecked():
+            self._show_folder(False)
+            return
+        if self.destination is None or not self.ok.isEnabled():
+            return
         st = QSettings()
+        if self.remember.isChecked():
+            st.setValue(OUT_DIR, str(self.root_dir) if self.to_dir.isChecked() else "")
+            st.setValue(OUT_GROUP, self.group.isChecked())
+            st.setValue(OUT_REVEAL, self.open_after.isChecked())
+            for key, level in self.levels.items():
+                st.setValue(key, level.isChecked())
         mode = self.modes.checkedId()
         st.setValue(EXPORT_MODE, "multi" if mode == 2 else "backing")
         st.setValue(EXPORT_FORMAT, self.fmt.value() or "")
         st.setValue(EXPORT_SPLIT, mode == 1)
         st.setValue(EXPORT_NORM, self.norm.isChecked())
+        st.setValue(EXPORT_LIMIT, self.limit_click.isChecked())
+        st.setValue(EXPORT_RATE, self.lossless_rate)
+        st.setValue("export/mp3_rate", self.mp3_rate)
+        st.setValue(EXPORT_BITS, self.bits)
+        st.setValue(EXPORT_KBPS, self.kbps)
         for key, box in self.boxes.items():
             st.setValue(key, box.isChecked())
         self.accept()
@@ -1910,6 +2395,7 @@ def system_info() -> dict[str, str]:
         _("Память"): f"{_ram_gb():.0f} GB" if _ram_gb() else "?",
         _("Язык"): i18n.language(),
         # The setting alone: reading the key would touch the Keychain and could ask for access.
+        _("Разделение"): _("в облаке") if pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
     }
     if metrics.enabled:
         info[_("Диагностика производительности")] = metrics.report()
@@ -2033,6 +2519,175 @@ class ReportDialog(QDialog):
             self.note.setText(_("Не отправилось: {e}", e=error.removeprefix("CloudError: ")))
 
 
+class CredentialDialog(QDialog):
+    """Keep the UI responsive during a system store prompt. Never log credentials or store errors."""
+
+    credential_job = None
+
+    def store(self, action, success, note, error, invalid=None):
+        def run(_job):
+            try:
+                action()
+            except ValueError:
+                return invalid or error
+            except Exception:
+                return error
+            return None
+
+        self.setEnabled(False)
+        self.store_result = success, note
+        self.credential_job = Job(run)
+        self.credential_job.signals.done.connect(self._stored)
+        QThreadPool.globalInstance().start(self.credential_job)
+
+    def _stored(self, error):
+        self.credential_job = None
+        self.setEnabled(True)
+        success, note = self.store_result
+        self.store_result = None
+        if error:
+            note.setText(error)
+        else:
+            success()
+
+    def reject(self):
+        if self.credential_job is None:
+            super().reject()
+
+
+class CloudKeyDialog(CredentialDialog):
+    """Paste a Count-In key; a valid one turns on separation in the cloud and shows it in the preferences."""
+
+    def __init__(self, parent):
+        from .core import cloud
+
+        super().__init__(parent)
+        self.setWindowTitle(_("Ключ Count-In"))
+        self.setMinimumWidth(460)
+        v = QVBoxLayout(self)
+        text = QLabel(_("Ключ включает разделение на дорожки на сервере Count-In. Песня уходит на сервер, исходный файл удаляется через сутки, дорожки хранятся 30 дней, чтобы та же песня открывалась без нового разделения."), objectName="field", wordWrap=True)
+        v.addWidget(text)
+        text.ensurePolished()
+        text.setMinimumHeight(text.heightForWidth(self.minimumWidth() - v.contentsMargins().left()
+                                                  - v.contentsMargins().right()))
+        self.edit = QLineEdit(cloud.known_key() or "", placeholderText="cin_…", echoMode=QLineEdit.Password)
+        v.addWidget(self.edit)
+        self.note = QLabel(objectName="field", wordWrap=True)
+        v.addWidget(self.note)
+        h = QHBoxLayout()
+        self.remove = QPushButton(_("Удалить ключ"), objectName="tool", clicked=self._remove, enabled=bool(cloud.known_key()))
+        h.addWidget(self.remove)
+        h.addStretch()
+        self.ok = QPushButton(_("Проверить и сохранить"), objectName="primary", clicked=self._check, default=True)
+        self.close_b = add_buttons(h, self, self.ok)
+        self.job = None
+        v.addLayout(h)
+        self.pool = QThreadPool()
+
+    def _check(self):
+        from .core import cloud
+
+        token = self.edit.text().strip()
+        if not token:
+            return
+        self.ok.setEnabled(False)
+        self.note.setText(_("Проверяю…"))
+        self.close_b.setText(_("Отмена"))
+        self.edit.setEnabled(False)
+        self.remove.setEnabled(False)
+        self.job = Job(lambda _job: cloud.me(token))
+        self.job.signals.done.connect(self._checked)
+        self.job.signals.failed.connect(self._refused)
+        self.pool.start(self.job)
+
+    def reject(self):
+        if self.job:
+            self.job.cancelled.set()
+            self.job = None
+        super().reject()
+
+    def _checked(self, info):
+        from .core import cloud
+
+        if self.job is None:
+            return
+        self.job = None
+        self.close_b.setText(_("Закрыть"))
+        token = self.edit.text().strip()
+        self.ok.setEnabled(True)
+        self.store(lambda: cloud.set_key(token), lambda: self._key_saved(info), self.note,
+                   _("Нет доступа к системному хранилищу."))
+        self.edit.setEnabled(True)
+        self.remove.setEnabled(bool(cloud.known_key()))
+
+    def _key_saved(self, info):
+        QSettings().setValue(CLOUD_KEY, True)
+        self.note.setText(_("Ключ {name}: {used} из {limit} песен в этом месяце. Разделение в облаке включено.",
+                            name=info["name"], used=info["used"], limit=info["limit"]))
+        self.ok.setText(_("Готово"))
+        self.ok.setEnabled(True)
+        self.ok.clicked.disconnect()
+        self.ok.clicked.connect(self.accept)
+
+    def _refused(self, error: str):
+        if self.job is None:
+            return
+        self.job = None
+        self.close_b.setText(_("Закрыть"))
+        self.edit.setEnabled(True)
+        self.remove.setEnabled(cloud_key())
+        self.ok.setEnabled(True)
+        self.note.setText(_("Ключ не принят: {e}", e=error))
+
+    def _remove(self):
+        from .core import cloud
+
+        if pref_bool(CLOUD_KEY, False):
+            warm_models()
+        self.store(lambda: cloud.set_key(None), self._removed, self.note, _("Нет доступа к системному хранилищу."))
+
+    def _removed(self):
+        QSettings().setValue(CLOUD_KEY, False)
+        self.accept()
+
+
+class ProxyLinkDialog(CredentialDialog):
+    def __init__(self, parent, authority: str, username: str):
+        super().__init__(parent)
+        self.setWindowTitle(_("Прокси для облака"))
+        self.authority, self.username = authority, username
+        layout = QVBoxLayout(self)
+        endpoint = QLabel(_("Прокси из ссылки: {host} · {user}", host=authority, user=username),
+                          textFormat=Qt.PlainText, wordWrap=True)
+        layout.addWidget(endpoint)
+        self.password = QLineEdit(placeholderText=_("Пароль прокси"), echoMode=QLineEdit.Password)
+        self.password.setAccessibleName(_("Пароль прокси"))
+        layout.addWidget(self.password)
+        self.note = QLabel(objectName="field", wordWrap=True)
+        layout.addWidget(self.note)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        save = QPushButton(_("Сохранить"), objectName="primary", enabled=False, clicked=self._save)
+        self.password.textChanged.connect(lambda value: save.setEnabled(bool(value)))
+        add_buttons(buttons, self, save)
+        layout.addLayout(buttons)
+        self.password.setFocus()
+
+    def _save(self):
+        from .core import cloud
+
+        password = self.password.text()
+        if not password or not cloud_key():
+            return
+        value = f"socks5://{quote(self.username, safe='')}:{quote(password, safe='')}@{self.authority}"
+        self.store(lambda: cloud.set_proxy_url(value), self._saved, self.note,
+                   _("Не удалось сохранить прокси в системном хранилище."), _("Пароль прокси слишком длинный."))
+
+    def _saved(self):
+        self.password.clear()
+        self.accept()
+
+
 class SongPreferences(QWidget):
     """Edit the open song through its controls or store defaults for new songs."""
 
@@ -2051,7 +2706,7 @@ class SongPreferences(QWidget):
         self.speed.setAccessibleName(_("Скорость"))
         playback, grid = card(_("Воспроизведение"))
         self.presets = {}
-        for pct in (75, 85, 90, 100):
+        for pct in SPEED_PRESETS:
             b = QPushButton(f"{pct}%", checkable=True, objectName="percent", autoDefault=False)
             b.clicked.connect(lambda checked, n=pct: self._set_speed(n))
             self.presets[pct] = b
@@ -2091,7 +2746,14 @@ class SongPreferences(QWidget):
         footer.addWidget(self.note, 1)
         footer.addWidget(self.copy)
         layout.addLayout(footer)
+        self.reset_song = QPushButton(_("Сбросить все настройки песни…"), autoDefault=False)
+        self.reset_song.clicked.connect(self._reset_song)
+        layout.addWidget(self.reset_song, 0, Qt.AlignLeft)
         self._load()
+
+    def _reset_song(self):
+        if self.window_ui._reset_song():
+            self.window().close()
 
     def _set_speed(self, n):
         self.speed.setValue(n)
@@ -2108,6 +2770,8 @@ class SongPreferences(QWidget):
         song = self.scope.value()
         w = self.window_ui
         self.note.setTextFormat(Qt.PlainText)
+        self.reset_song.setVisible(bool(song))
+        self.reset_song.setEnabled(bool(song and w.current.key and not w.job))
         self.note.setText(w.current.path.stem if song else _("Для песен, открытых впервые"))
         self.copy.setText(_("Как для новых песен") if song else _("Взять из песни"))
         self.pan.setEnabled(not song or (w.pcm is not None and w.pcm.shape[1] == 2))
@@ -2153,7 +2817,22 @@ def default_int(key, fallback, low, high):
     return value if low <= value <= high else fallback
 
 
-class PrefsDialog(QDialog):
+CACHE_LIMIT = "cache/stemsGiB"
+
+
+def configure_stem_cache():
+    from .core import stemcache
+    try:
+        gb = int(QSettings().value(CACHE_LIMIT, stemcache.DEFAULT_GIB))
+    except (TypeError, ValueError, OverflowError):
+        gb = stemcache.DEFAULT_GIB
+    if not 1 <= gb <= 1024:
+        gb = stemcache.DEFAULT_GIB
+    stemcache.LIMIT = gb * stemcache.GIB
+    return gb
+
+
+class PrefsDialog(CredentialDialog):
     """Application preferences."""
 
     def __init__(self, parent):
@@ -2232,6 +2911,10 @@ class PrefsDialog(QDialog):
         self.cache_l = QLabel(_("считаю…"), objectName="field", minimumWidth=190)
         self.cache_b = QPushButton(_("Очистить"), objectName="small", clicked=self._clear_cache, enabled=False)
         row(g3, _("Занимает"), self.cache_l, self.cache_b)
+        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=configure_stem_cache(),
+                                    suffix=_(" ГБ"), keyboardTracking=False, accessibleName=_("Лимит кэша"))
+        self.cache_limit.valueChanged.connect(self._limit_changed)
+        row(g3, _("Лимит кэша"), self.cache_limit)
         g3.addWidget(QLabel(_("Песню, которую уже разделяли, программа открывает без нового разделения."),
                             objectName="field", wordWrap=True), g3.rowCount(), 0, 1, 2)
         self.pool = QThreadPool()
@@ -2273,6 +2956,10 @@ class PrefsDialog(QDialog):
         self.song_options = SongPreferences(parent)
         page(_("Песни"), "click", self.song_options).setChecked(True)
         page(_("Интерфейс"), "tracks", look)
+        from .audio_setup import AudioSetup
+        self.audio_setup = AudioSetup(parent)
+        self.audio_page = page(_("Звук"), "speaker", self.audio_setup)
+        self.audio_page.clicked.connect(self.audio_setup.load)
         page(_("Сохранение"), "save", out)
         performance, performance_grid = card(_("Производительность"))
         conserve = QCheckBox(_("Щадящий режим воспроизведения"), checked=pref_bool(RESOURCE_MODE_KEY, True))
@@ -2316,6 +3003,52 @@ class PrefsDialog(QDialog):
         page(_("Система"), "threshold", performance)
         page(_("Кэш"), "file", cache)
         page(_("Обновления"), "reset", updates)
+        from .core import cloud
+
+        if cloud_key():
+            self.proxy_box, proxy_grid = card(_("Прокси для облака"))
+            self.proxy_edit = QLineEdit(placeholderText="socks5://user:password@host:port",
+                                        echoMode=QLineEdit.Password)
+            self.proxy_note = QLabel(_("Оставь поле пустым, чтобы отключить SOCKS5."),
+                                    objectName="field", wordWrap=True)
+            self.proxy_read = Job(lambda _job: cloud.proxy_url())
+            self.proxy_read.signals.done.connect(self._proxy_loaded)
+            self.proxy_read.signals.failed.connect(self._proxy_unavailable)
+            self.pool.start(self.proxy_read)
+            proxy_save = QPushButton(_("Сохранить"), objectName="small", clicked=self._save_proxy)
+            row(proxy_grid, "SOCKS5", self.proxy_edit, proxy_save)
+            proxy_grid.addWidget(self.proxy_note, proxy_grid.rowCount(), 0, 1, 2)
+            box, g4 = card(_("Ключ Count-In"))
+            self.cloud = QCheckBox(_("Разделять песни на сервере Count-In"), checked=pref_bool(CLOUD_KEY, False))
+            self.cloud.toggled.connect(self._cloud_toggled)
+            g4.addWidget(self.cloud, 0, 0, 1, 2)
+            g4.addWidget(QLabel(_("Перекрытие"), objectName="field"), 1, 0)
+            self.overlap = QComboBox()
+            for n, text in ((0, _("Авто · готовые дорожки")), (2, _("2 · быстрее")), (4, "4"), (8, _("8 · чище"))):
+                self.overlap.addItem(text, n)
+            self.overlap.setCurrentIndex(self.overlap.findData(cloud_overlap()))
+            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества."))
+            self.overlap.currentIndexChanged.connect(lambda _i: QSettings().setValue(CLOUD_OVERLAP, self.overlap.currentData()))
+            g4.addWidget(self.overlap, 1, 1)
+            self.cloud_l = QLabel(_("проверяю ключ…"), objectName="field", wordWrap=True)
+            g4.addWidget(self.cloud_l, 2, 0, 1, 2)
+            self.music_l = QLabel(objectName="field", wordWrap=True)
+            g4.addWidget(self.music_l, 3, 0, 1, 2)
+            self.remove_key = QPushButton(_("Удалить ключ"), objectName="small", clicked=self._remove_key)
+            g4.addWidget(self.remove_key, 4, 0, 1, 2, Qt.AlignLeft)
+            policy = QComboBox()
+            for name, value in ((_("Спросить"), "ask"), (_("Только облако"), "cloud"),
+                                (_("Разделить локально"), "local")):
+                policy.addItem(name, value)
+            policy.setCurrentIndex(max(0, policy.findData(QSettings().value("cloud/fallback", "ask"))))
+            policy.currentIndexChanged.connect(lambda _i: QSettings().setValue("cloud/fallback", policy.currentData()))
+            row(g4, _("При ошибке облака"), policy)
+            self.key_box = box
+            self.cloud_page = page(_("Облако"), "speaker", box, self.proxy_box)
+            self.cloud_job = Job(lambda _job: cloud.me())
+            self.cloud_job.signals.done.connect(self._cloud_info)
+            self.cloud_job.signals.failed.connect(self._cloud_refused)
+            self.pool.start(self.cloud_job)
         sidebar.addStretch()
         self.menu.idClicked.connect(self.pages.setCurrentIndex)
         dialog = QVBoxLayout(self)
@@ -2328,9 +3061,71 @@ class PrefsDialog(QDialog):
         self.resize(730, min(555, self.screen().availableGeometry().height() - 64))
         self._update()
 
+    def _proxy_loaded(self, value):
+        if not self.proxy_edit.isModified() and cloud_key():
+            self.proxy_edit.setText(value)
+
+    def _proxy_unavailable(self, _error):
+        self.proxy_note.setText(_("Не удалось прочитать прокси из системного хранилища."))
+
+    def _save_proxy(self):
+        from .core import cloud
+
+        if not cloud_key():
+            return
+        value = self.proxy_edit.text().strip()
+        self.store(lambda: cloud.set_proxy_url(value), lambda: self._proxy_saved(value), self.proxy_note,
+                   _("Не удалось сохранить прокси в системном хранилище."),
+                   _("Введи адрес вида socks5://user:password@host:port."))
+
+    def _proxy_saved(self, value):
+        self.proxy_read.cancelled.set()
+        self.proxy_edit.setText(value)
+        self.proxy_note.setText(_("Прокси сохранён.") if value else _("SOCKS5 отключён."))
+
     def _save(self, key, value):
         QSettings().setValue(key, value)
         self._update()
+
+    def _cloud_toggled(self, on: bool):
+        """Takes effect at once: the cloud frees the local model, the local mode loads it again."""
+        from .core import worker
+
+        QSettings().setValue(CLOUD_KEY, on)
+        if on:
+            worker.separator().stop()
+        else:
+            warm_models()
+
+    def _cloud_info(self, i: dict):
+        self.cloud_l.setText(_("Ключ {name}: {used} из {limit} песен в этом месяце", name=i["name"], used=i["used"],
+                               limit=i["limit"]))
+        self.music_l.setText(_("Поиск музыки доступен: кнопка «Поиск музыки…» рядом с «Открыть…». Он работает и "
+                               "при разделении на этом компьютере.") if i.get("music_search")
+                             else _("Поиск музыки для этого ключа не включён."))
+
+    def _remove_key(self):
+        from .core import cloud
+
+        if QMessageBox.question(self, _("Удалить ключ"), _("Удалить ключ Count-In с этого компьютера? Разделение "
+                                "пойдёт на этом компьютере, поиск музыки пропадёт. Вернуть ключ можно, вставив "
+                                "его снова.")) != QMessageBox.StandardButton.Yes:
+            return
+        if pref_bool(CLOUD_KEY, False):
+            warm_models()
+        self.store(lambda: cloud.set_key(None), self._removed, self.cloud_l, _("Нет доступа к системному хранилищу."))
+
+    def _removed(self):
+        QSettings().setValue(CLOUD_KEY, False)
+        self.key_box.hide()
+        self.proxy_box.hide()
+        self.menu.button(0).click()
+        self.cloud_page.hide()
+        self.proxy_edit.clear()
+        self.parent().check_music_access()
+
+    def _cloud_refused(self, error: str):
+        self.cloud_l.setText(_("Ключ не принят: {e}", e=error))
 
     def _inspect_extra(self, key, clear=False):
         from .core import playback_cache
@@ -2347,6 +3142,10 @@ class PrefsDialog(QDialog):
         label, button = self.extra_cache[key]
         label.setText(f"{size / 1e6:.1f} MB" if size else _("пусто"))
         button.setEnabled(size > 0)
+
+    def _limit_changed(self, value):
+        QSettings().setValue(CACHE_LIMIT, value)
+        configure_stem_cache()  # Eviction runs on the next cache write, never during an edit.
 
     def _count_cache(self):
         from .core import stemcache
@@ -2533,6 +3332,8 @@ class Window(QMainWindow):
         QApplication.instance().installEventFilter(self)
 
     def eventFilter(self, obj, e):
+        if e.type() == QEvent.Show and isinstance(obj, QComboBox) and not isinstance(obj.itemDelegate(), ChoiceDelegate):
+            obj.setItemDelegate(ChoiceDelegate(obj))
         if (e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Left, Qt.Key_Right)
                 and e.modifiers() in (Qt.ShiftModifier, Qt.ShiftModifier | Qt.AltModifier)
                 and isinstance(obj, QWidget) and obj.window() is self
@@ -2555,7 +3356,7 @@ class Window(QMainWindow):
                 self._play()
                 return True
         front = QApplication.activeWindow()
-        if (e.type() == QEvent.KeyPress and (e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_L, Qt.Key_M,
+        if (e.type() == QEvent.KeyPress and (e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_L, Qt.Key_M, Qt.Key_I, Qt.Key_O,
                                                          Qt.Key_N, Qt.Key_P, Qt.Key_PageUp, Qt.Key_PageDown)
                                              or Qt.Key_1 <= e.key() <= Qt.Key_9)
                 and not e.modifiers() and QApplication.activeModalWidget() is None
@@ -2564,8 +3365,10 @@ class Window(QMainWindow):
                 and not any(isinstance(x, (QLineEdit, QAbstractSpinBox, QSlider, QComboBox))
                             for x in (obj, QApplication.focusWidget()))):
             # Arrows walk the pauses, Home goes back to the count-in.
-            if e.key() == Qt.Key_L:
-                self._toggle_loop()
+            if e.key() in (Qt.Key_I, Qt.Key_O):
+                self._mark_boundary(int(e.key() == Qt.Key_O))
+            elif e.key() == Qt.Key_L:
+                self._transport_loop()
             elif e.key() == Qt.Key_M:
                 self._add_marker()
             elif e.key() in (Qt.Key_N, Qt.Key_P):
@@ -2590,15 +3393,22 @@ class Window(QMainWindow):
         file = mb.addMenu(_("Файл"))
         self.open_a = file.addAction(_("Открыть…"), QKeySequence.Open, self._open_dialog)
         self.library_a = file.addAction(_("Библиотека"), lambda: studio.library(self))
+        self.music_a = file.addAction(_("Поиск музыки…"), self._open_music)
+        self.music_a.setVisible(False)
+        self.music_token = None
+        self.music_dialog = None
+        self.music_check = None
         self.save_a = file.addAction(_("Сохранить"), QKeySequence.Save, self._save)
         self.close_a = file.addAction(_("Закрыть трек"), QKeySequence.Close, self._close_track)
         self.recent_m = file.addMenu(_("Открыть недавние"))
         file.addAction(_("Следующая песня сет-листа") + "\tN", lambda: self._step_setlist(1))
         file.addAction(_("Предыдущая песня сет-листа") + "\tP", lambda: self._step_setlist(-1))
         self.reveal_a = file.addAction(_("Показать сохранённый файл"), self._reveal)
+        self.match_a = file.addAction(_("Подогнать мою гитару…"), self._guitar_match)
         file.addSeparator()
         file.addAction(_("Сохранить настройки как по умолчанию"), self._save_defaults)
         file.addAction(_("Вернуть настройки по умолчанию"), self._reset_settings)
+        self.reset_song_a = file.addAction(_("Сбросить все настройки песни…"), self._reset_song)
         prefs = file.addAction(_("Настройки…"), QKeySequence.Preferences, self._prefs)
         prefs.setMenuRole(QAction.PreferencesRole)
         file.addSeparator()
@@ -2611,6 +3421,11 @@ class Window(QMainWindow):
         edit.addAction(_("Повторить"), QKeySequence.Redo, lambda: self._undo(redo=True))
         edit.addAction(_("История правок"), lambda: studio.changes(self))
         edit.addSeparator()
+        edit.addAction(_("Начало выделения") + "\tI", lambda: self._mark_boundary(0))
+        edit.addAction(_("Конец выделения") + "\tO", lambda: self._mark_boundary(1))
+        self.fold_action = edit.addAction(_("Скрыть вырезы"))
+        self.fold_action.setCheckable(True)
+        self.fold_action.triggered.connect(self._fold_cuts)
         self.select_end_a = edit.addAction(_("Выделить до конца песни"), QKeySequence("Shift+End"), self._select_to_end)
         self.select_end_a.setEnabled(False)
         self.import_gp_a = edit.addAction(_("Импортировать темпотрек из Guitar Pro…"), self._import_guitar_pro)
@@ -2622,9 +3437,10 @@ class Window(QMainWindow):
         play.addAction(_("К отсчёту") + "\tHome", self._to_start)
         play.addAction(_("Предыдущая пауза") + "\t←", lambda: self._jump_pause(-1))
         play.addAction(_("Следующая пауза") + "\t→", lambda: self._jump_pause(1))
-        play.addAction(_("Петля") + "\tL", self._toggle_loop)
+        play.addAction(_("Петля") + "\tL", self._transport_loop)
         self.trim = play.addAction(_("Обрезать тишину в начале"))
         self.trim.setCheckable(True)
+        self.attack_trim = play.addAction(_("Обрезать до первой атаки…"), self._trim_to_attack)
         self.loop_count_a = play.addAction(_("Отсчёт перед каждым кругом"))
         self.loop_count_a.setCheckable(True)
         self.loop_count_a.toggled.connect(self._apply_loop)
@@ -2673,6 +3489,11 @@ class Window(QMainWindow):
         help_.addAction(_("Страница проекта"), lambda: QDesktopServices.openUrl(QUrl(site_url())))
         help_.addSeparator()
         help_.addAction(_("Сообщить о проблеме…"), lambda: run_dialog(ReportDialog(self)))
+
+        # Not in any menu: the cloud key is for people the author gave one to.
+        key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
+        key_a.setShortcutContext(Qt.ApplicationShortcut)
+        self.addAction(key_a)
 
     def _header(self) -> QWidget:
         head = QWidget(objectName="header")
@@ -2774,6 +3595,9 @@ class Window(QMainWindow):
         self.library_b.setToolTip(_("Все песни, недавние и скачанные файлы"))
         self.save_b = tile(_("Сохранить"), "save", self._save)
         self.save_b.setToolTip(_("Сохранить песню с текущими настройками") + " · " + QKeySequence(QKeySequence.Save).toString(QKeySequence.NativeText))
+        self.music_b = tile(_("Поиск музыки…"), "play", self._open_music)
+        self.music_b.setToolTip(_("Поиск музыки…"))
+        self.music_b.hide()
         self.close_b = tile(_("Закрыть"), "close", self._close_track)
         self.close_b.setAccessibleName(_("Закрыть трек"))
         self.close_b.setToolTip(_("Закрыть трек") + " · " + QKeySequence(QKeySequence.Close).toString(QKeySequence.NativeText))
@@ -2784,6 +3608,7 @@ class Window(QMainWindow):
         for i, button in enumerate((self.open_b, self.library_b, self.save_b, self.close_b)):
             buttons.setColumnStretch(i, 1)
             buttons.addWidget(button, 0, i)
+        buttons.addWidget(self.music_b, 0, 4)
         for widget in (files, song_card, recording, output_card):
             widget.setFixedHeight(72)
         files.setMaximumWidth(492)
@@ -2960,8 +3785,7 @@ class Window(QMainWindow):
                   self.play_b,
                   glyph_button("next", _("Следующая пауза (→)"), lambda: self._jump_pause(1))):
             h.addWidget(b)
-        self.loop_b = glyph_button("loop", _("Играть выделенные такты по кругу (L). Протяните по волне, чтобы выделить такты"),
-                                   self._toggle_loop)
+        self.loop_b = glyph_button("loop", _("Петля"), self._transport_loop)
         self.loop_b.setCheckable(True)
         self.loop_b.setEnabled(False)
         h.addWidget(self.loop_b)
@@ -2971,6 +3795,7 @@ class Window(QMainWindow):
         lh.setContentsMargins(9, 3, 9, 3)
         lh.setSpacing(6)
         self.lcd_time = practice_view.TransportTime(objectName="lcdTime", alignment=Qt.AlignCenter)
+        self.lcd_time.setToolTip(_("Время песни"))
         # Qt's macOS "monospace" alias can resolve to the proportional system font.
         clock_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         if sys.platform == "darwin":
@@ -2998,7 +3823,7 @@ class Window(QMainWindow):
         speeds.setContentsMargins(3, 3, 3, 3)
         speeds.setSpacing(2)
         self.speed_presets = {}
-        for pct in (75, 85, 90, 100):
+        for pct in SPEED_PRESETS:
             button = QPushButton(f"{pct}%", objectName="percent", checkable=True,
                                  checked=self.speed == pct, focusPolicy=Qt.TabFocus)
             button.clicked.connect(lambda _on, value=pct: self._set_speed(value))
@@ -3052,7 +3877,7 @@ class Window(QMainWindow):
                 min-width:50px; max-width:50px; min-height:50px; max-height:50px; border-radius:25px; font-size:19px; }
             QPushButton#tplay { min-width:68px; max-width:68px; min-height:68px; max-height:68px; border-radius:34px; }
             QFrame#presets { border-radius:25px; }
-            QPushButton#percent { min-width:66px; min-height:44px; border-radius:22px; font-size:18px; }
+            QPushButton#percent { min-width:58px; min-height:44px; border-radius:22px; font-size:18px; }
             #lcdTime { font-size:25px; }
             #groupTitle, #lcdSub { font-size:16px; }
             #chipText { font-size:21px; }
@@ -3172,17 +3997,83 @@ class Window(QMainWindow):
         if self.play_start is not None or self.want_play:
             self._play_at(at, preroll=True)
 
-    def _solo(self, on: bool):
-        self.player.solo = {n for n, b in self.solo_b.items() if b.isChecked()}
-        if self.sender() is self.solo_b.get("click"):
+    def _switch_mix(self, name, solo, on, exclusive=False):
+        if not self.restoring:
+            self.ab.setChecked(False)
+        muted = self._muted_parts()
+        selected = {k for k, b in self.solo_b.items() if b.isChecked()}
+        if exclusive:
+            if self.take_panel is not None:
+                self.take_panel.exclusive_mix(solo)
+            if solo:
+                selected = {name}
+                muted.discard(name)
+            else:
+                muted = self.parts.keys() - {name}
+                selected.clear()
+        elif on:
+            (muted if solo else selected).discard(name)
+        self._set_switches(muted, selected)
+
+    def _muted_parts(self):
+        return {k for k, b in self.mute_b.items() if b.isChecked()}
+
+    def _stored_levels(self):
+        return {k: self.last_levels.get(k, 0) if s.value() == MUTE else s.value()
+                for k, s in self.parts.items()}
+
+    def _restore_levels(self, levels, muted, selected=(), before=()):
+        # Older songs used the bottom slider position for mute. Named mixes
+        # also stored the last audible dB value in channel order.
+        old = dict(zip(self.parts, before))
+        muted = set(muted)
+        for k, s in self.parts.items():
+            if k not in levels:
+                continue
+            value = int(levels[k])
+            if value <= MUTE:
+                muted.add(k)
+                value = old.get(k, 0)
+            with QSignalBlocker(s):
+                s.setValue(max(MUTE + 1, value))
+            self.last_levels[k] = s.value()
+            self.bottomed.discard(k)
+        self._set_switches(muted, selected)
+
+    def _set_switches(self, muted, selected=()):
+        """Apply a single mix revision, including group operations and saved mixes."""
+        previous = self.player.solo
+        old_gains = self.player.gains
+        for name, slider in self.parts.items():
+            for button, state in ((self.mute_b[name], name in muted), (self.solo_b[name], name in selected and name not in muted)):
+                with QSignalBlocker(button):
+                    button.setChecked(state)
+            if name not in muted and slider.value() == MUTE:
+                with QSignalBlocker(slider):
+                    slider.setValue(self.last_levels.get(name, 0))
+                self.bottomed.discard(name)
+        self._sync_gains()
+        self._labels()
+        self._dim_channels()
+        changed = {k for k, g in self.player.gains.items() if g != old_gains.get(k, 1.)}
+        if changed:
+            self._song_changed()
+            if changed - {"click"}:
+                self.zone_timer.start()
+        if self.restoring:
             return
-        if on and self._activate_mix():
+        if not ((self.player.solo - previous) - {"click"}):
+            if changed - {"click"} and self.play_start is not None and self._needs_parts(self.settings()):
+                if not self._activate_mix() and not self.player.src[1].keys() - {"click"}:
+                    self._request_parts()
             return
-        if on and self._request_parts():
+        if self._activate_mix():
             return
-        if on and not self.player.src[1].keys() - {"click"} and self.play_start is not None:
+        if self._request_parts():
+            return
+        if not self.player.src[1].keys() - {"click"} and self.play_start is not None:
             self._restart_preview(separate=True)  # the playing preview has no parts yet
-        elif on and self._full_stems() is None and not self.sep_job:
+        elif self._full_stems() is None and not self.sep_job:
             self.status.setText(_("Соло заработает, когда песня разделится на дорожки"))
 
     def _set_semis(self, n: int):
@@ -3244,9 +4135,12 @@ class Window(QMainWindow):
             self._speed_bpm(t)
         bar = w._bar_at(t)
         # Reserve the sign cell even at zero so crossing the downbeat never shifts the digits.
-        self.lcd_time.setText(("−" if t < 0 else "\u2007") + fmt_time(abs(t))[:-1] + "\u2007")
+        shown = self.session_status[1] if self.session_status else t
+        self.lcd_time.setText(("−" if shown < 0 else "\u2007") + fmt_time(abs(shown))[:-1] + "\u2007")
         self._practice_clock(t, bar)
-        icon = "stop" if self.play_start is not None else "play"
+        session = self.take_panel is not None and (self.take_panel.capturing() or
+                    (self._take_mode == "reamp" and self.take_panel.busy()))
+        icon = "stop" if self.play_start is not None or session else "play"
         if icon != self.play_b.property("playState"):  # this runs on every playback tick
             self.play_b.setProperty("playState", icon)
             self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance()), self.play_b.iconSize().width()))
@@ -3297,9 +4191,9 @@ class Window(QMainWindow):
 
     def _zoom(self, k: float):
         w = self.wave
-        mid = w.cursor_t if w.cursor_t is not None else (w.v0 + w.v1) / 2
-        half = min(max((w.v1 - w.v0) * k, 0.3), max(w.duration + 10, 10)) / 2
-        w.show_range(mid - half, mid + half)
+        mid = w._display(w.cursor_t) if w.cursor_t is not None else (w._display(w.v0) + w._display(w.v1)) / 2
+        half = min(max(w._display_span() * k, 0.3), max(w.duration + 10, 10)) / 2
+        w.show_range(w._source(mid - half), w._source(mid + half))
 
     def _zoom_fit(self):
         self.wave.show_range(self.wave.first_click() - 1.0, self.wave.duration + 1.0)
@@ -3312,7 +4206,7 @@ class Window(QMainWindow):
 
     def _tempo_card(self) -> QWidget:
         """Keep tempo controls together regardless of the width of the panel."""
-        self.bpm_spin = QDoubleSpinBox(decimals=2, minimum=30, maximum=320, singleStep=0.1)
+        self.bpm_spin = TempoSpin(decimals=2, minimum=30, maximum=320, singleStep=0.1)
         self.bpm_spin.setKeyboardTracking(False)
         self.bpm_spin.valueChanged.connect(self._bpm_edited)
         spin, size, width = self.bpm_spin, 36, 150
@@ -3363,6 +4257,15 @@ class Window(QMainWindow):
         note_panel = QWidget()
         note_layout = QVBoxLayout(note_panel)
         note_layout.addWidget(self.note_text)
+        self.show_first_b = QPushButton(_("Показать первую долю"), clicked=lambda: self._inspect_beat())
+        note_layout.addWidget(self.show_first_b)
+        self.grid_rows = []
+        self.grid_comparison = QTextBrowser(visible=False, openLinks=False)
+        self.grid_comparison.anchorClicked.connect(lambda url: self._inspect_beat(int(url.fragment())))
+        note_menu.aboutToShow.connect(self._show_grid_comparison)
+        self.grid_comparison.setAccessibleName(_("Сравнение сеток"))
+        self.grid_comparison.setFixedWidth(350)
+        note_layout.addWidget(self.grid_comparison)
         note_layout.addWidget(studio.close_button(note_menu), 0, Qt.AlignLeft)
         detail.setDefaultWidget(note_panel)
         note_menu.addAction(detail)
@@ -3435,6 +4338,12 @@ class Window(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "header"):
             compact = event.size().width() < 1340
+            self.selection_time.setVisible(event.size().width() >= 1660)
+            tight = event.size().width() < 1420
+            if tight != getattr(self, "_compact_edits", None):
+                self._compact_edits = tight
+                self.edit_tools.setStyleSheet(
+                    "QWidget#editTools QPushButton#tool {padding:5px 4px;}" if tight else "")
             if compact != getattr(self, "_compact_footer", False):
                 self._compact_footer = compact
                 self.mix_footer.setSpacing(3 if compact else 5)
@@ -3445,7 +4354,7 @@ class Window(QMainWindow):
                 """ if compact else "")
             for title in self.transport.findChildren(QLabel, "groupTitle"):
                 title.setVisible(not compact)
-            large = event.size().width() >= 1500 and event.size().height() >= 850
+            large = event.size().width() >= 1660 and event.size().height() >= 850
             if getattr(self, "_large_transport", None) != large:
                 self._size_transport(large)
                 for panel in self.click_panels:
@@ -3468,8 +4377,11 @@ class Window(QMainWindow):
             self.count_strip.setFixedHeight(20 if short else 34)
             self.wave.setMinimumHeight(46 if short else 110)
             self.wave.overview.setFixedHeight(29 if short else 46)
-            self.editor_split.widget(0).layout().setSpacing(4 if short else 8)
+            # The tall layout must still allow a direct resize to 720p on Windows.
+            self.editor_split.widget(0).layout().setSpacing(4 if short else 6)
             self.editor_split.parentWidget().layout().setSpacing(4 if short else 8)
+            self._compact_studio()
+            self._place_mixer()
             self.console.setMaximumHeight(372 if short else max(510, int(event.size().height() * .60)))
             self.tempo_card.layout().setSpacing(0 if short else 3)
             self.fit_timer.start()
@@ -3488,7 +4400,9 @@ class Window(QMainWindow):
         # Clamp after layout. QSplitter can reserve the old mixer height beyond the new panel.
         top, bottom = self.editor_split.sizes()
         limit = self.console.maximumHeight()
-        needed = self.console.widget().minimumSizeHint().height() + 2
+        needed = self.console.widget().minimumSizeHint().height() + 4
+        if self._take_mode != "play":
+            needed = max(needed, self.play_console.minimumSizeHint().height()+4)
         preferred = bottom
         if not self.manual_split:
             # Reserve space for the overview and transport. Keep the wave close to a quarter of the window.
@@ -3497,6 +4411,85 @@ class Window(QMainWindow):
         target = min(max(preferred, needed), limit)
         if target != bottom:
             self.editor_split.setSizes([max(0, top + bottom - target), target])
+
+    def _show_console(self):
+        studio = self._take_mode != "play" and not self.mix_shortcut.isChecked()
+        target = self.studio_console if studio else self.play_console
+        if self.console.widget() is not target:
+            previous = self.console.takeWidget()
+            previous.setParent(self)
+            previous.hide()
+            self.console.setWidget(target)
+            target.show()
+        self._compact_studio()
+        self._place_mixer()
+
+    def _compact_studio(self):
+        compact = self.width() < 1660
+        self.reset_tempo_map_b.setAccessibleName(_("Сбросить темпотрек"))
+        self.reset_tempo_map_b.setText("↺" if compact else _("Сбросить темпотрек"))
+        label = _("Назад") if self.mix_shortcut.isChecked() else _("Микшер")
+        self.mix_shortcut.setText(label)
+        if not self.mix_shortcut.isChecked():
+            self.mix_shortcut.setFixedWidth(self.mix_shortcut.sizeHint().width())
+        self.mix_shortcut.setAccessibleName(label)
+        self.mix_shortcut.setToolTip(label if self.mix_shortcut.isChecked() else _("Микшер и отсчёт"))
+        self.match_b.setVisible(self._take_mode != "reamp")
+        self.match_b.setText("Guitar Match" if compact else _("Подогнать мою гитару…"))
+
+    def _place_mixer(self):
+        wide = (self._take_mode != "reamp" and self.console.widget() is self.studio_console and self.width() >= 1750)
+        if wide and self.mixer.parentWidget() is not self.studio_console:
+            self.studio_console.layout().addWidget(self.mixer, 2)
+            self.mixer.show()
+        elif not wide and self.mixer.parentWidget() is not self.play_console:
+            self.play_console.layout().addWidget(self.mixer, 0, 2, 2, 1)
+            self.mixer.show()
+
+    def _set_mode(self, mode):
+        if self.take_panel is not None and self.take_panel.capturing() and self._take_mode != mode:
+            self.mode_buttons.set_value(self._take_mode)
+            if mode != "play":
+                self.status.setText(_("Сначала остановите запись или реампинг."))
+                return
+            self.mix_shortcut.setChecked(True)
+            self._show_console()
+            return
+        if mode != "play":
+            if self.job or self.pcm is None or not (self.current and self.current.analysis and self.current.key):
+                self.mode_buttons.set_value(self._take_mode)
+                self.status.setText(_("Сначала откройте песню"))
+                return
+            if self.take_panel is None:
+                from .takes import record_panel
+                self.take_panel = record_panel(self, mode)
+                if self.take_panel is None:
+                    self.mode_buttons.set_value(self._take_mode)
+                    return
+                self.studio_console.layout().insertWidget(0, self.take_panel, 5)
+            self.take_panel.set_mode(mode)
+        elif self.take_panel is not None:
+            self.take_panel.cancel_prepare()
+            if self.take_panel.busy():
+                self.take_panel.finish()
+        self._take_mode = mode
+        if self.take_panel is not None:
+            self.take_panel.show_channel(mode != "play")
+            self._dim_channels()
+        self.mode_buttons.set_value(mode)
+        self.mix_shortcut.setChecked(False)
+        self.mix_shortcut.setEnabled(mode != "play")
+        self._show_console()
+        self._sync_transport_loop()
+
+    def _close_studio(self):
+        if self.take_panel is not None:
+            self.take_panel.shutdown()
+            self.take_panel.hide()
+            self.studio_console.layout().removeWidget(self.take_panel)
+            self.take_panel.deleteLater()
+            self.take_panel = None
+            self._set_mode("play")
 
     def _editor(self) -> QWidget:
         self.warning = QLabel(objectName="warning")
@@ -3538,7 +4531,17 @@ class Window(QMainWindow):
             button.setProperty("glyph", kind)
             button.setIconSize(QSize(16, 16))
             button.setIcon(glyph(kind, self.palette().text().color(), 16))
-        for button in (self.selection_b, self.selection_actions, self.saved_loops_b, trainer):
+        self.in_button = QPushButton("I", objectName="tool", clicked=lambda: self._mark_boundary(0))
+        self.out_button = QPushButton("O", objectName="tool", clicked=lambda: self._mark_boundary(1))
+        self.fold_button = QPushButton("✂", objectName="tool", checkable=True, clicked=self._fold_cuts)
+        for button, title in ((self.in_button, _("Начало выделения")), (self.out_button, _("Конец выделения")),
+                              (self.fold_button, _("Скрыть вырезы"))):
+            button.setFixedWidth(26)
+            button.setStyleSheet("padding:0; border-radius:11px; font-weight:700;")
+            button.setAccessibleName(title)
+            button.setToolTip(title)
+        for button in (self.selection_b, self.in_button, self.out_button, self.selection_actions,
+                       self.fold_button, self.saved_loops_b, trainer):
             primary.addWidget(button)
         edit_tools.addWidget(group)
         annotations = QFrame(objectName="editGroup")
@@ -3570,6 +4573,28 @@ class Window(QMainWindow):
             quick.addWidget(action)
         self.quick_actions.hide()
         edit_tools.addWidget(self.selection_time)
+        edit_tools.addStretch()
+        self._take_mode = "play"
+        self.take_panel = None
+        self.mode_buttons = Segmented([(_("Играть"), "play"), (_("Запись"), "record"),
+                                       (_("Реампинг"), "reamp")], rounded=True)
+        self.mode_buttons.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.mode_buttons.changed.connect(self._set_mode)
+        edit_tools.addWidget(self.mode_buttons)
+        mode_style = """
+            QPushButton { border:0; border-radius:18px; padding:6px 13px; min-height:24px;
+                font-weight:600; font-size:15px; background:transparent; }
+            QPushButton:hover {background:rgba(90,156,221,45);}
+            QPushButton:checked {background:#42baff; color:#102339;}
+        """
+        self.mode_buttons.setStyleSheet(mode_style)
+        self.mix_shortcut = QPushButton(_("Микшер и отсчёт"), checkable=True, objectName="tool",
+                                        toolTip=_("Микшер и отсчёт"), accessibleName=_("Микшер и отсчёт"))
+        self.mix_shortcut.setStyleSheet(mode_style)
+        self.mix_shortcut.setEnabled(False)
+        self.mix_shortcut.clicked.connect(self._show_console)
+        edit_tools.addWidget(self.mix_shortcut)
+        self.session_status = None
         edit_tools.addStretch()
         for b in (glyph_button("minus", _("Отдалить"), lambda: self._zoom(2.0)),
                   glyph_button("plus", _("Приблизить"), lambda: self._zoom(0.5)),
@@ -3661,6 +4686,9 @@ class Window(QMainWindow):
                              toolTip=_("Снять Mute и Solo со всех инструментов. Прежние уровни громкости сохранятся."))
         unmute.setCursor(Qt.PointingHandCursor)
         self.mutes = []
+        self.mute_b = {}
+        self.last_levels = {}
+        self.bottomed = set()
         self.pans, self.minis = {}, {}
         self.meters = {}
         self.parts: dict[str, QSlider] = {}
@@ -3692,7 +4720,7 @@ class Window(QMainWindow):
         popup.setDefaultWidget(picker)
         menu.addAction(popup)
         self.channel_status = {}
-        strips = QVBoxLayout()
+        self.take_strips = strips = QVBoxLayout()
         strips.setContentsMargins(0, 0, 0, 0)
         strips.setSpacing(1)
         self.channel_icons = {}
@@ -3700,12 +4728,16 @@ class Window(QMainWindow):
             s = self.parts[name] = Fader(_(label), MUTE, BOOST)
             s.setValue(0)
             gain = self.part_l[name] = GainLabel(s, 66)
-            solo = QPushButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus,
-                               toolTip=_("Соло оставляет в прослушивании только эту дорожку"),
+            solo = MixButton("S", objectName="solo", checkable=True, focusPolicy=Qt.TabFocus,
+                               toolTip=_("Слушать выбранные дорожки. Shift + S оставляет только эту."),
                                accessibleName=_("Соло: {part}", part=_(label)))
-            solo.toggled.connect(self._solo)
             self.solo_b[name] = solo
-            self.mutes.append(MuteButton(s, _(tip)))
+            mute = self.mute_b[name] = MixButton("M", objectName="mute", checkable=True, focusPolicy=Qt.TabFocus,
+                toolTip=_(tip) + ". " + _("Shift + M выключает остальные дорожки."), accessibleName=_(tip))
+            self.mutes.append(mute)
+            for button, is_solo in ((mute, False), (solo, True)):
+                button.toggled.connect(lambda on, k=name, mode=is_solo: self._switch_mix(k, mode, on))
+                button.shifted.connect(lambda k=name, mode=is_solo: self._switch_mix(k, mode, True, True))
             meter = self.meters[name] = Meter()
             meter.setAccessibleName(_(label))
             symbol = QLabel(alignment=Qt.AlignCenter)
@@ -3750,11 +4782,13 @@ class Window(QMainWindow):
         self.suppress_lead = Switch(_("Приглушить соло-гитару (эксперимент)"))
         self.suppress_lead.setToolTip(_("Использует готовую гитарную дорожку. Результат зависит от сведения записи."))
         self.suppress_lead.toggled.connect(self._lead_toggled)
+        self.match_b = QPushButton(_("Подогнать мою гитару…"), objectName="tool", clicked=self._guitar_match)
+        self.match_b.setToolTip(_("Сравнить запись своей гитары с гитарой из песни и получить настройки эквалайзера"))
         pauses, v = self._panel()
         self.fill = Switch(_("Заполнение пауз"), pref_bool(FILL_KEY, True))
         self.fill.setToolTip(_("Заполнять тихие такты выбранным звуком"))
         self.fill_build = Segmented([(_("Ровный"), False), (_("Нарастание"), True)],
-                                    pref_bool(FILL_BUILD_KEY, False), stretch=True, rounded=True)
+                                    default_pause_build(), stretch=True, rounded=True)
         self.fill_build.setAccessibleName(_("Рисунок"))
         self._line(v, QLabel(_("Паузы"), objectName="cardTitle"), None, self.fill,
                    self._icon_button("reset", _("Сбросить настройки пауз"), self._reset_pauses))
@@ -3799,8 +4833,8 @@ class Window(QMainWindow):
 
         for w in (self.volume, *self.parts.values()):
             w.valueChanged.connect(self._labels)
-        for w in self.parts.values():
-            w.valueChanged.connect(self._gains)
+        for name, w in self.parts.items():
+            w.valueChanged.connect(lambda value, k=name: self._gains(k, value))
         self.trim.toggled.connect(self._refresh)
         self.fill.toggled.connect(self._fill_toggled)
         self.click_all.toggled.connect(self._click_all_toggled)
@@ -3812,6 +4846,8 @@ class Window(QMainWindow):
         self.wave.zonesEdited.connect(self._zones_edited)
         self.wave.zoneClicked.connect(self._edit_zone)
         self.wave.spanSelected.connect(self._span_selected)
+        self.wave.fadeChanged.connect(self._set_fade)
+        self.wave.seamRequested.connect(self._lane_menu)
         self.wave.loopResized.connect(self._resize_loop)
         self.wave.waveMenu.connect(self._wave_menu)
         self.wave.markerMenu.connect(self._marker_menu)
@@ -3843,7 +4879,10 @@ class Window(QMainWindow):
             self.presets.addAction(text, lambda checked=False, part=target: self._preset(part))
         self.presets.addSeparator()
         self.presets.addAction(self.views["stems"])
-        self._line(mixer_layout, QLabel(_("Микшер"), objectName="cardTitle"), None, self.ab, presets, self.tracks)
+        self.eq_b = QPushButton("EQ", objectName="small", checkable=True, toolTip=_("Эквалайзер дорожек"))
+        self.eq_b.clicked.connect(lambda: studio.equalizer(self))
+        self._line(mixer_layout, QLabel(_("Микшер"), objectName="cardTitle"), None,
+                   self.ab, presets, self.eq_b, self.tracks)
         mixer_layout.addLayout(strips, 1)
         lead = ClickLabel(_("Приглушить соло-гитару"), objectName="leadTitle")
         status = LeadStatus()
@@ -3853,24 +4892,43 @@ class Window(QMainWindow):
             label.clicked.connect(self.suppress_lead.click)
         self.mix_footer = self._line(mixer_layout, self.suppress_lead, lead, status, None, unmute, reset_b, save_b)
         self.click_panels = (count, self.metro_card, pauses)
+        # Reamp has its own inline match controls. Keep the toolbar geometry
+        # stable when its shortcut is hidden or Mixer changes to Back.
+        policy = self.match_b.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.match_b.setSizePolicy(policy)
+        edit_tools.addWidget(self.match_b)
 
         page = QWidget()
         v = QVBoxLayout(page)
         v.setContentsMargins(16, 3, 16, 5)
         v.setSpacing(8)
-        tools = QFrame(objectName="editTools")
+        tools = self.edit_tools = QFrame(objectName="editTools")
         edit_tools.setSpacing(5)
         edit_tools.setContentsMargins(6, 4, 6, 4)
         tools.setLayout(edit_tools)
-        v.addWidget(self._tool_strip(tools))
         v.addWidget(self.lane)
         self.wave.chords = practice_view.Chords(self.wave)
         self.wave.chords.setVisible(self.views["chords"].isChecked())
         v.addWidget(self.wave.chords)
-        self.wave.edit_lanes = [EditLane(self.wave, loops) for loops in (True, False)]
-        for lane in self.wave.edit_lanes:
-            lane.menuRequested.connect(self._lane_menu)
-            v.addWidget(lane)
+        self.wave.edit_lane = EditLane(self.wave)
+        self.wave.edit_lane.menuRequested.connect(self._lane_menu)
+        v.addWidget(self.wave.edit_lane)
+        badge = self.wave.loop_badge = glyph_button(
+            "loop", _("Щёлкните по петле, чтобы изменить её или удалить."), self._loop_menu,
+            name="loopBadge", color=QColor("white"), size=17)
+        badge.setParent(self.wave)
+        badge.setFixedSize(32, 22)
+        badge.setCheckable(True)
+        badge.setStyleSheet("""
+            QPushButton#loopBadge { background:#526579; border:1px solid #a5b4c4;
+                border-radius:10px; padding:0; min-width:0; min-height:0; }
+            QPushButton#loopBadge:checked { background:#086bc4; border-color:#8eceff; }
+            QPushButton#loopBadge:hover { background:#2186df; }
+        """)
+        badge.setContextMenuPolicy(Qt.CustomContextMenu)
+        badge.customContextMenuRequested.connect(self._loop_menu)
+        badge.hide()
         waveform = QWidget()
         top = QVBoxLayout(waveform)
         top.setContentsMargins(0, 0, 0, 0)
@@ -3881,6 +4939,7 @@ class Window(QMainWindow):
         overview.markerClicked.connect(self._goto_marker)
         overview.markerMoved.connect(self._move_marker)
         top.addWidget(overview)
+        top.addWidget(self._tool_strip(tools))
         self.transport = self._transport()
         self.transport_strip = self._tool_strip(self.transport)
         top.addWidget(self.transport_strip)
@@ -3904,6 +4963,10 @@ class Window(QMainWindow):
         controls.setRowStretch(0, 6)
         controls.setRowStretch(1, 5)
         self.console = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        self.play_console = bottom
+        self.studio_console = QWidget(self)
+        self.studio_console.hide()
+        QHBoxLayout(self.studio_console).setContentsMargins(0, 0, 0, 0)
         self.console.setWidget(bottom)
         self.editor_split = QSplitter(Qt.Vertical, childrenCollapsible=False, handleWidth=9)
         self.editor_split.addWidget(waveform)
@@ -3960,7 +5023,29 @@ class Window(QMainWindow):
         self.update_b = QPushButton("↓", objectName="update", clicked=self._update_action)
         self.update_b.setFocusPolicy(Qt.TabFocus)
         self.update_b.setCursor(Qt.PointingHandCursor)
-        sb.addWidget(self.status, 1)
+        progress_row = QWidget()
+        progress_layout = QHBoxLayout(progress_row)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(10)
+        self.backing_caption = QLabel()
+        pulse = QProgressBar(minimum=0, maximum=0, textVisible=False)
+        pulse.setFixedSize(92, 4)
+        pulse.setStyleSheet("QProgressBar {border:0; border-radius:2px; background:rgba(120,145,165,60)}"
+                            "QProgressBar::chunk {background:#22adff; border-radius:2px}")
+        cancel = QPushButton(_("Отмена"), objectName="cancelBacking")
+        cancel.setFixedHeight(22)
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.setStyleSheet("QPushButton {padding:0 10px; border-radius:11px; border:1px solid rgba(120,145,165,120)}"
+                             "QPushButton:hover {background:rgba(120,145,165,50)}")
+        for control_widget in (pulse, self.backing_caption, cancel):
+            progress_layout.addWidget(control_widget)
+        cancel.clicked.connect(lambda: self.take_panel and self.take_panel.cancel_prepare())
+        progress_layout.addStretch()
+        self.status_stack = QStackedWidget()
+        self.status_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_stack.addWidget(self.status)
+        self.status_stack.addWidget(progress_row)
+        sb.addWidget(self.status_stack, 1)
         sb.addPermanentWidget(self.reveal_b)
 
         # Badge and version share one widget, so the status bar's item spacing stays out from between them.
@@ -3988,6 +5073,7 @@ class Window(QMainWindow):
 
     def _prefs(self):
         run_dialog(PrefsDialog(self))
+        self.check_music_access()
 
     def _change_resource_mode(self, enabled):
         self.preloaded = None
@@ -3997,6 +5083,96 @@ class Window(QMainWindow):
         self._cancel_preview()
         self.ready_preview = None
         self._queue_preview()
+
+    def open_proxy_link(self, link: str):
+        from .core import cloud
+
+        if cloud.key_pending() and not getattr(self, "key_read_complete", False):
+            self.waiting_proxy = link
+            return
+        if not cloud_key():
+            self.status.setText(_("Чтобы настроить прокси, сначала добавьте ключ Count-In."))
+            return
+        try:
+            authority, username = cloud.proxy_link(link)
+        except ValueError:
+            QMessageBox.warning(self, _("Прокси для облака"), _("Не удалось прочитать ссылку на прокси."))
+            return
+        dialog = getattr(self, "proxy_link_dialog", None)
+        if dialog is not None:
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        dialog = self.proxy_link_dialog = ProxyLinkDialog(self, authority, username)
+        dialog.accepted.connect(self.check_music_access)
+        dialog.finished.connect(self._proxy_link_closed)
+        dialog.open()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _proxy_link_closed(self, _result):
+        self.proxy_link_dialog.deleteLater()
+        self.proxy_link_dialog = None
+
+    def _cloud_key(self):
+        run_dialog(CloudKeyDialog(self))
+        self.check_music_access()
+
+    # --- music search: shown once the server confirms the stored key allows it ---
+
+    def check_music_access(self):
+        from .core import cloud
+
+        self.key_job = Job(lambda _job: cloud.key())
+        self.key_job.signals.done.connect(self._key_ready)
+        QThreadPool.globalInstance().start(self.key_job)
+
+    def _key_ready(self, token):
+        from .core import cloud
+
+        if self.sender() is not self.key_job.signals or token != cloud.known_key():
+            return
+        self.key_read_complete = True
+        if link := getattr(self, "waiting_proxy", None):
+            self.waiting_proxy = None
+            self.open_proxy_link(link)
+        self.music_check = token
+        if not token:
+            self._music_access((None, False))
+            return
+        job = Job(lambda _job: (token, bool(cloud.me(token).get("music_search"))))
+        job.signals.done.connect(self._music_access)
+        job.signals.failed.connect(self._music_refused)
+        self.music_job = job
+        QThreadPool.globalInstance().start(job)
+
+    def _music_access(self, result):
+        token, allowed = result
+        if token != self.music_check:  # a late answer for a key replaced since
+            return
+        self.music_token = token if allowed else None
+        self.music_b.setVisible(allowed)
+        self.music_a.setVisible(allowed)
+
+    def _music_refused(self, _error: str):
+        if self.sender() is self.music_job.signals:
+            self._music_access((self.music_check, False))
+
+    def _open_music(self):
+        if not self.music_token or self.job or self.music_dialog is not None:
+            return
+        from .music_dialog import MusicDialog
+
+        # open() rather than exec(): PySide6 crashed closing a nested exec() of this dialog
+        self.music_dialog = MusicDialog(self, self.music_token, Job)
+        self.music_dialog.finished.connect(self._music_closed)
+        self.music_dialog.open()
+
+    def _music_closed(self, result):
+        dialog, self.music_dialog = self.music_dialog, None
+        if result == QDialog.DialogCode.Accepted and dialog.path:
+            self.open_files([dialog.path])
+        dialog.deleteLater()
 
     def _about(self):
         QMessageBox.about(self, _("О программе Count-In"), (
@@ -4197,7 +5373,7 @@ class Window(QMainWindow):
             return
         if not self.models_warm:
             self.models_warm = True
-            threading.Thread(target=lambda: __import__("sounddevice"), name="portaudio", daemon=True).start()
+            threading.Thread(target=audio_devices.driver, name="portaudio", daemon=True).start()
         self._reset_track()
         self.restoring = True
         try:
@@ -4286,7 +5462,7 @@ class Window(QMainWindow):
         notes = [translate(n) for n in a.notes]
         if a.manual:
             notes.append(_("Ритм не определён. Выставь BPM и маркер «1» вручную."))
-        elif a.confidence < 0.4:
+        elif a.confidence < an.LOW_CONFIDENCE:
             notes.insert(0, _("детектор не уверен, проверьте маркер «1» на слух"))
         message = "; ".join(notes)
         self.note_text.setText(message)
@@ -4356,7 +5532,7 @@ class Window(QMainWindow):
                      for z in t.zones or [] if z.kept)
         return (t.bpm, t.bpm_manual, t.t0, kept,
                 tuple(t.dismissed_times), tuple(t.markers), tuple(t.sections), t.edits, t.cut_fade_ms, t.saved_loops,
-                t.guitar_import, *self._stored_loop(), t.legacy_guitar_import)
+                t.guitar_import, *self._stored_loop(), t.legacy_guitar_import, t.fades)
 
     def _snap_undo(self):
         if not (self.current and self.current.analysis):
@@ -4386,6 +5562,7 @@ class Window(QMainWindow):
         t.guitar_import = state[10]
         self.loop, self.loop_rate, self.loop_on = state[11:14]
         t.legacy_guitar_import = state[14]
+        t.fades = state[15]
         self.trainer_steps = self.player.laps = 0
         self.wave.markers = t.markers
         self.restoring = True  # the views below report changes that are this very step
@@ -4414,8 +5591,10 @@ class Window(QMainWindow):
         state = {
             "channel_visibility": self.channel_overrides.copy(),
             "eq": self.player.eq,
+            "eq_banks": self.player.eq_banks,
             "trainer": [self.train_step, self.train_limit, self.train_laps, self.train_rest],
-            "rhythm_version": 1, "sections": [vars(s) for s in t.sections],
+            "rhythm_version": 2, "sections": [vars(s) for s in t.sections],
+            "automatic_sections": t.sections == t.proposed and not t.guitar_import,
             "dismissed_times": t.dismissed_times,
             "bpm": t.bpm, "bpm_manual": t.bpm_manual, "t0": t.t0,
             "style": self.style_seg.value() if self.style_seg.value() != "midi" else "buildup",
@@ -4423,7 +5602,8 @@ class Window(QMainWindow):
             "bars": self.bars_seg.value(), "meter": self.settings().meter, "volume": self.volume.value(),
             COUNT_VOLUME_KEY: self.volume.value(), "count_voice": self.count_voice.currentData(),
             "pans": {k: pan.value() for k, pan in self.pans.items()},
-            "parts": {k: s.value() for k, s in self.parts.items()}, "speed": self.speed, "semis": self.semis,
+            "parts": self._stored_levels(), "muted": sorted(self._muted_parts()),
+            "speed": self.speed, "semis": self.semis,
             "click_all": self.click_all.isChecked(), "click_voice": self.click_voice.value(),
             "click_db": self.click_db.value(), "fill": self.fill.isChecked(),
             "fill_voice": self.fill_voice.currentData(), "fill_db": self.fill_db.value(), "fill_bars": self.fill_bars.value(),
@@ -4434,6 +5614,7 @@ class Window(QMainWindow):
             "loop_count": self.loop_count_a.isChecked(), "suppress_lead": self.suppress_lead.isChecked(),
             "saved_loops": [vars(loop) for loop in t.saved_loops],
             "cut_fade_ms": t.cut_fade_ms, "markers": [list(m) for m in t.markers],
+            "audio_fades": [vars(f) for f in t.fades], "hide_cuts": t.hide_cuts,
             "audio_edits": [vars(e) for e in t.edits], "selection": self.wave.sel,
         }
         if imported := t.guitar_import:
@@ -4458,9 +5639,9 @@ class Window(QMainWindow):
             return
         self.restoring = True
         try:
-            if isinstance(d.get("eq"), dict):
-                self.player.eq = {k:tuple(v) for k,v in d["eq"].items() if k in self.parts and k != "click"
-                                  and isinstance(v, list) and len(v)==3 and all(type(n) is int and -12<=n<=12 for n in v)}
+            self.player.eq = tone.restore(d.get("eq"), self.parts)
+            self.player.eq_banks = tone.restore_banks(d.get("eq_banks"), self.parts)
+            self.eq_b.setChecked(bool(self.player.eq))
             config = d.get("trainer")
             if isinstance(config,list) and len(config)==4 and all(
                     type(v) is int and a<=v<=b for v,(a,b) in zip(config,[(1,30),(50,150),(1,100),(0,30)])):
@@ -4473,9 +5654,8 @@ class Window(QMainWindow):
             voice = self.count_voice.findData(d.get("count_voice"))
             if voice >= 0:
                 self.count_voice.setCurrentIndex(voice)
-            for k, v in (d.get("parts") or {}).items():
-                if k in self.parts:
-                    self.parts[k].setValue(int(v))
+            if isinstance(d.get("parts"), dict):
+                self._restore_levels(d["parts"], d.get("muted", []))
             if isinstance(d.get("pans"), dict):
                 for name, pan in self.pans.items():
                     value = d["pans"].get(name, 0)
@@ -4497,7 +5677,15 @@ class Window(QMainWindow):
             self.threshold.setValue(int(d.get("threshold", self.threshold.value())))
             saved = tempo.from_json(d.get("sections"), t.duration)
             if saved:
-                t.sections = saved
+                # Older files have no explicit provenance. Require an exact
+                # match to the former detector, including every split and shift.
+                automatic = (d.get("rhythm_version") == 1 and saved == t.legacy_proposed
+                             or d.get("rhythm_version") == 2 and d.get("automatic_sections") is True)
+                if (automatic and t.proposed and not d.get("guitar_import")
+                        and not t.bpm_manual and t.t0 == t.analysis.first_downbeat):
+                    t.sections = list(t.proposed)
+                else:
+                    t.sections = saved
             else:
                 lead = tempo.index(t.sections, t.t0)
                 t.sections[lead] = replace(t.sections[lead], anchor=t.t0)
@@ -4534,6 +5722,8 @@ class Window(QMainWindow):
                     owned = tuple(mark for mark in t.markers if isinstance(marks, list) and list(mark) in marks)
                     t.guitar_import = GuitarProImport(tuple(sections), first, bool(imported.get("bpm_manual")), owned)
             t.edits = timeline.from_json(d.get("audio_edits"), t.duration)
+            t.fades = timeline.valid_fades(d.get("audio_fades"), t.duration, t.edits)
+            t.hide_cuts = d.get("hide_cuts") is True
             fade = d.get("cut_fade_ms")
             if isinstance(fade, (int, float)) and 0 <= fade <= 100:
                 t.cut_fade_ms = float(fade)
@@ -4595,10 +5785,72 @@ class Window(QMainWindow):
         self.lane.set_sections(t.sections, self.section_i, overrides)
         self._enable_tempo_reset()
 
+    def _compare_grids(self, t):
+        rows = tempo.grid_differences(t.bars, t.proposed_bars) if t.bars is not t.proposed_bars else []
+        self.grid_rows = rows
+        self.grid_comparison.setVisible(bool(rows))
+        note = self.note_text.text()
+        self.note_text.setVisible(bool(note))
+        self.beat_note.setVisible(bool(note or rows))
+        self.beat_note.setText("⚠ BPM" if rows else "⚠ " + _("Доля 1"))
+        self.beat_note.setToolTip(_("Сетка отличается от автоматической. Сравнить") if rows else note)
+        if self.beat_note.menu().isVisible():
+            self._show_grid_comparison()
+
+    def _inspect_beat(self, row=None):
+        self.beat_note.menu().close()
+        t, w = self.current, self.wave
+        if not (t and t.sections and self.pcm is not None) or self.job:
+            return
+        if row is None:
+            at = w.t0 if w.t0 is not None else t.t0
+            start = next((c.time for c in w.clicks if c.lane == "count" and c.time < at), at)
+        else:
+            if not 0 <= row < len(self.grid_rows):
+                return
+            at = start = self.grid_rows[row][0]
+        i = tempo.index(t.sections, at)
+        period = t.sections[i].period
+        w.show_range(min(start - .25 * period, at - 2 * period), at + 6 * period)
+        # Inspecting the grid must not seek or restart an active transport.
+        if self.play_start is None and not self.want_play and not (self.take_panel and self.take_panel.busy()):
+            w.set_playhead(self._playable(start), snap=False)
+        self.section_i, self.tempo_span = i, None
+        self._section_values()
+        self._show_detector()
+
+    def _show_grid_comparison(self):
+        rows = self.grid_rows
+        if not rows:
+            return
+        heading = _("Текущая и автоматическая сетки")
+        columns = (_("Время"), _("Сейчас"), _("Авто"), _("Сдвиг"))
+        caption = _("Темп в BPM. Сдвиг до ближайшего автоматического клика в мс. Плюс означает, что текущий клик позже.")
+        cells = "".join(f"<th>{s}</th>" for s in columns)
+        color = "#8ebdff" if is_dark(QApplication.instance()) else "#0759af"
+        content = "".join(f'<tr><td><a href="#{i}" style="color:{color}">{fmt_time(at)}</a></td>'
+                          f"<td>{p:.1f}</td><td>{q:.1f}</td><td>{delta*1000:+.0f}</td></tr>"
+                          for i, (at, p, q, delta) in enumerate(rows))
+        self.grid_comparison.setFixedHeight(min(275, 155 + 26 * len(rows)))
+        self.grid_comparison.setHtml(f"<b>{heading}</b><p>{caption}</p>"
+                                     f"<table width='100%' cellspacing='4'><tr>{cells}</tr>{content}</table>")
+
     def _regrid(self):
         t = self.current
         kept = [(z, zn.bounds(t.bars, z)) for z in t.zones or [] if z.kept]
-        t.bars = tempo.bars(t.sections, t.analysis.beats, t.t0, t.duration)
+        if (t.proposed_bars and t.sections == t.proposed and t.t0 == t.analysis.first_downbeat
+                and not t.bpm_manual and not t.guitar_import):
+            t.bars = t.proposed_bars
+        elif (t.proposed_bars and t.proposed and not t.bpm_manual and not t.guitar_import
+              and t.sections == [replace(t.proposed[0], anchor=t.t0), *t.proposed[1:]]
+              and any(e.start == 0 and e.speed is None and 0 < t.t0 - e.end <= .0021 for e in t.edits)
+              and abs(t.t0 - t.proposed_bars[0].start) <= .03):
+            # The attack changes only the first beat. Keep drum corrections throughout the song.
+            first = t.proposed_bars[0]
+            t.bars = [replace(first, start=t.t0, beats=[t.t0, *first.beats[1:]]), *t.proposed_bars[1:]]
+        else:
+            t.bars = tempo.bars(t.sections, t.analysis.beats, t.t0, t.duration)
+        self._compare_grids(t)
         t.bpm = t.sections[tempo.index(t.sections, t.t0)].bpm
         t.zones = [zn.mapped(z, t.bars, a, b) for z, (a, b) in kept] if t.bars else []
         t.dismissed = {i for i, bar in enumerate(t.bars)
@@ -4876,44 +6128,60 @@ class Window(QMainWindow):
         popup = QDialog(self, Qt.Popup)
         popup.setAttribute(Qt.WA_DeleteOnClose)
         popup.setWindowTitle(_("Темп и размер"))
+        studio.decorate(popup, 672, reusable=True)
+        popup.setStyleSheet(popup.styleSheet() + """
+            QPushButton { padding:6px 11px; min-height:22px; font-size:14px; }
+            QPushButton[seg] { border-radius:9px; padding:6px 10px; }
+            QPushButton#tempoTap { background:rgba(40,148,245,50); }
+            QPushButton#tempoTap:pressed { background:rgba(40,148,245,100); }
+        """)
         layout = QVBoxLayout(popup)
-        layout.setContentsMargins(0, 0, 0, 0)
-        panel, grid = card(_("Темп и размер"))
-        panel.setMinimumWidth(280)
-        layout.addWidget(panel)
-        grid.addWidget(QLabel(f"{fmt_short(a)} – {fmt_short(b)}", objectName="field"), 0, 0, 1, 2)
-        bpm = QDoubleSpinBox(minimum=min(30., section.bpm), maximum=max(320., section.bpm), decimals=2,
-                             singleStep=.1, value=section.bpm)
-        bpm.setAccessibleName("BPM")
-        bpm.setStyleSheet("QDoubleSpinBox { font-size: 22px; font-weight: 650; }")
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(11)
+        scope = Segmented([(_("Участок"), False), (_("Вся песня"), True)], False, stretch=True, rounded=True)
+        scope.layout().setSpacing(4)
+        scope.setMaximumWidth(285)
+        bounds = QLabel(objectName="secondary")
+        studio.row(layout, scope, None, bounds)
+        preview = PauseWave(self.wave.env, a, b)
+        layout.addWidget(preview)
+        bpm = TempoSpin(minimum=min(30., section.bpm), maximum=max(320., section.bpm), decimals=2,
+                        singleStep=.1, value=section.bpm, alignment=Qt.AlignCenter, accessibleName="BPM")
+        bpm.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        bpm.setFixedSize(144, 46)
+        bpm.setStyleSheet("QDoubleSpinBox { font-size:29px; font-weight:650; border:0;"
+                          " border-radius:9px; padding:0; background:rgba(118,145,176,30) }")
         initial_bpm = bpm.value()
-        unit = QLabel("♩. BPM" if rd.meter_shape(section.meter)[1] == 3 else "BPM", objectName="field")
-        grid.addWidget(unit, 1, 0)
-        grid.addWidget(bpm, 1, 1)
-        meter = QComboBox()
-        meter.addItems(list(rd.METERS))
-        if section.meter not in rd.METERS:
-            meter.addItem(section.meter)
-        meter.setCurrentText(section.meter)
+        unit = QLabel(objectName="secondary")
+        half = QPushButton("÷2", toolTip=_("Уменьшить темп вдвое"), clicked=lambda: bpm.setValue(bpm.value()/2))
+        double = QPushButton("×2", toolTip=_("Удвоить темп"), clicked=lambda: bpm.setValue(bpm.value()*2))
+        meters = list(dict.fromkeys([*rd.METERS, section.meter]))
+        meter = Segmented([(m, m) for m in meters], section.meter, stretch=True)
+        meter.layout().setSpacing(5)
         meter.setAccessibleName(_("Размер участка"))
-        grid.addWidget(QLabel(_("Размер участка"), objectName="field"), 2, 0)
-        grid.addWidget(meter, 2, 1)
         meter_touched = False
-
-        def choose_meter(_index):
-            nonlocal meter_touched
-            meter_touched = True
-            unit.setText("♩. BPM" if rd.meter_shape(meter.currentText())[1] == 3 else "BPM")
-
-        meter.activated.connect(choose_meter)
 
         def tap():
             popup.reject()
-            QTimer.singleShot(0, lambda: self._tap_span(t, (a, b)) if t.sections is sections else None)
+            QTimer.singleShot(0, self, lambda: self._tap_span(t, (a, b))
+                              if self.current is t and t.sections is sections else None)
 
-        grid.addWidget(QPushButton(_("Настучать темп участка"), objectName="tool", clicked=tap), 3, 0, 1, 2)
+        tap_button = QPushButton(_("Темп на слух"), objectName="tempoTap", clicked=tap,
+                                 toolTip=_("Настучать темп участка"))
+        controls = studio.row(layout, half, bpm, unit, double, tap_button)
+        controls.setStretch(4, 1)
+        screen = QApplication.screenAt(position) or self.screen()
+        area = screen.availableGeometry()
+        if len(meters) > 3 or area.width() < 720:
+            layout.addWidget(meter)
+        else:
+            controls.addSpacing(8)
+            controls.addWidget(meter)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        restore = None
         if span is None and t.proposed:
-            original = tempo.restore_section(sections, t.proposed, i, t.duration)
+            original = self._restored_section(t, i)
 
             def reset():
                 popup.reject()
@@ -4921,29 +6189,74 @@ class Window(QMainWindow):
                     self.section_i = i
                     self._reset_tempo()
 
-            grid.addWidget(QPushButton(_("Сбросить участок"), objectName="tool", clicked=reset,
-                                       enabled=original != sections), 4, 0, 1, 2)
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-        add_buttons(buttons, popup,
-                    QPushButton(_("Готово"), objectName="primary", default=True, clicked=popup.accept))
-        grid.addLayout(buttons, 5, 0, 1, 2)
+            restore = QPushButton(_("Сбросить участок"), clicked=reset)
+            actions.addWidget(restore)
+        actions.addStretch()
+        ok = QPushButton(_("Готово"), objectName="go", clicked=popup.accept)
+        actions.addWidget(QPushButton(_("Отмена"), clicked=popup.reject))
+        actions.addWidget(ok)
+        for button in popup.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        ok.setDefault(True)
+
+        def proposed():
+            if scope.value():
+                return tempo.constant_tempo(sections, t.t0, bpm.value())
+            value = bpm.value() if bpm.value() != initial_bpm else None
+            signature = meter.value() if meter_touched else None
+            if value is None and signature is None:
+                return sections
+            return tempo.edit_span(sections, a, b, t.duration, bpm=value, meter=signature, grid=t.bars)
+
+        def redraw():
+            candidate = proposed()
+            bars = t.bars if candidate is sections else tempo.bars(candidate, t.analysis.beats, t.t0, t.duration)
+            preview.marks = [(at, j == 0 and bar.accent) for bar in bars
+                             if bar.end > a and bar.start < b for j, at in enumerate(bar.beats) if a <= at < b]
+            preview.update()
+
+        refresh = QTimer(popup, singleShot=True, interval=65, timeout=redraw)
+
+        def changed():
+            whole = scope.value()
+            half.setEnabled(bpm.value()/2 >= bpm.minimum())
+            double.setEnabled(bpm.value()*2 <= bpm.maximum())
+            signature = section.meter if whole else meter.value()
+            unit.setText("♩. BPM" if rd.meter_shape(signature)[1] == 3 else "BPM")
+            meter.setEnabled(not whole)
+            tap_button.setEnabled(not whole)
+            if restore:
+                restore.setEnabled(not whole and original != sections)
+            bounds.setText(_("Размеры сохранятся") if whole else f"{fmt_short(a)} – {fmt_short(b)}")
+            refresh.start()
+
+        def choose_meter(_value):
+            nonlocal meter_touched
+            meter_touched = True
+            changed()
+
+        scope.changed.connect(changed)
+        meter.changed.connect(choose_meter)
+        bpm.valueChanged.connect(changed)
+        changed()
+        refresh.stop()
+        redraw()
 
         def apply():
             if t is not self.current or sections is not t.sections:
                 return
             bpm.interpretText()
-            new_bpm = bpm.value() if bpm.value() != initial_bpm else None
-            new_meter = meter.currentText() if meter_touched else None
-            if new_bpm is not None or new_meter is not None:
-                self._set_map(tempo.edit_span(sections, a, b, t.duration, bpm=new_bpm, meter=new_meter, grid=t.bars))
+            candidate = proposed()
+            if candidate is not sections:
+                if scope.value():
+                    self._set_map(candidate, bpm_manual=True)
+                else:
+                    self._set_map(candidate)
 
         popup.accepted.connect(apply)
         popup.adjustSize()
-        screen = QApplication.screenAt(position) or self.screen()
-        area = screen.availableGeometry()
-        x = min(max(position.x(), area.left()), max(area.left(), area.right() - popup.width() + 1))
-        y = position.y() + 8
+        x = min(max(position.x() - popup.width()//2, area.left()), max(area.left(), area.right() - popup.width() + 1))
+        y = self.lane.mapToGlobal(QPoint(0, self.lane.height())).y() + 5 if self.lane.isVisible() else position.y() + 8
         if y + popup.height() > area.bottom():
             y = position.y() - self.lane.height() - popup.height()
         popup.move(x, max(area.top(), y))
@@ -5079,12 +6392,17 @@ class Window(QMainWindow):
             sec = replace(t.sections[i], anchor=at, shift=0)
             self._set_map([*t.sections[:i], sec, *t.sections[i + 1:]], t0=at)
 
+    @staticmethod
+    def _restored_section(t, i):
+        marker = t.t0 if t.t0 != t.analysis.first_downbeat else None
+        return tempo.restore_section(t.sections, t.proposed, i, t.duration, marker=marker)
+
     def _reset_tempo(self):
         """Restore the detected grid in the selected tempo section."""
         t = self.current
         if t and t.sections and t.proposed:
             i = self.section_i
-            restored = tempo.restore_section(t.sections, t.proposed, i, t.duration)
+            restored = self._restored_section(t, i)
             if restored != t.sections:
                 self.section_i = tempo.index(restored, t.sections[i].start)
                 self.tempo_span = None
@@ -5143,7 +6461,7 @@ class Window(QMainWindow):
         st = QSettings()
         with QSignalBlocker(self.fill), QSignalBlocker(self.fill_voice), QSignalBlocker(self.fill_db):
             self.fill.setChecked(pref_bool(FILL_KEY, True))
-            self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
+            self.fill_build.set_value(default_pause_build())
             self._restore_fill_sound(st.value(DEFAULTS + "fill_voice"), st.value(DEFAULTS + "fill_db", 0),
                                      st.value(DEFAULTS + "fill_bars", -1, type=int))
         try:
@@ -5190,12 +6508,23 @@ class Window(QMainWindow):
         self._refresh()
 
     def _sync_gains(self):
-        self.player.gains = {name: keep(s.value()) for name, s in self.parts.items()}
+        self.player.routing = (
+            {k: 0. if self.mute_b[k].isChecked() else keep(s.value()) for k, s in self.parts.items()},
+            {k for k, b in self.solo_b.items() if b.isChecked()},
+        )
 
-    def _gains(self):
+    def _gains(self, name, value):
+        if value == MUTE:
+            self.bottomed.add(name)
+            self.mute_b[name].setChecked(True)
+        else:
+            self.last_levels[name] = value
+            if name in self.bottomed:
+                self.bottomed.discard(name)
+                self.mute_b[name].setChecked(False)
         self._sync_gains()
         self._song_changed()
-        if self.sender() is self.parts["click"]:
+        if name == "click" or value == MUTE:
             return
 
         # A preview started with all parts as they are has no stems to turn down: rebuild it with them. With
@@ -5203,7 +6532,7 @@ class Window(QMainWindow):
         # so a second, excerpt-only separation would only cost time.
         if (not self.conserve_resources and self.play_start is not None and not self.player.src[1].keys() - {"click"}
                 and any(g < 1 for k, g in self.player.gains.items() if k != "click")
-                and not (self._filling() and self._full_stems() is None)):
+                and not (self._filling() and self._full_stems() is None) and not cloud_on()):
             self._restart_preview(separate=True)
 
     def _labels(self):
@@ -5211,16 +6540,15 @@ class Window(QMainWindow):
         self.click_db_l.setText(_("{v:+d} дБ", v=self.click_db.value()))
         self.fill_db_l.setText(_("{v:+d} дБ", v=self.fill_db.value()))
         self.threshold_l.setText(_("{v:+d} дБ", v=self.threshold.value()))
-        for s, l in ((self.parts[n], self.part_l[n]) for n in self.parts):
-            v = s.value()
-            text = "−∞" if v == MUTE else _("{v:+d} дБ", v=v)
-            l.setText(text.removeprefix("+") if v == 0 else text)
+        for name, slider in self.parts.items():
+            slider.show_level(self.mute_b[name].isChecked(), self.part_l[name], self.meters[name])
 
     def settings(self) -> Settings:
         levels = {}
+        muted = self._muted_parts()
         for name, s in self.parts.items():
-            if name != "click" and s.value() != 0:
-                levels[name] = float("-inf") if s.value() == MUTE else float(s.value())
+            if name != "click" and (s.value() != 0 or name in muted):
+                levels[name] = float("-inf") if name in muted or s.value() == MUTE else float(s.value())
         out_root, group = output_prefs()
         t = self.current
         lead_meter = t.sections[tempo.index(t.sections, t.t0)].meter if t and t.sections else self.meter_seg.value()
@@ -5229,13 +6557,16 @@ class Window(QMainWindow):
             eq=self.player.eq.copy(), train_step=self.train_step, train_limit=self.train_limit,
             pattern=self.pattern, volume_db=float(self.volume.value()),
             levels=levels, pans=self.player.pans, pre_roll="trim" if self.trim.isChecked() else "keep", fmt=export_format(),
-            click_bus_db=float("-inf") if self.parts["click"].value() == MUTE else self.parts["click"].value(),
+            click_bus_db=float("-inf") if "click" in muted else self.parts["click"].value(),
             click_pan=self.player.click_pan,
             out_root=out_root, group=group, fill=self._filling(), click_all=self.click_all.isChecked(),
             fill_voice=self.fill_voice.currentData(), fill_db=self.fill_db.value(), fill_bars=self.fill_bars.value(),
             click_voice=self.click_voice.value(), click_db=float(self.click_db.value()), fill_build=self.fill_build.value(),
             threshold=float(self.threshold.value()), speed=self.speed / 100, semis=float(self.semis),
             split=pref_bool(EXPORT_SPLIT, False), normalize=pref_bool(EXPORT_NORM, False),
+            limit_click=pref_bool(EXPORT_LIMIT, True), output_bits=export_value(EXPORT_BITS, (16, 24), 0),
+            mp3_kbps=export_value(EXPORT_KBPS, io.BITRATES, 320),
+            output_rate=export_value(EXPORT_RATE, io.RATES, 0),
             count_voice=self.count_voice.currentData(), count_enabled=self.count_enabled.isChecked(),
             suppress_lead=self.suppress_lead.isChecked(),
         )
@@ -5341,15 +6672,16 @@ class Window(QMainWindow):
         preview = self.wave.clicks
         if not self.count_enabled.isChecked():
             try:
-                preview = count_clicks(t, replace(s, count_enabled=True))
+                enabled = replace(s, count_enabled=True)
                 if clock is not None:
-                    downbeat, rate = edited_downbeat(t, clock), clock.rate_at(t.t0)
-                    preview = [replace(c, time=clock.source_at(downbeat + (c.time - t.t0) / rate)) for c in preview]
+                    preview = [replace(c, time=clock.source_at(c.time)) for c in edited_count(t, enabled, clock)]
+                else:
+                    preview = count_clicks(t, enabled)
             except (ValueError, OSError, EOFError):
                 preview = []  # missing or invalid MIDI must not disable playback
         lead, times = [], []
         for c in preview:
-            if c.time >= t.t0 or c.lane != "count":
+            if c.lane != "count":
                 break
             times.append(c.time)
             lead.append(c.gain * (1.22 if c.accent else 1.))
@@ -5359,9 +6691,9 @@ class Window(QMainWindow):
             positions = tuple((x - times[0]) / (times[-1] - times[0]) for x in times)
         self.count_strip.show_beats(tuple(g / peak for g in lead) if peak else (), positions=positions)
         self.wave.overview.start = min(0., times[0]) if times else 0.
-        self.wave.t0 = t.t0
+        self.wave.t0 = entry_beat(t, clock) if clock else t.t0
         self.wave.zones = t.zones or []
-        self.wave.edits = t.edits
+        self._sync_edits(t)
         self.wave.fill = self._filling()
         self.wave.fill_bars = self.fill_bars.value()
         self.wave.threshold_db = float(self.threshold.value())
@@ -5394,23 +6726,32 @@ class Window(QMainWindow):
         self.stage_a.setEnabled(ready and not busy)
         self.play_b.setEnabled(ready and (not busy or self.play_start is not None))
         self.play_a.setEnabled(self.play_b.isEnabled())
+        self._sync_transport_loop()
         self.save_b.setEnabled(ready and not busy)
         self._enable_click_panels()
         self.quick_actions.setEnabled(ready and not busy)
         self.save_a.setEnabled(ready and not busy)
+        self.reset_song_a.setEnabled(ready and not busy and bool(self.current.key))
         self.select_end_a.setEnabled(ready)
+        for button in (self.in_button, self.out_button):
+            button.setEnabled(ready and not busy)
         self.import_gp_a.setEnabled(ready and not busy)
         self.import_gp_b.setEnabled(self.import_gp_a.isEnabled())
         self._enable_tempo_reset()
         self.add_marker_b.setEnabled(ready and not busy)
         self.trainer_b.setEnabled(ready and not busy)
+        self.eq_b.setEnabled(ready and not busy)
         self.open_b.setEnabled(not busy)
         self.library_b.setEnabled(not busy)
         self.library_a.setEnabled(not busy)
         self.close_b.setEnabled(self.current is not None)
         self.close_a.setEnabled(self.current is not None)
         self.open_a.setEnabled(not busy)
+        self.music_b.setEnabled(not busy)
+        self.music_a.setEnabled(not busy)
         self.reveal_a.setEnabled(self.last_saved is not None)
+        self.match_b.setEnabled(ready)
+        self.match_a.setEnabled(ready)
         self.prog_panel.setVisible(busy and self.job_shown)
         self._nav_changed()
         self._show_tips()
@@ -5431,6 +6772,14 @@ class Window(QMainWindow):
                 return
             if subject == "models":
                 answer.append(ensure_assets(self, "separator"))
+            else:
+                box = QMessageBox(QMessageBox.Question, "Count-In",
+                                  _("Облако недоступно. Разделить на этом компьютере?"), parent=self)
+                box.setDetailedText(message)
+                local = box.addButton(_("Разделить локально"), QMessageBox.AcceptRole)
+                box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+                run_dialog(box)
+                answer.append(box.clickedButton() is local)
         finally:
             ready.set()
 
@@ -5505,7 +6854,10 @@ class Window(QMainWindow):
         self.status.setText(_("Отменено"))
 
     def _reset_track(self):
+        self._close_studio()
         self.player.eq = {}
+        self.player.eq_banks = {}
+        self.eq_b.setChecked(False)
         self.train_step, self.train_limit, self.train_laps, self.train_rest = 5, 100, TRAINER_LAPS, 0
         self.routine = []
         self.routine_saved = None
@@ -5517,6 +6869,9 @@ class Window(QMainWindow):
         self.song_card.setStyleSheet("")
         self.beat_note.hide()
         self.beat_note.menu().hide()
+        self.grid_rows = []
+        self.grid_comparison.clear()
+        self.grid_comparison.hide()
         self.note_text.clear()
         self.beat_note.setToolTip("")
         self.warning.hide()
@@ -5550,10 +6905,10 @@ class Window(QMainWindow):
         self.mix_wanted = (None, None, None)
         self._set_speed(100)
         self._set_semis(0)
-        for button in self.solo_b.values():
-            button.setChecked(False)
-        for slider in self.parts.values():
-            slider.setValue(0)
+        for pan in self.pans.values():
+            pan.setValue(0)
+        self.ab.setChecked(False)
+        self._restore_levels(dict.fromkeys(self.parts, 0), ())
         self.pattern = None
         self.style_seg.set_value("buildup")
         self.bars_seg.set_value(2)
@@ -5565,7 +6920,8 @@ class Window(QMainWindow):
         self.wave.play_t, self.wave.current_zone, self.wave.hover_edge = None, None, None
         self.wave.selection_scroll.stop()
         self.wave.drag = self.wave.selection_pointer = self.wave.loop_preview = None
-        self.wave.sel, self.wave.edits = None, ()
+        self.wave.sel = self.wave.pending = None
+        self._sync_edits(None)
         self._span_selected(False)
         self.loop, self.loop_on = None, False
         self.loop_count_a.setChecked(False)
@@ -5638,6 +6994,22 @@ class Window(QMainWindow):
         if self.play_start is not None or self.want_play:
             self._stop()
             return
+        if self.take_panel is not None and self._take_mode == "reamp":
+            if self.take_panel.can_play():
+                self.take_panel.toggle_play()
+            else:
+                self.status.setText(_("Выберите дубль для реампинга."))
+            return
+        self._play_song()
+
+    def _play_song(self):
+        if self.take_panel is not None:
+            self.take_panel.cancel_prepare()
+            if self.take_panel.capturing():
+                self.take_panel.finish()
+                return
+            if self.take_panel.busy():
+                self.take_panel.finish()
         if self.job or not (self.current and self.current.analysis and self.pcm is not None):
             return
         metrics.play = time.monotonic()
@@ -5790,7 +7162,13 @@ class Window(QMainWindow):
     def _prepare_full_preview(self):
         state = self.ready_preview
         if state is not None and state.starter and self.preview_task is None:
-            self._queue_preview(full=True, continuation=state.prefix)
+            if self.play_start is not None and self.conserve_resources and not state.prefix:
+                base, stems = self.player.src
+                # The click is generated live. Count the residual in its place.
+                remaining = (len(base) - self.player.pos) / self.sr
+                if full_render_seconds(len(self.pcm) / self.sr, len(stems)) > remaining - 3.:
+                    return  # _tick will request the next window instead.
+            self._queue_preview(full=True, continuation=True)
 
     def _write_playback_cache(self):
         if self.conserve_resources and (self.play_start is not None or self.want_play):
@@ -5809,13 +7187,16 @@ class Window(QMainWindow):
         if self.playback_cache_job is not None and self.sender() is self.playback_cache_job.signals:
             self.playback_cache_job = None
 
-    def _preview_published(self, state):
+    def _preview_published(self, state, *, rolling=False):
         if state.cache_write is not None:
             self.playback_cache_pending, state.cache_write = state.cache_write, None
             if not self.conserve_resources or self.play_start is None:
                 self.playback_cache_timer.start()
         if state.starter and (state.input_span[1] < len(self.pcm) - 1 or self.suppress_lead.isChecked()):
-            self.full_preview_timer.start()
+            # Once a whole-song pass has missed its deadline, keep rendering
+            # overlapping windows instead of restarting that pass each time.
+            if not rolling:
+                self.full_preview_timer.start()
         else:
             self._prepare_lead()
 
@@ -5825,56 +7206,59 @@ class Window(QMainWindow):
         return (t is not None and task.track_source is t and cached is self.stem_cache and saved_settings == settings
                 and not (task.args[11] and self._needs_parts(self.settings()))
                 and track.sections is t.sections and track.t0 == t.t0 and track.edits == t.edits
-                and track.cut_fade_ms == t.cut_fade_ms and track.extra is t.extra and track.zones == t.zones)
+                and track.fade_key == t.fade_key and track.extra is t.extra and track.zones == t.zones)
 
     def _queue_preview(self, separate=False, *, full=False, cursor=None, continuation=False):
         t = self.current
         if self.job or self.restoring or not (t and t.analysis and self.pcm is not None):
             return
-        allow_prefix = not full
+        settings = self._playback_settings()
+        needs_parts = self._needs_parts(settings)
+        playing = self.play_start is not None
         if self.conserve_resources and not continuation:
-            if self.play_start is not None:
-                if not self.want_play:
+            if playing:
+                if not self.want_play and cursor is None:
                     return
-                resume, preroll, end = self.resume_at, self.preroll, self.audition_end
-                self._stop()
-                self.resume_at, self.preroll, self.audition_end = resume, preroll, end
-                self.want_play = True
-            full = True
-            if self.want_play:
+                # Separation still needs exclusive access. A speed change with
+                # available audio can swap buffers on the running stream.
+                if needs_parts and self._full_stems() is None:
+                    resume, preroll, end = self.resume_at, self.preroll, self.audition_end
+                    self._stop()
+                    self.resume_at, self.preroll, self.audition_end = resume, preroll, end
+                    self.want_play = True
+                    playing = False
+            if self.want_play and not playing:
                 self.pending_buffer = None
                 self._wait_for_audio()
-        settings = self._playback_settings()
-        if self.want_play and self._needs_parts(settings) and not self.sep_job and self._full_stems() is None:
+        if self.want_play and needs_parts and not self.sep_job and self._full_stems() is None:
             self._start_separation(requested=True)
-        if self.sep_job and (not self.stem_cache_checked or self._needs_parts(settings)):
+        if self.sep_job and (needs_parts or (not playing and not self.stem_cache_checked)):
             if self.want_play and self.play_start is None:
                 self.status.setText(_("Готовлю воспроизведение…"))
             return
         separate = bool(self.want_play and not self.sep_job and (separate or self._separate_now(settings))
                         and self._full_stems() is None)
         original_only = bool(self.conserve_resources and not separate and self._full_stems() is not None
-                             and not self._needs_parts(settings)
+                             and not needs_parts
                              and (settings.speed != 1.0 or settings.semis or audible_edits(t, settings)))
         settings = preview_settings(settings)
         at = self.resume_at if separate else None  # a full buffer can serve any seek
         starter_at = None
         starter_from_count = False
         prefix_at = None
-        if (not separate and not settings.loop_span and t.extra is None and not audible_edits(t, settings)
-                and (settings.speed != 1.0 or settings.semis)):
-            if allow_prefix and not self.suppress_lead.isChecked():
-                prefix_at = (self.resume_at if self.want_play else self.wave.play_t) or 0.
-            if continuation:
-                original_only = self.ready_preview.original_only
-        elif (not full and not separate and not (self.loop_on and self.loop)
-                and (settings.speed != 1.0 or settings.semis or audible_edits(t, settings))):
+        edits = audible_edits(t, settings)
+        if continuation:
+            original_only = self.ready_preview.original_only
+        if (not full and not separate and not settings.loop_span
+                and (settings.speed != 1.0 or settings.semis or edits)):
             starter_at = cursor
             if starter_at is None:
                 starter_at = self.resume_at if self.want_play else self.wave.play_t
-            if starter_at is None:
-                starter_at = t.t0
+            if starter_at is None or starter_at <= 0:
+                starter_at = 0.
                 starter_from_count = True
+            if cursor is None and not edits and t.extra is None and not self.suppress_lead.isChecked():
+                prefix_at = starter_at
         if self.want_play and self.play_start is None:
             self.status.setText(_("Готовлю воспроизведение…"))
         if (self.preview_task is not None and self._preview_matches(self.preview_task, settings)
@@ -5895,17 +7279,20 @@ class Window(QMainWindow):
             # Retire the old render before allocating another full set of stretched stems.
             self.ready_preview = self.lead_preview = self.player.lead = None
             self.player.src = np.zeros((0, 2), np.float32), {}
-            self.preview_audio = {}
+            self.preview_audio = {"starters": list(self.preview_audio.get("starters", ()))}
             self.pending_buffer = None
         if self.lead_job is not None:
             self.lead_job.cancelled.set()
             self.lead_job = None
             self.lead_pool.clear()
         snapshot = replace(t, zones=[replace(z) for z in t.zones] if t.zones is not None else None)
+        # The transport owns audio_work during playback. Use the single preview
+        # worker with its own limited DSP budget so it never waits on that lock.
+        work = AudioWork() if continuation or (playing and self.conserve_resources) else self._local_work()
         task = self.preview_task = Job(preview_job, snapshot, settings, self.pcm, self.sr,
                                        self.stem_cache, separate, at, self.preview_audio, starter_at,
                                        starter_from_count, (self.lead_estimate or True) if self.suppress_lead.isChecked() else None,
-                                       original_only, prefix_at, work=AudioWork() if continuation else self._local_work(),
+                                       original_only, prefix_at, work=work,
                                        stage=_("Сборка отрывка"))
         self._interactive(task)
         task.priority = 0 if self.want_play else 1
@@ -5934,11 +7321,12 @@ class Window(QMainWindow):
 
     def _preview_ready(self, result):
         task = self.preview_task
-        if task is None or self.sender() is not task.signals:
+        if task is None or self.sender() is not task.signals or result[0] is not task.track_source:
             return
         self.preview_task = None
         _track, base, stems, sr, _source_start, new_cache, clipped, state = result
-        if not self._preview_matches(task, preview_settings(self._playback_settings())):
+        if (not self._preview_matches(task, preview_settings(self._playback_settings()))
+                or state.sound[4] != task.args[0].fade_key):
             self._queue_preview(full=not self.want_play and task.args[8] is None)
             return
         if new_cache:
@@ -5958,12 +7346,12 @@ class Window(QMainWindow):
 
             if self.player.replace_buffer(base, stems, map_sample, source_clock=state, lead=lead,
                                           reset_laps=old.training != state.training,
-                                          continuous=old.prefix and extending and old.sound == state.sound):
+                                          continuous=old.prefix and extending and not state.starter and old.sound == state.sound):
                 self.want_play, self.resume_at, self.preroll = False, None, False
                 self.ready_preview, self.play_start = state, state.source_at(0.0)
                 self.lead_preview = state if lead is not None else None
                 self._apply_loop()
-                self._preview_published(state)
+                self._preview_published(state, rolling=extending and state.starter)
                 self._prefetch_next()
                 return
             if state.starter:
@@ -5986,13 +7374,31 @@ class Window(QMainWindow):
             self._preview_published(state)
 
     def _start_buffer(self, base, stems, sr, resume, preroll):
-        self._sync_gains()
+        if self.take_panel is not None and (self.take_panel.busy() or self.take_panel.preparing()):
+            self.want_play = False
+            self._clear_audio_wait()
+            return
         state = self.ready_preview
+        # A queued buffer can outlive an edit while waiting for the device.
+        if self.current is None or state is None:
+            self._clear_audio_wait()
+            self.want_play = False
+            return
+        if state.sound[4] != self.current.fade_key:
+            self.pending_buffer = None
+            self.resume_at, self.preroll, self.want_play = resume, preroll, True
+            self._queue_preview()
+            return
+        self._sync_gains()
         sample = 0 if resume is None else state.sample_at(resume, sr, len(base))
         if sample is None:
             if state.starter:
                 self.resume_at, self.preroll, self.want_play = resume, preroll, True
                 self._queue_preview(full=True)
+            else:
+                self.want_play = False
+                self._clear_audio_wait()
+                self.status.setText(_("Вне фрагмента"))
             return
         if self.conserve_resources:
             self._prioritize_play()
@@ -6014,6 +7420,8 @@ class Window(QMainWindow):
             self._release_audio()
             self._end_routine()
             return
+        if self.player.output_notice:
+            self.statusBar().showMessage(self.player.output_notice, 7000)
         self.play_start = state.source_at(0.0)
         self.started_at = time.monotonic()
         self.started_rate = round((self.loop_rate or self.speed/100)*100)
@@ -6055,7 +7463,8 @@ class Window(QMainWindow):
             if name == "click":
                 continue
             # Never hide a live edit automatically, even for a nearly silent part.
-            active = self.parts[name].value() != 0 or self.solo_b[name].isChecked() or self.pans[name].value() != 0
+            active = (self.parts[name].value() != 0 or self.solo_b[name].isChecked()
+                      or self.mute_b[name].isChecked() or self.pans[name].value() != 0 or name in self.player.eq)
             visible = self.channel_overrides.get(name, name not in self.hidden_parts or active)
             row.setVisible(visible)
             self.mix_visibility[name].setChecked(visible)
@@ -6185,7 +7594,13 @@ class Window(QMainWindow):
                 beat = count, -1
         before = bar is None and self.count_enabled.isChecked() and t < (w.bars[0].start if w.bars else 0.)
         label = _("отсчёт") if before else "—"
-        self.lcd_bar.setText(_("такт {n}", n=bar + 1) if bar is not None else label)
+        if self.session_status:
+            label = self.session_status[0]
+            if label == "● REC":
+                label = '<b style="color:#ff435d">● REC</b>'
+        elif bar is not None:
+            label = _("такт {n}", n=bar + 1)
+        self.lcd_bar.setText(label)
         self.lcd_pulse.follow((beat[0], beat[1] if bar is not None or before else -1, before))
         self.pulse.follow(beat if self.click_all.isChecked() else (beat[0], -1))
         chord = w.chords.follow(t, self.semis) if self.views["chords"].isChecked() else ""
@@ -6210,9 +7625,12 @@ class Window(QMainWindow):
     def _compare(self, original):
         self.ab.setText(_("A · Оригинал") if original else _("B · Микс"))
         self.player.original = original
+        self._dim_channels()
 
     def _preset(self, target):
         self.player.eq = {}
+        self.player.eq_banks = {}
+        self.eq_b.setChecked(False)
         self.ab.setChecked(False)
         self._clear_mixer()
         self.suppress_lead.setChecked(False)
@@ -6237,8 +7655,27 @@ class Window(QMainWindow):
                 self.zone_timer.start()
 
     def _clear_mixer(self):
-        for button in (*self.solo_b.values(), *self.mutes):
-            button.setChecked(False)
+        if self.take_panel is not None:
+            self.take_panel.clear_mix()
+        self._set_switches(set())
+
+    def _dim_channels(self):
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        solo = self.player.solo if not self.player.original else set()
+        own_solo = self.take_panel is not None and self.take_panel.solo_active()
+
+        def dim_row(row, dim):
+            if dim and row.graphicsEffect() is None:
+                effect = QGraphicsOpacityEffect(row)
+                effect.setOpacity(.55)
+                row.setGraphicsEffect(effect)
+            elif not dim and row.graphicsEffect() is not None:
+                row.setGraphicsEffect(None)
+
+        for name, row in self.mix_rows.items():
+            dim_row(row, bool(solo or own_solo) and name not in solo)
+        if self.take_panel is not None:
+            dim_row(self.take_panel.mix_strip, bool(solo) and not own_solo)
 
     def _show_peaks(self, now):
         player = self.player
@@ -6256,9 +7693,12 @@ class Window(QMainWindow):
             if not meter.isVisible():
                 continue
             if name == "click":
-                meter.show_level(player.click_peak, now)
+                if player._click_gain(solo, 2) is None:
+                    meter.clear()
+                else:
+                    meter.show_level(player.click_peak, now)
                 continue
-            gain = 1. if player.original else player.gains.get(name, 1.) or float(name in solo)
+            gain = 1. if player.original else player.gains.get(name, 1.)
             if not gain or name not in stems or (solo and name not in solo) or player.loop_intro_pos is not None:
                 meter.clear()
                 continue
@@ -6267,10 +7707,15 @@ class Window(QMainWindow):
             peaks = (0., 0.)
             if 0 < stop <= len(data):
                 start = max(0, stop - 2048)
-                part = data[start:stop]
+                eq = None if player.original else (player.eq_preview or (player.eq, None))[0].get(name)
+                if eq:
+                    from .core.tone import filtered
+                    part = filtered(data, self.sr, eq, start, stop)
+                else:
+                    part = data[start:stop]
                 if (not player.original and name == "guitar" and player.suppress_lead and (lead := player.lead) is not None
                         and lead[2] is data and lead[1] == offset and stop <= len(lead[0])):
-                    part = part - lead[0][start:stop]
+                    part = part - (filtered(lead[0], self.sr, eq, start, stop) if eq else lead[0][start:stop])
                 left, right = stereo_peak(part)
                 pan = None if player.original else player.pans.get(name)
                 if pan:
@@ -6281,25 +7726,20 @@ class Window(QMainWindow):
             meter.show_level(peaks, now)
 
     def _tick(self):
+        if self.player.disconnected:
+            self._stop()
+            self.status.setText(_("Аудиопоток остановлен. Проверьте интерфейс."))
+            return
         if self.isMinimized():
             metrics.last = None
         else:
             metrics.tick(time.monotonic())
         state = self.ready_preview
-        if (state.prefix and not self.player.loop and not self.want_play and not self.job
-                and len(self.player.src[0]) - self.player.pos < .25 * self.sr):
-            # On a busy machine the full pass may finish late. Wait at this
-            # exact song sample and keep the existing job and its progress.
-            resume = state.source_at(self.player.pos / self.sr)
-            self._stop()
-            self.resume_at, self.want_play = resume, True
-            self._queue_preview(full=True)
-            return
-        if (state.starter and not state.prefix
+        if (state.starter and not self.want_play and not self.job
                 and state.input_span[1] < len(self.pcm) - 1 and not self.loop_on
                 and len(self.player.src[0]) - self.player.pos < 3 * self.sr
-                and (self.full_preview_timer.isActive()
-                     or (self.preview_task is not None and self.preview_task.args[8] is None
+                and (self.preview_task is None
+                     or (self.preview_task.args[8] is None
                          and self._preview_matches(self.preview_task, preview_settings(self._playback_settings()))))):
             # Some CPUs cannot render the whole track within the starter's playing time.
             # Give the next overlapping excerpt precedence over the speculative full render.
@@ -6312,7 +7752,7 @@ class Window(QMainWindow):
                 self._stop()
                 self.status.setText(_("Репетиция завершена"))
             return
-        if self.player.done:
+        if self.player.finished:
             if (self.ready_preview.starter and self.preview_task is not None
                     and self.ready_preview.input_span[1] < len(self.pcm) - 1):
                 return
@@ -6360,6 +7800,10 @@ class Window(QMainWindow):
             self._nav_changed()
 
     def _stop(self):
+        if self.take_panel is not None:
+            self.take_panel.cancel_prepare()
+            if self.take_panel.busy():
+                self.take_panel.finish()
         self._cancel_prefetch()
         if self.play_start is not None:
             if self.started_at is not None:
@@ -6383,6 +7827,8 @@ class Window(QMainWindow):
             if not self.routine_advancing:
                 self._end_routine()
             return
+        if self.player.output_notice and self.statusBar().currentMessage() == self.player.output_notice:
+            self.statusBar().clearMessage()
         self.player.stop()
         self._release_audio()
         self.play_start = None
@@ -6412,19 +7858,29 @@ class Window(QMainWindow):
         self._stop()
         s, info, song = self.settings(), self.info or io.probe(self.current.path), self.current.path
         d = ExportDialog(self, lambda fmt, multi, split: (multitrack_dir if multi else target_path)(
-            song, replace(s, fmt=fmt, split=split), info))
+            song, replace(s, fmt=fmt, split=split, out_root=None, group=None), info), has_eq=bool(s.eq), source=info)
         if run_dialog(d) != QDialog.Accepted:
             return
-        self.export = d.choice()
+        self.export = d.choice(), d.apply_eq.isChecked(), d.destination, d.open_after.isChecked()
         self._write()
 
     def _write(self):
         """Writes what the export dialog chose; waits for the background separation when it needs the stems."""
-        s, what = self.settings(), self.export
-        if self._wait_for_stems(self._write, bool(s.levels or s.pans or s.eq) or s.fill or s.suppress_lead or bool(what and what["parts"])):
+        what, apply_eq, out, open_after = self.export
+        s = self.settings()
+        if what is None and (s.fmt or getattr(self.info, "format", None)) == "mp3":
+            s.output_rate = export_value("export/mp3_rate", io.MP3_RATES, 0)
+        if not apply_eq:
+            s.eq = {}
+        if self._wait_for_stems(self._write, s.needs_stems or s.fill or bool(what and what["parts"])):
             return
-        info = self.info or io.probe(self.current.path)
-        out = target_path(self.current.path, s, info) if what is None else multitrack_dir(self.current.path, s, info)
+        source = self.current.path.resolve()
+        if out.resolve() == source or (what is not None and (out.is_symlink() or out.resolve() in source.parents)):
+            QMessageBox.warning(self, "Count-In", _("Выберите имя, отличное от исходного файла."))
+            return
+        if out.exists() and (out.is_dir() != (what is not None)):
+            QMessageBox.warning(self, "Count-In", _("Это имя уже занято. Выберите другое."))
+            return
         ask = _("Файл {name} уже есть. Заменить?") if what is None else _("Папка {name} уже есть. Заменить файлы в ней?")
         if out.exists():
             box = QMessageBox(QMessageBox.Question, "Count-In", ask.format(name=out.name), parent=self)
@@ -6433,11 +7889,12 @@ class Window(QMainWindow):
             run_dialog(box)
             if box.clickedButton() is not replace_b:
                 return
+        self.export_reveal = open_after
         if what is None:
-            self._run(save_job, self.current, s, self.stem_cache, None, None, self.pcm, self.lead_estimate,
-                      on_done=self._saved)
+            self._run(save_job, self.current, s, self.stem_cache, None, out, self.pcm, self.lead_estimate,
+                      self.preview_audio.get("audio"), on_done=self._saved)
         else:
-            self._run(export_job, self.current, s, self.stem_cache, what, self.pcm, self.lead_estimate, on_done=self._saved)
+            self._run(export_job, self.current, s, self.stem_cache, what, self.pcm, self.lead_estimate, out, on_done=self._saved)
 
     def _saved(self, result):
         track, out, full, clipped = result
@@ -6452,7 +7909,7 @@ class Window(QMainWindow):
         self.status.setText(" · ".join(x for x in (_("Сохранено: {name}", name=out.name), clip_note(clipped)) if x))
         self.reveal_b.show()
         self._enable()
-        if pref_bool(OUT_REVEAL, True):
+        if self.export_reveal:
             reveal(out)
 
     # --- volume and defaults ---
@@ -6495,8 +7952,9 @@ class Window(QMainWindow):
         st.setValue(DEFAULTS + "fill_voice", self.fill_voice.currentData())
         st.setValue(DEFAULTS + "fill_db", self.fill_db.value())
         st.setValue(DEFAULTS + "fill_bars", self.fill_bars.value() if self.fill_bars.value() is not None else -1)
-        for name, s in self.parts.items():
-            st.setValue(DEFAULTS + "part/" + name, s.value())
+        for name, level in self._stored_levels().items():
+            st.setValue(DEFAULTS + "part/" + name, level)
+            st.setValue(DEFAULTS + "mute/" + name, self.mute_b[name].isChecked())
             st.setValue(DEFAULTS + "pan/" + name, self.pans[name].value())
         st.setValue(DEFAULTS + "trim", self.trim.isChecked())
         st.setValue(FILL_KEY, self.fill.isChecked())
@@ -6515,8 +7973,34 @@ class Window(QMainWindow):
         b.setCursor(Qt.PointingHandCursor)
         return b
 
+    def _reset_song(self):
+        t = self.current
+        if not (t and t.key and t.analysis and not self.job):
+            return False
+        if self.take_panel and (self.take_panel.busy() or self.take_panel.preparing()):
+            self.status.setText(_("Сначала остановите запись или реампинг."))
+            return False
+        message = _("Сбросить настройки «{name}»? Будут удалены правки темпа, паузы, обрезки, метки, петли и настройки микшера. Исходный файл и дубли сохранятся.", name=t.path.name)
+        if QMessageBox.question(self, _("Сбросить все настройки песни…"), message,
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return False
+        if self.current is not t or self.job or not t.path.is_file() or not ensure_assets(self):
+            return False
+        try:
+            # An empty record also masks the older settings directories.
+            songs.save(t.key, {})
+        except OSError as exc:
+            QMessageBox.warning(self, "Count-In", str(exc))
+            return False
+        self.song_timer.stop()
+        self.undo_timer.stop()
+        self.resume_library = None
+        self.open_files([t.path])
+        return True
+
     def _reset_settings(self):
         """Back to the saved defaults, or to the factory settings when none are saved."""
+        self._clear_mixer()
         if QSettings().value(DEFAULTS + "style") is not None:
             self._load_defaults()
             self.status.setText(_("Настройки по умолчанию восстановлены"))
@@ -6559,7 +8043,7 @@ class Window(QMainWindow):
                                  st.value(DEFAULTS + "fill_bars", -1, type=int))
         for key, value in song_defaults().items():
             self.apply_song_option(key, value)
-        self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
+        self.fill_build.set_value(default_pause_build())
         if st.value(DEFAULTS + "style") is None:
             return
 
@@ -6578,11 +8062,11 @@ class Window(QMainWindow):
                 continue
             if v in seg.values:
                 seg.set_value(v)
-        for name, s in self.parts.items():
-            if name == "click":
-                continue
-            s.setValue(num("part/" + name))
-            self.pans[name].setValue(num("pan/" + name))
+        self._restore_levels({k: num("part/" + k) for k in self.parts},
+                             [k for k in self.parts if pref_bool(DEFAULTS + "mute/" + k, False)])
+        for name in self.parts:
+            if name != "click":
+                self.pans[name].setValue(num("pan/" + name))
         self.trim.setChecked(st.value(DEFAULTS + "trim", False) in (True, "true"))
 
     # --- pauses ---
@@ -6682,7 +8166,7 @@ class Window(QMainWindow):
         state = self.ready_preview
         settings = self._playback_settings()
         track = self.current
-        if state.sound[3] != audible_edits(track, settings):
+        if state.sound[3:] != (audible_edits(track, settings), track.fade_key):
             self._restart_preview()
             return
         if self.click_job:
@@ -6742,7 +8226,8 @@ class Window(QMainWindow):
         return False
 
     def _needs_parts(self, settings):
-        return bool(settings.levels or settings.pans or settings.eq or settings.suppress_lead or self.player.solo - {"click"})
+        return bool(settings.needs_stems or self.player.solo - {"click"}
+                    or (self.player.eq_preview and tone.needs_stems(self.player.eq_preview[0])))
 
     def _request_parts(self):
         if self.restoring or self.pcm is None or self._full_stems() is not None or self.job:
@@ -6759,7 +8244,7 @@ class Window(QMainWindow):
             return
         pcm = self.pcm if pcm is None else pcm
         sr = self.sr if sr is None else sr
-        cache_only = self.conserve_resources and not requested
+        cache_only = self.conserve_resources and not requested and not cloud_on()
         self.sep_job = Job(separate_job, self.current, pcm, sr, cache_only, work=self._local_work())
         self._interactive(self.sep_job)
         self.sep_job.signals.cache_miss.connect(self._stem_cache_missed)
@@ -6792,7 +8277,7 @@ class Window(QMainWindow):
             self.sep_stage = text
             self._resource_progress(text, done, total)
             return
-        # Each preparation stage starts its own progress counter.
+        # The cloud goes through stages (upload, queue, separation, download), each named and counted from zero.
         local = text == _("Разделение на дорожки")
         title = _("Разделяю на дорожки") if local else text
         if text != self.sep_stage:
@@ -6818,13 +8303,15 @@ class Window(QMainWindow):
         self.stem_cache_checked = True
         if full is None:
             if (self.after_sep or self.player.solo - {"click"} or self.suppress_lead.isChecked()
-                    or self.settings().levels or self.player.pans):
+                    or self._needs_parts(self.settings())):
                 self._start_separation(requested=True)
                 return
             self._queue_preview()
             return
         self.stem_cache = full
         self.practice_timer.start()
+        if self.take_panel is not None:
+            self.take_panel.stems_ready()
         if self.analysis_job is not None:
             return
         self.hide_busy()
@@ -6869,6 +8356,46 @@ class Window(QMainWindow):
         self.wave.busy.wait.show()
         self._undock_busy()
         return True
+
+    def _pedal_eq(self):
+        from .guitarmatch import pedal_levels
+        if self.job or self.pcm is None:
+            return
+        if self._full_stems() is None:
+            self._request_parts()
+            if self._wait_for_stems(self._pedal_eq):
+                return
+            self.status.setText(_("Сначала подготовьте дорожки в микшере."))
+            return
+        a,b = self.wave.sel or (0.,self.current.duration)
+        self._run(pedal_levels, self.current, self.pcm, self._full_stems()["guitar"], self.sr,
+                  round(a*self.sr), round(b*self.sr), on_done=self._pedal_ready)
+
+    def _pedal_ready(self, levels):
+        from .guitarmatch import graphic_dialog
+        track = self.job.track_source
+        self._finish()
+        if track is self.current:
+            graphic_dialog(self, levels, self.sr)
+
+    def _guitar_match(self):
+        """Opens the take-vs-original window once the whole-song stems exist."""
+        from .guitarmatch import GuitarMatchDialog
+
+        if self.pcm is None:
+            return
+        if self.conserve_resources and self.sep_job is not None and self.sep_job.args[-1] is True:
+            self._cancel_separation()
+        if self._full_stems() is None and self.conserve_resources and self.sep_job is None:
+            self._stop()
+            self._start_separation(requested=True)
+        if self._wait_for_stems(self._guitar_match):
+            return
+        st = self._full_stems()
+        if st is None:
+            self.status.setText(_("Дорожки ещё не разделены, попробуйте через минуту"))
+            return
+        GuitarMatchDialog(self, self.pcm, self.sr, st, self.current.path.stem).show()
 
     def _full_stems(self):
         return self.stem_cache[1] if self.pcm is not None and _covers(self.stem_cache, 0, len(self.pcm)) else None
@@ -7000,6 +8527,37 @@ class Window(QMainWindow):
             self._refresh()
             self._swap_clicks()
 
+    def _mark_boundary(self, side):
+        if self.current and self.current.analysis and not self.job:
+            self.wave.mark_boundary(side, self._here() or 0.)
+
+    def _sync_edits(self, t):
+        self.wave.set_edits(t.edits if t else (), t.fades if t else (), bool(t and t.hide_cuts))
+        self.fold_button.setToolTip(_("Показать вырезы") if self.wave.fold else _("Скрыть вырезы"))
+        for control in (self.fold_action, self.fold_button):
+            control.setEnabled(bool(self.wave.cuts))
+            control.setChecked(bool(t and t.hide_cuts))
+
+    def _fold_cuts(self, hidden):
+        if t := self.current:
+            t.hide_cuts = hidden
+            self._sync_edits(t)
+            self.wave.update()
+            self._song_changed()
+
+    def _set_fade(self, fade):
+        t = self.current
+        if not t or self.job:
+            return
+        kept = tuple(f for f in t.fades if (f.edge, f.incoming) != (fade.edge, fade.incoming))
+        updated = timeline.valid_fades((*kept, fade), t.duration, t.edits)
+        if t.fades != updated:
+            self._snap_undo()
+            t.fades = updated
+            self._refresh()
+            self._snap_undo()
+            self._restart_preview()
+
     def _selection_mode(self, on: bool):
         self.wave.selection_mode = on
         self.wave.setCursor(Qt.CrossCursor if on else Qt.OpenHandCursor)
@@ -7007,9 +8565,11 @@ class Window(QMainWindow):
     def _span_selected(self, show_menu: bool):
         span = self.wave.sel
         self.selection_actions.setEnabled(span is not None)
+        self._sync_transport_loop()
         self.wave.place_selection_bar()
         self.zoom_selection_a.setEnabled(span is not None)
         self.selection_time.setText(f"{fmt_short(span[0])} – {fmt_short(span[1])}" if span else "")
+        self.selection_actions.setToolTip(self.selection_time.text() or _("Изменить темп, скорость или границы выделенного участка."))
         self.wave.update()
         self._song_changed()
         if show_menu:
@@ -7091,10 +8651,12 @@ class Window(QMainWindow):
         box.addLayout(buttons)
         run_dialog(dialog)
 
-    def _export_selection(self, span):
+    def _export_selection(self, span, *, apply_eq=False):
         if self.job:
             return
         t, s = self.current, self._playback_settings()
+        if not apply_eq:
+            s.eq = {}
         base = target_path(t.path, replace(s, fmt="wav"), self.info or io.probe(t.path))
         filters = {"WAV (*.wav)": ".wav", "FLAC (*.flac)": ".flac", "MP3 (*.mp3)": ".mp3", "ALAC (*.m4a)": ".m4a"}
         name, selected = QFileDialog.getSaveFileName(self, _("Экспортировать выделение"),
@@ -7105,16 +8667,18 @@ class Window(QMainWindow):
         if not out.suffix:
             out = out.with_suffix(filters.get(selected, ".wav"))
         try:
-            io.format_of(out)
+            if io.format_of(out) == "mp3":
+                s.output_rate = export_value("export/mp3_rate", io.MP3_RATES, 0)
         except ValueError as e:
             QMessageBox.warning(self, "Count-In", str(e))
             return
         self._stop()
         def save_selection():
             if t is self.current and not self.job:
+                self.export_reveal = pref_bool(OUT_REVEAL, True)
                 self._run(save_job, t, s, self.stem_cache, span, out, self.pcm, self.lead_estimate, on_done=self._saved)
 
-        if not self._wait_for_stems(save_selection, bool(s.levels or s.pans or s.eq) or s.suppress_lead):
+        if not self._wait_for_stems(save_selection, s.needs_stems):
             save_selection()
 
     def _selection_speed(self, span=None):
@@ -7155,6 +8719,9 @@ class Window(QMainWindow):
         to_end = menu.addAction(_("Выделить до конца песни"))
         zoom = menu.addAction(_("Масштаб по выделению"))
         save = menu.addAction(_("Экспортировать выделение…"))
+        save_eq = menu.addAction(_("Экспортировать выделение с EQ…"))
+        save_eq.setVisible(bool(self.player.eq))
+        save_eq.setEnabled(audible)
         joins = [end for (_, end, *_), (start, *_) in zip(clock.pieces, clock.pieces[1:])
                  if end < start and a < start and end < b]
         audition = menu.addAction(_("Прослушать стык"))
@@ -7198,8 +8765,8 @@ class Window(QMainWindow):
             self._select_to_end()
         elif chosen is zoom:
             self._zoom_selection()
-        elif chosen is save:
-            self._export_selection(span)
+        elif chosen is save or chosen is save_eq:
+            self._export_selection(span, apply_eq=chosen is save_eq)
         elif chosen is audition:
             seam = clock.output_at(min(joins, key=lambda at: abs(at - (a + b) / 2)))
             self._play_at(clock.source_at(max(0., seam - 1)), audition_end=clock.source_at(min(clock.length, seam + 1)))
@@ -7215,25 +8782,38 @@ class Window(QMainWindow):
         elif chosen is clear:
             self.wave.clear_selection()
 
-    def _lane_menu(self, loop, at, pos):
+    def _loop_menu(self):
+        badge = self.wave.loop_badge
+        badge.setChecked(self.loop_on)
+        if self.current and self.loop and not self.job:
+            menu = QMenu()
+            self._add_current_loop_actions(menu)
+            menu.exec(badge.mapToGlobal(badge.rect().bottomLeft()))
+
+    def _lane_menu(self, at, pos):
         t = self.current
         if not t or self.job:
             return
         menu = QMenu()
-        if loop:
-            if self.loop and self.loop[0] <= at <= self.loop[1]:
-                self._add_current_loop_actions(menu)
-                menu.exec(pos)
-            return
-        edit = next((e for e in t.edits if e.start <= at <= e.end), None)
+        edit = next((e for e in (*self.wave.cuts, *t.edits) if e.start <= at <= e.end), None)
         if edit is None:
             return
+        reveal = audition = None
+        if edit.speed is None:
+            reveal = menu.addAction(_("Показать вырезы") if t.hide_cuts else _("Скрыть вырезы"))
+            audition = menu.addAction(_("Прослушать стык"))
         change = menu.addAction(_("Скорость участка…")) if edit.speed is not None else None
         reset = menu.addAction(_("Вернуть вырезанное") if edit.speed is None else _("Сбросить скорость участка"))
         chosen = menu.exec(pos)
         if t is not self.current or chosen is None:
             return
-        if chosen is reset:
+        if chosen is reveal:
+            self._fold_cuts(not t.hide_cuts)
+        elif chosen is audition:
+            clock = timeline.Timeline(t.duration, self.speed / 100, t.edits)
+            seam = clock.output_at(edit.start)
+            self._play_at(clock.source_at(max(0., seam - 1)), audition_end=clock.source_at(min(clock.length, seam + 1)))
+        elif chosen is reset:
             self._set_audio_edits(timeline.without_edit(t.edits, edit.start, edit.end, cutting=edit.speed is None))
         elif chosen is change:
             self._selection_speed((edit.start, edit.end))
@@ -7401,7 +8981,47 @@ class Window(QMainWindow):
             self._song_changed()
             self._snap_undo()
 
-    def _set_audio_edits(self, edits: tuple[timeline.Edit, ...]):
+    def _trim_to_attack(self):
+        t = self.current
+        if not t or not t.analysis or not t.sections or self.pcm is None or self.job:
+            return
+        if self.play_start is not None or self.want_play or (self.take_panel and self.take_panel.busy()):
+            self.status.setText(_("Сначала остановите воспроизведение или запись."))
+            return
+        if (not t.proposed or t.guitar_import or t.legacy_guitar_import or t.bpm_manual or t.t0 != t.analysis.first_downbeat
+                or t.sections[0] != t.proposed[0] or t.sections[0].pickup_start is not None
+                or any(e.speed is None and e.start <= t.t0 + .03 for e in t.edits)):
+            self.status.setText(_("В начале уже есть правки. Для обрезки выделите фрагмент вручную."))
+            return
+        attack = an.first_attack(self.pcm, self.sr, t.analysis)
+        if attack is None:
+            self.status.setText(_("Нет уверенной атаки у первой доли. Вступление сохранено."))
+            return
+        cut = (round(attack * self.sr) - round(.002 * self.sr)) / self.sr
+        w = self.wave
+        previous = w.sel, w.v0, w.v1
+        w.sel = (0., cut)
+        w.show_range(-.04, max(.35, attack + .2))
+        w.update()
+        text = _("Убрать первые {ms} мс? Отсчёт закончится на атаке в {at} мс. "
+                 "До неё останется 2 мс. Исходный файл сохранится.").format(ms=f"{cut*1000:.2f}", at=f"{attack*1000:.2f}")
+        choice = QMessageBox.question(self, _("Обрезать до первой атаки…"), text,
+                                      QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if self.current is not t:
+            return
+        if choice != QMessageBox.Yes:
+            w.sel = previous[0]
+            w.show_range(*previous[1:])
+            w.update()
+            return
+        w.sel = None
+        self._span_selected(False)
+        self._set_audio_edits(timeline.with_edit(t.edits, 0., cut, None), attack=attack)
+        self._to_start()
+        w.show_range(-.04, max(.35, attack + .2))
+        self.status.setText(_("Убрано {ms} мс. Вернуть начало можно через «Отменить».").format(ms=f"{cut*1000:.2f}"))
+
+    def _set_audio_edits(self, edits: tuple[timeline.Edit, ...], *, attack=None):
         t = self.current
         if not t or t.edits == edits:
             return
@@ -7411,6 +9031,12 @@ class Window(QMainWindow):
             return
         self._snap_undo()
         t.edits = edits
+        t.fades = timeline.valid_fades(t.fades, t.duration, edits)
+        if attack is not None:
+            t.t0 = attack
+            t.sections = [replace(t.sections[0], anchor=attack), *t.sections[1:]]
+            self._regrid()
+            self._show_detector()
         if self.loop_on and self.loop and clock.output_at(self.loop[1]) - clock.output_at(self.loop[0]) < .02:
             self.loop_on = False
             self._apply_loop()
@@ -7444,10 +9070,10 @@ class Window(QMainWindow):
     def _edit_pause(self, z):
         t = self.current
         a, b, bpm, n = zn.describe(t.bars, z)
-        d = ZoneDialog(self, a, b, bpm, n, z.count_in)
+        d = ZoneDialog(self, a, b, bpm, n, z.count_in, zone=z)
         if self.fill_bars.value() is not None:
             d.count_in.setEnabled(False)
-            d.count_in.setText(_("Для отдельных отсчётов выберите «По каждой паузе»"))
+            d.count_label.setText(_("Для отдельных отсчётов выберите «По каждой паузе»"))
         result = run_dialog(d)
         if d.removed:
             return "remove"
@@ -7458,8 +9084,8 @@ class Window(QMainWindow):
             # Only what changed becomes an override; untouched fields keep following the song
             if abs(d.bpm.value() - bpm) > 0.05:
                 z.bpm = d.bpm.value()
-            if d.beats.value() != n:
-                z.beats = d.beats.value()
+            if d.meter != n:
+                z.beats = d.meter
             z.manual = True
         else:
             return "cancel"
@@ -7493,6 +9119,9 @@ class Window(QMainWindow):
 
     def _seek(self):
         """A click sets the local tempo selection and seeks during playback."""
+        if self.wave.play_t is not None and self.wave.play_t < 0:
+            self.wave.play_t = self._playable(self.wave.play_t)
+            self._nav_changed()
         if self.current and self.current.sections and self.wave.play_t is not None:
             self.section_i = tempo.index(self.current.sections, self.wave.play_t)
             self.tempo_span = None
@@ -7505,18 +9134,26 @@ class Window(QMainWindow):
     def _play_at(self, start: float, preroll: bool = False, audition_end: float | None = None):
         """Plays from the song time start, at once when the playing buffer holds it; with preroll a bar of
         clicks in the local tempo leads in."""
+        if self.take_panel is not None:
+            if self.take_panel.capturing():
+                return
+            self.take_panel.cancel_prepare()
+            if self.take_panel.busy():
+                self.take_panel.finish()
         if self.job or not (self.current and self.current.analysis and self.pcm is not None):
             return
         if self.loop_on and self.loop and audition_end is None and not self.loop[0] <= start < self.loop[1]:
             self.loop_on = False
             self._apply_loop()
         start = self._playable(start)
-        preroll = preroll and self.count_enabled.isChecked() and start > min((c.time for c in self.wave.clicks), default=start)
+        preroll = (preroll and self.count_enabled.isChecked() and start >= self.wave.t0
+                   and start > self.wave.first_click())
         s = self._playback_settings()
         if (self.play_start is not None and audition_end is None and self.audition_end is None
                 and (not self.ready_preview.loop_span or self.ready_preview.loop_span == s.loop_span)
                 and not (self.ready_preview.prefix and s.loop_span and self.player.loop is None)
-                and self.ready_preview.sound[3] == audible_edits(self.current, s) and self._jump(start, preroll)):
+                and self.ready_preview.sound[3:] == (audible_edits(self.current, s), self.current.fade_key)
+                and self._jump(start, preroll)):
             if self.ready_preview.sound[:2] != (s.speed, s.semis):
                 self.resume_at, self.preroll, self.want_play = start, False, True
                 self._queue_preview()
@@ -7545,7 +9182,7 @@ class Window(QMainWindow):
             clicks = clicks_for(t, settings)
         except (OSError, ValueError, EOFError):  # the normal worker path reports a missing or invalid MIDI pattern
             return False
-        if state.sound != (settings.speed, settings.semis, clicks, audible_edits(t, settings), t.cut_fade_ms):
+        if state.sound != (settings.speed, settings.semis, clicks, audible_edits(t, settings), t.fade_key):
             return False
         sr = self.player.sr
         if start is not None:
@@ -7570,6 +9207,9 @@ class Window(QMainWindow):
 
     def _playable(self, at: float) -> float:
         t = self.current
+        if at < 0:
+            # The waveform includes an empty margin before the first click.
+            return max(at, min(0., self.wave.first_click())) if self.count_enabled.isChecked() else 0.
         at = min(at, (len(self.pcm) - 1) / self.sr)
         if t.edits:
             clock = edit_clock(t, self._playback_settings())
@@ -7634,13 +9274,45 @@ class Window(QMainWindow):
                            (self.train_rest*self.player.sr, 0))
         self.player.set_loop(loop, intro, start_intro, clamp_position=clamp_position)
         self.wave.loop = (*self.loop, self.loop_on) if self.loop else None
-        self.loop_b.setChecked(self.loop_on)
         if not self.loop_on and self.trainer_a.isChecked():
             self.trainer_steps = 0
             self.trainer_a.setChecked(False)
         self._song_changed()
-        self.loop_b.setEnabled(self.loop is not None)
+        self._sync_transport_loop()
         self.wave.update()
+
+    def _sync_transport_loop(self):
+        take = self._take_mode == "reamp" and self.take_panel is not None
+        self.loop_b.setChecked(self.take_panel.repeat.isChecked() if take else self.loop_on)
+        self.loop_b.setEnabled(self.take_panel.repeat.isEnabled() if take else
+                               bool(self.current and self.current.analysis and not self.job))
+        if take:
+            tip = _("Повторять выбранный дубль (L)")
+        elif self.wave.sel and self.wave.sel != self.loop:
+            tip = _("Зациклить выделение (L)")
+        elif self.loop:
+            tip = _("Петля") + " (L)"
+        else:
+            tip = _("Выделить фрагмент для повтора (L)")
+        self.loop_b.setToolTip(tip)
+        self.loop_b.setAccessibleName(tip)
+
+    def _transport_loop(self):
+        if self._take_mode == "reamp" and self.take_panel is not None:
+            self.take_panel.repeat.click()
+        else:
+            self._song_loop()
+        self._sync_transport_loop()
+
+    def _song_loop(self):
+        if self.current and self.current.analysis and not self.job:
+            if self.wave.sel and self.wave.sel != self.loop:
+                self._activate_loop(self.wave.sel)
+            elif self.loop:
+                self._toggle_loop()
+            else:
+                self.selection_b.setChecked(True)
+                self.status.setText(_("Протяните по волне и нажмите L для повтора."))
 
     def _toggle_loop(self):
         if not self.loop:
@@ -7661,13 +9333,15 @@ class Window(QMainWindow):
     def _separate_now(self, s) -> bool:
         """Whether a preview separates its own excerpt: whenever a part is turned down. During the whole-song
         separation the excerpt goes ahead of it in the separation process, so playback starts in seconds."""
-        return bool(s.levels or s.pans or s.eq)
+        return bool(s.levels or s.pans or tone.needs_stems(s.eq)) and not cloud_on()
 
     def _reveal(self):
         if self.last_saved:
             reveal(self.last_saved)
 
     def closeEvent(self, e):
+        self._close_studio()
+        self.library_index.cancel_batch()
         self.library_index.stop()
         self.controls.close()
         self._flush_song()
@@ -7700,15 +9374,39 @@ class Window(QMainWindow):
 
 
 class App(QApplication):
-    """Takes files dropped on the Dock icon or opened with Finder."""
+    """Receives file and URL events from macOS."""
 
     window: Window | None = None
+    pending_proxy_link: str | None = None
+    dev_links = False
 
     def event(self, e):
-        if e.type() == QEvent.FileOpen and self.window:
-            self.window.open_files([Path(e.file())])
-            return True
+        if e.type() == QEvent.FileOpen:
+            url = e.url()
+            if self.dev_links and url.scheme() == "countin-dev":
+                self.receive_proxy_link(bytes(url.toEncoded()).decode("ascii"))
+                return True
+            if self.window and e.file():
+                self.window.open_files([Path(e.file())])
+                return True
         return super().event(e)
+
+    def receive_proxy_link(self, link: str):
+        if self.window is None:
+            self.pending_proxy_link = link
+        else:
+            QTimer.singleShot(0, lambda: self.window.open_proxy_link(link))
+
+
+def register_windows_proxy_links():
+    import winreg
+
+    # The ZIP build has no installer. Register the current executable for this Windows user.
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\countin-dev") as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:Count-In Dev")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(key, r"shell\open\command") as command:
+            winreg.SetValueEx(command, "", 0, winreg.REG_SZ, f'"{sys.executable}" --proxy-link "%1"')
 
 
 def style_sheet(app: QApplication) -> str:
@@ -7719,6 +9417,11 @@ def style_sheet(app: QApplication) -> str:
               {"@WINDOW@": "#f5f5f7", "@SIDEBAR@": "#ececee", "@CARD@": "#ffffff", "@SEP_CARD@": "rgba(255,255,255,0.9)", "@BORDER@": "#d8d8dc",
                "@FIELD@": "#6e6e73", "@WARN@": "#a35a00", "@TIP_CARD@": "rgba(255,255,255,0.82)"})
 
+    colors["@CHEVRON@"] = resource("assets", "icons", "chevron.svg").as_posix()
+    colors["@INK@"] = "#eff5fc" if dark else "#192637"
+    colors["@CHOICE@"] = "#75c6ff" if dark else "#cbe7ff"
+    colors["@CHOICE_INK@"] = "#0b253b"
+    colors["@HOVER@"] = "#334459" if dark else "#e7f1fb"
     colors["@ACCENT@"] = accent_color(app).name()
     colors["@LINK@"] = "#8ebdff" if dark else colors["@ACCENT@"]
     colors["@ACCENT_TEXT@"] = on_accent(app).name()
@@ -7737,20 +9440,53 @@ QToolButton#fileTile[accent="true"]:enabled, QPushButton#recentMore { color:@LIN
     return out
 
 
+def migrate_dev_settings():
+    settings = QSettings()
+    marker = "migration/dev-profile-v1"
+    if settings.value(marker, False, type=bool):
+        return
+
+    def copy_missing(profile: str, keys=None):
+        source = QSettings(settings.format(), QSettings.UserScope, "Count-In", profile)
+        source.setFallbacksEnabled(False)
+        for key in source.allKeys() if keys is None else keys:
+            if source.contains(key) and not settings.contains(key):
+                settings.setValue(key, source.value(key))
+
+    copy_missing("Count-In Tempo Dev")
+    if sys.platform == "win32":
+        copy_missing("Count-In", (CLOUD_KEY, CLOUD_OVERLAP))
+    settings.setValue(marker, True)
+    settings.sync()
+
+
 def main() -> int:
     name = update.app_name(update.current_version())
+    App.dev_links = name == "Count-In Dev"
     pct = str(QSettings("Count-In", name).value(SCALE_KEY, "100"))
     if pct != "100" and pct in map(str, SCALES):
         os.environ.setdefault("QT_SCALE_FACTOR", str(int(pct) / 100))
     app = App(sys.argv)
+    if os.environ.get("COUNTIN_SMOKE"):
+        from . import smoke
+        return smoke.run(app)
     app.setOrganizationName("Count-In")
     app.setApplicationName(name)
     app.setApplicationDisplayName(name)
+    if App.dev_links:
+        migrate_dev_settings()
+    configure_stem_cache()
     apply_icon(app)
     metrics.enable(pref_bool("performance/metrics", False))
 
     setup_log()
     i18n.set_language(QSettings().value(LANG_KEY, "system"))
+    if app.dev_links and sys.platform == "win32" and getattr(sys, "frozen", False):
+        try:
+            register_windows_proxy_links()
+        except OSError:
+            log.warning("Could not register Count-In dev links")
+
     # The window restyles with the system appearance.
     app.styleHints().colorSchemeChanged.connect(lambda _scheme: app.setStyleSheet(style_sheet(app)))
     app.setStyleSheet(style_sheet(app))
@@ -7761,17 +9497,30 @@ def main() -> int:
     else:
         w.show()
     # Prompt before opening files or starting background work, so a scale restart is safe.
-    files = [path for path in map(Path, sys.argv[1:]) if path.is_file()]
-    if offer_scale(w, QSettings(), w.screen().availableGeometry(), files):
-        w.close()
-        return 0
-    w.open_files(files)
-
-    # CI smoke test: start, show the window, quit; a missing bundled icon fails it.
-    if os.environ.get("COUNTIN_SMOKE"):
-        QTimer.singleShot(2000, lambda: app.exit(1 if app.windowIcon().isNull() else 0))
+    args = sys.argv[1:]
+    if app.dev_links and args and args[0] == "--proxy-link":
+        if len(args) == 2:
+            app.receive_proxy_link(args[1])
     else:
+        files = [path for path in map(Path, args) if path.is_file()]
+        if app.pending_proxy_link is None and offer_scale(w, QSettings(), w.screen().availableGeometry(), files):
+            w.close()
+            return 0
+        w.open_files(files)
+    if app.pending_proxy_link is not None:
+        app.receive_proxy_link(app.pending_proxy_link)
+        app.pending_proxy_link = None
+
+    def start_background_work():
         w.library_index.start()
+        if sys.platform == "darwin":
+            def warm_idle():
+                from .core import worker
+                if Player.streams or w.job or w.sep_job or worker.separator().waiting:
+                    QTimer.singleShot(5000, warm_idle)
+                elif not assets.missing("analysis"):
+                    threading.Thread(target=an.warm_beats, name="beat-warm", daemon=True).start()
+            QTimer.singleShot(8000, warm_idle)
         w.check_updates()
         QTimer.singleShot(400, lambda: ensure_assets(w))
 
@@ -7781,6 +9530,8 @@ def main() -> int:
         if seen and changes.version_key(seen) < changes.version_key(cur):
             QTimer.singleShot(800, lambda: w._whats_new(seen if seen != "0" else None))
         st.setValue(SEEN_KEY, cur)
+        w.check_music_access()
+    start_background_work()
     return app.exec()
 
 

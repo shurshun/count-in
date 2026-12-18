@@ -6,7 +6,9 @@ The parts go up as 16-bit FLAC clipped to full scale, the same as the app's own 
 """
 
 import io
+import http.client
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -19,15 +21,28 @@ from countin.core import stems
 UA = {"User-Agent": "Count-In-Worker"}
 
 
+def transfer(req: urllib.request.Request) -> bytes:
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as response:
+                return response.read()
+        except urllib.error.HTTPError as e:
+            e.close()
+            if attempt == 3 or e.code not in (408, 429, 500, 502, 503, 504, 520, 522, 524):
+                raise
+        except (OSError, http.client.HTTPException):
+            if attempt == 3:
+                raise
+        time.sleep(2 ** attempt)
+
+
 def fetch(url: str) -> bytes:
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r:
-        return r.read()
+    return transfer(urllib.request.Request(url, headers=UA))
 
 
 def put(url: str, data: bytes) -> None:
     req = urllib.request.Request(url, data=data, method="PUT", headers={"content-type": "audio/flac", **UA})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        r.read()
+    transfer(req)
 
 
 def run(job_input: dict, progress=lambda done, total: None) -> dict:

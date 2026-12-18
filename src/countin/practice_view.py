@@ -105,6 +105,7 @@ class Pan(QDial):
         if not self.isEnabled():
             p.setOpacity(.4)
         p.setPen(QPen(QColor(140, 154, 173, 125), 2.4))
+        p.scale(self.width()/36, self.height()/36)
         box = QRectF(7.5, 7.5, 21, 21)
         p.drawArc(box, -45 * 16, 270 * 16)
         angle = 1.35 * self.value()
@@ -226,6 +227,8 @@ def pulse_at(bar, t):
 
 
 class Pulse(QWidget):
+    DOWNBEAT = QColor("#efab4e")
+
     def __init__(self, large=False):
         super().__init__()
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -246,7 +249,7 @@ class Pulse(QWidget):
         step = min(self.height() * 1.2, self.width() / max(1, count))
         size = min(self.height() * .64, step * .74)
         for i in range(count):
-            lit = QColor("#efab4e" if not i else "#52c8af")
+            lit = self.DOWNBEAT if i == 0 else QColor("#52c8af")
             p.setBrush(lit if i == beat else QColor(126, 149, 171, 95))
             x = self.width()/2 + (i - (count - 1)/2) * step
             p.drawEllipse(QRectF(x - size/2, (self.height() - size)/2, size, size))
@@ -316,8 +319,9 @@ class TransportPulse(Pulse):
         gap = min(self.height() * .8, step * .25) if count > 1 else 0
         width = step - gap + gap / max(1, count)
         radius = min(width, self.height()) / 2
+        lit = self.DOWNBEAT if beat == 0 else _transport_ink(before)
         for i in range(count):
-            p.setBrush(_transport_ink(before) if i == beat else QColor(126, 149, 171, 85))
+            p.setBrush(lit if i == beat else QColor(126, 149, 171, 85))
             p.drawRoundedRect(QRectF(i * (width + gap), 0, width, self.height()), radius, radius)
         p.end()
 
