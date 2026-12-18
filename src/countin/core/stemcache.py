@@ -10,6 +10,7 @@ import os
 import json
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +53,87 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
                 h.update(chunk)
     keys = {n: h.hexdigest()[:32] for n, h in stem_digests.items()}
     return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
+
+
+class DrumReader:
+    """Per-analysis reader. Decode at most one 96 MiB page in parallel, never on the audio thread."""
+
+    def __init__(self, keys, sr, length, check_cancel):
+        self.sr, self.length, self.check = sr, length, check_cancel
+        self.path = self.revision = self.page = None
+        self.failed = False
+        for key in dict.fromkeys(keys.values()):
+            path = folder() / key / "drums.flac"
+            if not path.is_file():
+                continue
+            try:
+                info = sf.info(path)
+                if info.samplerate == sr and info.frames == length:
+                    stat = path.stat()
+                    self.revision = [key, stat.st_size, stat.st_mtime_ns]
+                    self.path = path
+                    self.capacity = (96 << 20) // (4 * info.channels)
+                    # When the whole song won't fit, distant seam checks can
+                    # otherwise evict and re-decode several minutes at a time.
+                    if length > self.capacity:
+                        self.capacity = min(self.capacity, 32 * sr)
+                    break
+            except (OSError, RuntimeError):
+                self.failed = True
+
+    def _read(self, a, b):
+        samples, sr = sf.read(self.path, start=a, stop=b, dtype="float32", always_2d=True)
+        if sr != self.sr or len(samples) != b - a:
+            raise ValueError("Drum cache changed")
+        return samples
+
+    def __call__(self, start, end):
+        self.check()
+        if self.path is None:
+            return None
+        count = min(round((end - start) * self.sr), 8 * self.sr)
+        first = max(0, round(((start + end) * self.sr - count) / 2))
+        last = min(first + count, self.length)
+        if last <= first:
+            return None
+        try:
+            if self.page is None or first < self.left or last > self.right:
+                self.page = None
+                self.left = max(0, min(first, self.length - self.capacity))
+                self.right = min(self.left + self.capacity, self.length)
+                if last > self.right:
+                    return self._read(first, last), self.sr
+                n = min(4, os.cpu_count() or 1, max(1, (self.right - self.left) // (4 * self.sr)))
+                edges = np.linspace(self.left, self.right, n + 1, dtype=int).tolist()
+                with ThreadPoolExecutor(max_workers=n) as pool:
+                    chunks = pool.map(self._read, edges[:-1], edges[1:])
+                    self.page = list(zip(edges, edges[1:], chunks))
+                self.check()
+            parts = [x[max(0, first-a):min(last, b)-a] for a, b, x in self.page if a < last and first < b]
+            return (parts[0] if len(parts) == 1 else np.concatenate(parts)), self.sr
+        except (OSError, RuntimeError, ValueError):
+            self.path = None
+            self.failed = True
+            return None
+
+
+def drum_excerpt(keys, sr, length, start, end):
+    """Read up to eight seconds of cached drums without starting separation."""
+    count = min(round((end - start) * sr), 8 * sr)
+    first = max(0, round(((start + end) * sr - count) / 2))
+    for key in dict.fromkeys(keys.values()):
+        path = folder() / key / "drums.flac"
+        try:
+            if not path.is_file():
+                continue
+            with sf.SoundFile(path) as f:
+                if f.samplerate != sr or len(f) != length:
+                    continue
+                f.seek(first)
+                return f.read(count, dtype="float32", always_2d=True), sr
+        except (OSError, RuntimeError):
+            continue
+    return None
 
 
 def pcm_digest(parts, check_cancel=None):

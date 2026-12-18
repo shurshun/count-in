@@ -236,10 +236,10 @@ def test_play_can_retry_a_failed_device_start(monkeypatch):
 
 def test_interrupted_encoder_keeps_existing_output(tmp_path, monkeypatch):
     track = gui.Track(tmp_path / "source.wav")
-    track.path.touch()
+    import soundfile as sf
+    sf.write(track.path, np.zeros((8000, 1), np.float32), 8000)
     settings = gui.Settings("even", 1, "4/4", None, 0, fill=False, fmt="wav")
-    info = audio.AudioInfo(8000, 1, codec="pcm_s16le")
-    monkeypatch.setattr(audio, "decode", lambda _path: (np.zeros((8000, 1), np.float32), info))
+    info = audio.probe(track.path)
     output = gui.target_path(track.path, settings, info)
     output.write_bytes(b"existing export")
 

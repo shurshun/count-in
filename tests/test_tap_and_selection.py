@@ -140,6 +140,45 @@ def wave_window(qt_app, tmp_path):
         w.deleteLater()
 
 
+def test_first_attack_action_cancel_undo_and_restore(wave_window, tmp_path, monkeypatch):
+    w = wave_window
+    t = w.current
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    t.key = "intro"
+    t.analysis.first_downbeat = t.t0 = .047
+    t.analysis.beats += .047
+    t.sections = t.proposed = [tempo.Section(0., 120., "4/4", t.t0)]
+    t.proposed_bars = tempo.bars(t.sections, t.analysis.beats, t.t0, t.duration)
+    t.edits = (timeline.Edit(12., 14., .9),)
+    w.pcm[:36] = .04
+    w.pcm[36:120] = .25
+    w._regrid()
+    original = w.pcm.copy()
+    before = w.wave.sel, w.wave.v0, w.wave.v1
+    for choice in (gui.QMessageBox.Cancel, gui.QMessageBox.Yes):
+        def answer():
+            dialog = QApplication.activeModalWidget()
+            dialog.button(choice).click()
+        QTimer.singleShot(0, answer)
+        w.attack_trim.trigger()
+        if choice == gui.QMessageBox.Cancel:
+            assert before == (w.wave.sel, w.wave.v0, w.wave.v1)
+            assert t.t0 == .047 and len(t.edits) == 1
+    first = t.t0
+    assert .034 <= first <= .038
+    assert t.edits[0].end == pytest.approx(first - .002)
+    assert w.wave.t0 == first == t.bars[0].beats[0]
+    assert t.bars[1:] == t.proposed_bars[1:]
+    assert t.proposed_bars[0].beats[0] == .047
+    w._save_song()
+    w._undo()
+    assert t.t0 == .047 and t.edits == (timeline.Edit(12., 14., .9),)
+    w._restore_song(t)
+    w._regrid()
+    assert t.t0 == first and len(t.edits) == 2 and t.bars[0].start == first
+    assert np.array_equal(w.pcm, original)
+
+
 def test_restored_loop_can_change_speed_and_be_removed(wave_window, qt_app, tmp_path, monkeypatch):
     w = wave_window
     track = w.current
@@ -501,6 +540,12 @@ def test_gain_edit_is_inline_and_preserves_selection(wave_window, qt_app):
     assert edit.isHidden() and w.guitar.value() == -7 and w.player.gains["guitar"] == 0
     w.mutes[0].click()
     assert w.guitar.value() == -7
+    w.mutes[0].click()
+    QTest.mouseClick(label, Qt.LeftButton)
+    QTest.keyClicks(edit, "-12")
+    QTest.keyClick(edit, Qt.Key_Return)
+    assert not w.mutes[0].isChecked() and w.guitar.value() == -12
+    assert w.player.gains["guitar"] == pytest.approx(10**(-12/20))
 
 
 def _panel_sizes(w):
@@ -730,6 +775,9 @@ def test_compact_output_mute_keeps_the_header_still(wave_window):
 
 def test_speed_field_and_presets_keep_the_same_value(wave_window):
     w = wave_window
+    assert list(w.speed_presets) == [75, 85, 90, 95, 100]
+    _press(w.speed_presets[95])
+    assert w.speed_spin.value() == 95 and w.settings().speed == .95
     w.speed_presets[85].click()
     assert w.speed == w.speed_spin.value() == 85
     w.speed_spin.setFocus()
@@ -793,6 +841,158 @@ def test_play_button_audio_and_stop(qt_app, tmp_path):
         w.deleteLater()
 
 
+@pytest.fixture
+def transport_window(wave_window):
+    from countin import audio_devices
+    if gui.tone.native is None:
+        pytest.skip("Requires the Rust extension built in the desktop CI job")
+    w = wave_window
+    w.sr = 48000
+    w.pcm = np.tile(np.array([[.05, -.05]], dtype="f"), (45*w.sr, 1))
+    audio_devices.Route(output="Test · System", buffer=256).save()
+    return w
+
+
+def test_tempo_warning_jumps_to_count_and_grid_without_seeking_active_audio(transport_window, qt_app):
+    from countin import smoke
+    w = transport_window
+    t = w.current
+    w.count_enabled.setChecked(True)
+    w.bars_seg.set_value(2)
+    t.proposed, t.proposed_bars = t.sections, t.bars
+    t.sections = [t.sections[0], tempo.Section(10., 110., "4/4", 10., fixed=True)]
+    w.note_text.setText(gui._("детектор не уверен, проверьте маркер «1» на слух"))
+    w._regrid()
+    w._refresh()
+    w.wave.show_range(20., 30.)
+    before = (t.sections.copy(), t.t0, t.edits, t.bars.copy())
+    menu = w.beat_note.menu()
+    assert w.grid_rows and not w.grid_comparison.toPlainText()
+    menu.popup(w.beat_note.mapToGlobal(w.beat_note.rect().bottomLeft()))
+    qt_app.processEvents()
+    _press(w.show_first_b)
+    assert not menu.isVisible()
+    assert w.wave.v0 < w.wave.play_t == w.wave.first_click() < 0 < w.wave.v1
+    with smoke.test_output() as output:
+        _press(w.play_b)
+        for _ in range(300):
+            if w.play_start is not None:
+                break
+            QTest.qWait(10)
+        assert w.play_start is not None
+        active = output.current
+        assert any(np.abs(active.read()).max() > .001 for _ in range(120))
+        menu.popup(w.beat_note.mapToGlobal(w.beat_note.rect().bottomLeft()))
+        qt_app.processEvents()
+        view = w.grid_comparison
+        target = w.grid_rows[0][0]
+        assert view.find(gui.fmt_time(target))
+        pos = view.cursorRect().center() - QPoint(4, 0)
+        assert view.anchorAt(pos) == "#0"
+        start, sample = w.play_start, w.player.pos
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=pos)
+        assert not menu.isVisible() and w.wave.v0 < target < w.wave.v1
+        assert w.section_i == 1
+        assert output.current is active and w.play_start == start and w.player.pos == sample
+        active.read()
+        assert w.player.pos > sample
+        _press(w.play_b)
+    assert (t.sections, t.t0, t.edits, t.bars) == before
+
+
+def test_count_in_margin_and_partial_start(transport_window):
+    from countin import smoke
+    w = transport_window
+    w.fill.setChecked(False)
+    w.count_enabled.setChecked(True)
+    w.preroll_cb.setChecked(True)
+    w.bars_seg.set_value(2)
+    w._refresh()
+    w._to_start()
+    first = w.wave.play_t
+    assert first < -2.
+    with smoke.test_output() as output:
+        for offset in (-.4, 0., 2.):
+            w.wave.show_range(first - 1., 4.)
+            pos = QPoint(round(w.wave.x_of(first + offset)), 110)
+            QTest.mouseClick(w.wave, Qt.LeftButton, pos=pos)
+            assert w.wave.play_t == pytest.approx(first + max(0., offset), abs=.02)
+            _press(w.play_b)
+            for _ in range(300):
+                if w.play_start is not None:
+                    break
+                QTest.qWait(10)
+            assert w.play_start is not None and not w.want_play and not w.resource_timer.isActive()
+            assert w.ready_preview.source_at(w.player.pos / w.sr) == pytest.approx(w.wave.play_t, abs=1/w.sr)
+            assert not w.player.ticks
+            assert any(np.abs(output.current.read()).max() > .001 for _ in range(120))
+            _press(w.play_b)
+
+
+def test_speed_change_keeps_stream_and_discards_superseded_render(transport_window, monkeypatch):
+    from threading import Event
+    from countin import smoke, preview
+    w = transport_window
+    w.count_enabled.setChecked(False)
+    w._set_speed(100)
+    w._to_start()
+    w._refresh()
+    started, release = Event(), Event()
+    stretch = preview.stretch_preview
+
+    def delayed(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return stretch(*args, **kwargs)
+
+    monkeypatch.setattr(preview, "stretch_preview", delayed)
+    with smoke.test_output() as output:
+        _press(w.play_b)
+        for _ in range(300):
+            if w.play_start is not None:
+                break
+            QTest.qWait(10)
+        stream = output.current
+        assert stream is not None and w.audio_reserved
+        try:
+            _press(w.speed_presets[85])
+            assert started.wait(3)
+            pending = w.preview_task
+            before = w.player.pos
+            for _ in range(12):
+                assert np.abs(stream.read()).max() > .001
+            assert w.player.pos > before and not w.resource_timer.isActive()
+            _press(w.speed_presets[90])
+            assert pending.cancelled.is_set()
+            position = w.ready_preview.source_at(w.player.pos / w.sr)
+        finally:
+            release.set()
+        for _ in range(1000):
+            if not w.want_play:
+                break
+            QTest.qWait(10)
+        assert w.ready_preview.sound[0] == .9 and not w.want_play
+        assert w.ready_preview.source_at(w.player.pos / w.sr) == pytest.approx(position, abs=1/w.sr)
+        assert output.current is stream and stream.active and w.ready_preview.starter
+        assert np.abs(stream.read()).max() > .001
+        # Simulate reaching the lookahead threshold before the full mix is ready.
+        for _ in range(2):
+            old = w.ready_preview
+            w.player.seek(len(w.player.src[0]) - 2*w.sr, [])
+            position = old.source_at(w.player.pos / w.sr)
+            w._tick()
+            for _ in range(500):
+                if w.ready_preview is not old:
+                    break
+                QTest.qWait(10)
+            assert w.ready_preview.input_span[1] > old.input_span[1]
+            assert w.ready_preview.source_at(w.player.pos / w.sr) == pytest.approx(position, abs=1/w.sr)
+            assert not w.full_preview_timer.isActive()
+            assert output.current is stream and np.abs(stream.read()).max() > .001
+        _press(w.play_b)
+        assert stream.closed
+
+
 def test_cancel_backing_and_switch_during_preparation(wave_window, monkeypatch, tmp_path):
     import soundfile as sf
     from threading import Event
@@ -850,7 +1050,8 @@ def test_cancel_backing_and_switch_during_preparation(wave_window, monkeypatch, 
                 break
         assert not panel.busy() and len(calls) >= 2
         assert max(calls[:2]) <= round(2.25*w.sr)
-        assert w.player.stream is not None and output.current is w.player.stream, w.status.text()
+        assert w.player.stream is not None, w.status.text()
+        assert output.current.native_callback is w.player.stream.native_callback
         _press(w.play_b)
         assert output.current.closed
 
@@ -1543,6 +1744,26 @@ def test_transport_clock_reserves_sign_and_fixed_digits(wave_window):
             metrics = label.fontMetrics()
             widths.append((metrics.horizontalAdvance(label.text()[0]), metrics.horizontalAdvance(label.text())))
         assert len(set(widths)) == 1
+
+
+def test_transport_downbeat_matches_metronome(wave_window):
+    w = wave_window
+    w.count_enabled.setChecked(True)
+    w.click_all.setChecked(True)
+    for t in (-2., 0.):
+        w.wave.cursor_t = t
+        w._nav_changed()
+        strip = w.lcd_pulse.grab().toImage()
+        dots = w.pulse.grab().toImage()
+        step = min(dots.height() * 1.2, dots.width() / 4)
+        first = dots.pixelColor(round(dots.width() / 2 - 1.5 * step), dots.height() // 2)
+        assert first.name() == "#efab4e"
+        assert strip.pixelColor(strip.width() // 8, strip.height() // 2) == first
+        w.wave.cursor_t = t + .5
+        w._nav_changed()
+        strip = w.lcd_pulse.grab().toImage()
+        assert strip.pixelColor(strip.width() // 8, strip.height() // 2) != first
+        assert strip.pixelColor(3 * strip.width() // 8, strip.height() // 2) == gui.practice_view._transport_ink(t < 0)
 
 
 def test_transport_pulse_follows_meter_without_metronome(wave_window):
@@ -2636,7 +2857,7 @@ def test_eq_export_opt_in_per_job(wave_window, monkeypatch, tmp_path):
     w.info = SimpleNamespace()
     w.fill.setChecked(False)
     captured = []
-    monkeypatch.setattr(gui, "target_path", lambda *args: tmp_path/"song.wav")
+    monkeypatch.setattr(gui, "target_path", lambda *args: tmp_path/"song_countin.wav")
     monkeypatch.setattr(gui, "multitrack_dir", lambda *args: tmp_path/"tracks")
     monkeypatch.setattr(w, "_run", lambda fn, track, s, *args, **kw: captured.append((fn, s.eq)))
     for mode in (0, 1, 2):
@@ -2685,6 +2906,8 @@ def test_studio_reference_arrives_after_take(wave_window, tmp_path, monkeypatch)
     assert QThreadPool.globalInstance().waitForDone(5000)
     QApplication.processEvents()
     assert panel.can_play() and wave.reference is None
+    _press(_button(panel, "Guitar Match"))
+    assert not eq.auto.isEnabled() and gui._("Нет оригинальной гитары. Подготовьте дорожки в микшере.") == eq.hint.text()
     _press(_button(panel, "DI"))
     _press(_button(panel, "Wet · USB"))
     assert eq.direct_wet
@@ -2696,6 +2919,16 @@ def test_studio_reference_arrives_after_take(wave_window, tmp_path, monkeypatch)
     assert QThreadPool.globalInstance().waitForDone(5000)
     QApplication.processEvents()
     assert wave.reference is not None and deck.scene.accompaniment == "minus"
+    assert not eq.auto.isEnabled() and "Count-In" in eq.hint.text()
+    _press(eq.monitor)
+    assert eq.auto.isEnabled() and "Wet · USB" in eq.hint.text()
+    eq.channel.activated.emit(eq.channel.findData("vocals"))
+    assert not eq.auto.isEnabled() and "Wet" in eq.hint.text()
+    _press(_button(panel, "DI"))
+    assert not eq.auto.isEnabled() and "Wet · USB" in eq.hint.text()
+    _press(_button(panel, "Wet · USB"))
+    _press(eq.direct)
+    assert not eq.auto.isEnabled() and not eq.monitor.isChecked()
     assert deck.background.currentData() == "minus"
     deck.background.activated.emit(deck.background.findData("click"))
     assert deck.active == [False, False, False] and not deck.mine.muted
@@ -2709,9 +2942,9 @@ def test_studio_reference_arrives_after_take(wave_window, tmp_path, monkeypatch)
     deck.buttons[1][1].click()
     assert deck.active == [False, True, False]
     eq.channel.activated.emit(eq.channel.findData("vocals"))
-    eq.before.click()
+    _press(eq.before)
     assert eq.key == "vocals" and eq.bypassed == {"vocals"}
-    eq.after.click()
+    _press(eq.after)
     assert not eq.bypassed
     eq.direct_wet = True
     eq.choose("wet")
@@ -2740,6 +2973,102 @@ def reamp_deck(wave_window, tmp_path, monkeypatch):
     QApplication.processEvents()
     assert w.take_panel.can_play()
     return w.take_panel.findChild(ReampDeck)
+
+
+def test_reamp_match_panel_keeps_transport_and_route(wave_window, reamp_deck, monkeypatch):
+    from countin import audio_devices
+    from countin.audio_setup import AudioSetup
+    from countin.reamp import RouteLabel
+    from countin.take_editor import TakeWave
+    from countin.take_eq import GuitarEQ
+    from PySide6.QtWidgets import QProgressBar
+
+    w = wave_window
+    panel = w.take_panel
+    eq = panel.findChild(GuitarEQ)
+    wave = panel.findChild(TakeWave)
+    match = _button(panel, "Guitar Match")
+    play = _button(panel, "Играть")
+    route = panel.findChild(RouteLabel)
+    meters = panel.findChildren(QProgressBar)
+    assert len(meters) == 3
+    assert not eq.isVisible() and wave.isVisible() and route.isVisible()
+    monkeypatch.setattr(audio_devices, "devices", lambda refresh: [])
+
+    def check_route(dialog):
+        setup = dialog.findChild(AudioSetup)
+        assert all(field.isVisible() for field in (setup.output, setup.input, setup.send, setup.wet))
+        _press(_button(dialog, "Закрыть"))
+
+    _modal(lambda: _press(_button(panel, "Звук")), check_route)
+    fader = reamp_deck.gains[0][0]
+    fader.setValue(-7)
+    w.setStyleSheet(gui.style_sheet(QApplication.instance()))
+    for size in [(1280, 720), (1920, 1080)]:
+        w.resize(*size)
+        QTest.qWait(120)
+        def positions():
+            QApplication.processEvents()
+            assert all(m.isVisible() for m in meters)
+            return [x.mapTo(w, QPoint()).toTuple() for x in (play, panel.repeat, fader, w.play_b)]
+        initial, width = positions(), wave.width()
+        _press(match)
+        assert eq.isVisible() and positions() == initial
+        assert 0 < wave.width() < width
+        side = eq.width()
+        _press(_button(panel, "Развернуть спектр"))
+        assert positions() == initial and not wave.isVisible() and eq.width() > side
+        _press(_button(panel, "Вернуть дорожки"))
+        assert positions() == initial and wave.isVisible() and eq.width() == side
+        _press(match)
+        assert not eq.isVisible() and positions() == initial and wave.width() == width
+        assert fader.value() == -7
+    _press(match)
+    _press(_button(panel, "Развернуть спектр"))
+    w._set_mode("record")
+    assert not eq.isVisible() and wave.isVisible() and not match.isVisible()
+    w._set_mode("reamp")
+    assert not match.isChecked() and not eq.isVisible() and wave.isVisible()
+
+
+def test_reamp_matches_recorded_wet_only(wave_window, tmp_path, monkeypatch):
+    import soundfile as sf
+    from PySide6.QtCore import QThreadPool
+    from countin.take_eq import GuitarEQ
+    from countin.core import tone
+
+    w = wave_window
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    w.current.key = "saved-wet-match"
+    w.sr = 48000
+    w.pcm = np.zeros((45*w.sr, 2), np.float32)
+    w.pcm[:w.sr] = np.random.default_rng(2).normal(0, .05, (w.sr, 2))
+    w.stem_cache = (0, {"guitar": w.pcm})
+    wet = tone.apply_curve(w.pcm[:w.sr], w.sr, (("peaking", 1000., -6., 1.),), lambda: None)
+    folder = tmp_path / "takes" / w.current.key / f"{w.sr}-0-{len(w.pcm)}"
+    folder.mkdir(parents=True)
+    sf.write(folder / "take-1.wav", np.column_stack((np.zeros(w.sr), wet)), w.sr)
+    w._set_mode("reamp")
+    assert QThreadPool.globalInstance().waitForDone(5000)
+    QApplication.processEvents()
+    eq = w.take_panel.findChild(GuitarEQ)
+    _press(_button(w.take_panel, "Guitar Match"))
+    _press(_button(w.take_panel, "DI"))
+    assert not eq.auto.isEnabled() and gui._("Запись Wet") in eq.hint.text()
+    _press(_button(w.take_panel, "Запись Wet"))
+    _press(eq.auto)
+    assert not eq.auto.isEnabled() and not w.take_panel.capturing()
+    assert QThreadPool.globalInstance().waitForDone(5000)
+    QApplication.processEvents()
+    assert eq.auto.isEnabled() and eq.levels is not None, eq.note.text()
+    before = eq.state()
+    _press(_button(w.take_panel, "Guitar Match"))
+    assert not eq.isVisible() and eq.state() == before
+    _press(_button(w.take_panel, "Guitar Match"))
+    assert eq.isVisible() and eq.state() == before
+    assert any(700 < f < 1500 and g > 1 for kind, f, g, q in eq.curve("wet"))
+    assert not eq.curve("di")
+    w._set_mode("play")
 
 
 def test_take_mute_matches_reamp_and_preserves_gain(wave_window, reamp_deck):
@@ -2980,6 +3309,8 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
     QApplication.processEvents()
     assert _button(panel, "Wet").isChecked() == bool(wet_channels)
     assert _button(panel, "DI").isEnabled() == bool(di)
+    if di and len(wet_channels) == 2:
+        w.stem_cache = (0, {"guitar": w.pcm.copy()})
     _press(w.mode_buttons.group.button(2))
     if not di:
         assert not _button(panel, "Wet · USB").isEnabled()
@@ -2987,7 +3318,9 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
     if not di or len(wet_channels) != 2:
         _press(w.mode_buttons.group.button(0))
         return
+    wait_preparation()
     eq = panel.findChild(GuitarEQ)
+    _press(_button(panel, "Guitar Match"))
     _press(_button(panel, "DI"))
     _press(_button(panel, "Wet · USB"))
     assert eq.direct.isChecked()
@@ -3009,6 +3342,12 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
             assert not block[:, :2].any()
             expected = signal[index*6000:(index+1)*6000, 0]
             assert np.corrcoef(block[:, 4], expected)[0, 1] > .99
+    assert not eq.auto.isEnabled()
+    _press(eq.monitor)
+    _press(eq.auto)
+    assert not eq.auto.isEnabled() and not _button(panel, "Сохранить результат").isEnabled()
+    _press(eq.direct)
+    assert not eq.auto.isEnabled() and live.active and len(streams) == 2
     _press(_button(panel, "Сохранить результат"))
     sent = streams[-1].feed(signal)
     assert np.max(np.abs(sent[:, 4])) > .01
@@ -3044,8 +3383,8 @@ def test_studio_controls(wave_window, reamp_deck, monkeypatch, tmp_path):
     eq = panel.findChild(GuitarEQ)
     _press(_button(panel, "В начало"))
     assert wave.cursor_frame == 0
-    _press(eq.auto)
-    assert gui._("Для сохранения результата выберите Wet Return в настройках звука.") == eq.note.text()
+    assert not eq.auto.isEnabled() and "Wet Return" in eq.hint.text()
+    _press(_button(panel, "Guitar Match"))
     _modal(lambda: _press(eq.edit), lambda editor: _press(editor.numbers[0]))
     for row, channel in enumerate([reamp_deck.scene.backing, reamp_deck.scene.reference, reamp_deck.mine]):
         solo = reamp_deck.buttons[row][1]
@@ -3121,6 +3460,25 @@ def test_studio_controls(wave_window, reamp_deck, monkeypatch, tmp_path):
 
 def test_studio_spread_and_restore(wave_window, reamp_deck):
     w, deck = wave_window, reamp_deck
+    from countin.editor_controls import Fader
+    w.setStyleSheet(gui.style_sheet(QApplication.instance()))
+    w.resize(1280, 720)
+    QApplication.processEvents()
+    assert deck.background.geometry().right() < deck.spread.x() < deck.swap.x()
+    for i, (gain, db) in enumerate(deck.gains):
+        assert isinstance(gain, Fader) and gain.geometry().right() < db.x()
+        assert gain.parentWidget().rect().contains(db.geometry())
+        assert deck.buttons[i][0].geometry().bottom() < gain.y()
+        _press(db)
+        QTest.keyClicks(db.editor, "-7")
+        QTest.keyClick(db.editor, Qt.Key_Return)
+        assert gain.value() == -7 and db.text() == "-7" + gui._(" дБ")
+        gain.setValue(gain.minimum())
+        assert deck.buttons[i][0].isChecked() and "−∞" in db.text()
+        _press(deck.buttons[i][0])
+        assert gain.value() == -7
+        QTest.mouseDClick(gain, Qt.LeftButton)
+        assert gain.value() == 0 and db.text() == "0" + gui._(" дБ")
     backing, original, mine = deck.pans
     backing.setValue(15)
     original.setValue(-12)
@@ -3203,6 +3561,9 @@ def test_studio_transport_stays_put(wave_window, tmp_path, monkeypatch, size):
 
     QTest.qWait(100)  # Let font and splitter changes from the initial resize settle.
     initial = geometry()
+    for button in [*w.mode_buttons.group.buttons(), w.mix_shortcut]:
+        assert button.height() >= 36
+    assert w.speed_presets[95].isVisible()
     for mode in ("record", "reamp", "record", "play"):
         w._set_mode(mode)
         assert w._take_mode == mode
@@ -3313,3 +3674,294 @@ def test_take_preview_follows_song_time():
         values = take_editor.TrackPreview.aligned(preview, clock, 0., 4., 400, shift)
         first = 100 + shift // 20
         assert np.array_equal(np.flatnonzero(values), np.arange(first, first+100))
+
+
+def test_reset_song_only_after_confirmation(wave_window, monkeypatch, tmp_path):
+    import soundfile as sf
+    w = wave_window
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "editor")
+    sf.write(w.current.path, w.pcm, 44100)
+    key = w.current.key = songs.key(w.current.path)
+    songs.save(key, {"speed": 75})
+    songs.save("other", {"speed": 85})
+    w._set_speed(75)
+    w.pans["guitar"].setValue(40)
+    w.current.edits = (timeline.Edit(1., 2.),)
+    w.song_timer.start()
+    w._enable()
+    assert w.reset_song_a.isEnabled()
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *_: gui.QMessageBox.Cancel)
+    w.reset_song_a.trigger()
+    assert songs.load(key) == {"speed": 75} and w.speed == 75
+    w.models_warm = True
+    monkeypatch.setattr(gui, "ensure_assets", lambda *_: True)
+    monkeypatch.setattr(w.analysis_pool, "start", lambda job: None)
+    dialog = gui.PrefsDialog(w)
+    dialog.show()
+    assert dialog.pool.waitForDone(5000)
+    dialog.song_options.scope.group.button(1).click()
+    QApplication.processEvents()
+    assert dialog.song_options.reset_song.isVisible()
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *_: gui.QMessageBox.Yes)
+    QTest.mouseClick(dialog.song_options.reset_song, Qt.LeftButton)
+    assert not dialog.isVisible()
+    w._flush_song()
+    assert songs.load(key) == {} and songs.load("other") == {"speed": 85}
+    assert w.speed == 100 and not w.current.edits and w.pans["guitar"].value() == 0
+    assert songs.key(w.current.path) == key
+
+
+def test_save_name_and_folder(wave_window, mixer_theme, qt_app, tmp_path, monkeypatch):
+    info = gui.io.AudioInfo(44100, 2, tags={"artist": "Artist", "album": "Live", "date": "2008"})
+    root = tmp_path / "My exports"
+    monkeypatch.setattr(gui.QFileDialog, "getExistingDirectory", lambda *_: str(root))
+
+    def dialog():
+        d = gui.ExportDialog(wave_window, lambda fmt, multi, split: tmp_path / (
+            "Song_tracks" if multi else "Song_countin" + gui.io.FORMATS[fmt or info.format]), source=info)
+        d.resize(640, 400)
+        d.show()
+        QTest.qWait(20)
+        return d
+
+    def enter(d, name):
+        d.name_l.selectAll()
+        QTest.keyClicks(d.name_l, name)
+
+    d = dialog()
+    d.pick_folder.click()
+    assert d.destination.parent == root
+    for bad in ("..", "../escape", "a/b", "NUL", "bad*"):
+        enter(d, bad)
+        assert not d.ok.isEnabled() and d.destination is None
+    enter(d, "Practice 1")
+    d.fmt.group.button(d.fmt.values.index("alac")).click()
+    assert d.destination == root / "Practice 1.m4a"
+    d.modes.button(2).click()
+    enter(d, "Drums")
+    assert d.destination == root / "Drums"
+    d.modes.button(0).click()
+    assert d.name_l.text() == "Practice 1"
+    d.folder_settings.click()
+    QTest.qWait(15)
+    assert d.scroll.horizontalScrollBar().maximum() == 0
+    d.group.click()
+    d.open_after.click()
+    d.remember.click()
+    d.ok.click()
+    assert d.isVisible() and d.destination == root / "Artist/2008 - Live/Practice 1.m4a"
+    d.reject()
+    assert gui.output_prefs() == (None, None) and gui.pref_bool(gui.OUT_REVEAL, True)
+    for persist in (False, True):
+        d = dialog()
+        assert d.destination.parent == tmp_path
+        d.folder_settings.click()
+        d.to_dir.click()
+        d.group.click()
+        d.open_after.click()
+        d.remember.setChecked(persist)
+        d.ok.click()
+        assert d.destination.parent == root / "Artist/2008 - Live"
+        d.ok.click()
+        assert d.result() == gui.QDialog.Accepted
+        assert gui.pref_bool(gui.OUT_REVEAL, True) != persist
+        assert gui.output_prefs()[0] == (root if persist else None)
+    d = dialog()
+    assert d.destination.parent == root / "Artist/2008 - Live"
+    d.folder_settings.click()
+    d.next_to.click()
+    assert d.destination.parent == tmp_path
+    d.reject()
+
+
+def test_export_sizes_and_per_format_settings(qt_app, tmp_path):
+    def dialog():
+        return gui.ExportDialog(None, lambda *_: tmp_path / "out.wav",
+                                source=gui.io.AudioInfo(96000, 2, "flac", 24))
+    d = dialog()
+    d.resize(640, 400)
+    d.show()
+    for mode in (2, 1, 0):
+        d.modes.button(mode).click()
+        QTest.qWait(10)
+        assert d.scroll.horizontalScrollBar().maximum() == 0
+        assert d.ok.isVisible() and d.rect().contains(d.ok.geometry())
+        assert d.limit_click.isVisible() == (mode == 0)
+    d.rate.setCurrentIndex(d.rate.findData(44100))
+    d.quality.setCurrentIndex(d.quality.findData(16))
+    d.limit_click.click()
+    d.reject()
+    d = dialog()
+    d.show()
+    assert d.rate.currentData() == 0 and d.limit_click.isChecked()
+    d.rate.setCurrentIndex(d.rate.findData(88200))
+    d.quality.setCurrentIndex(d.quality.findData(24))
+    d.fmt.group.button(d.fmt.values.index("mp3")).click()
+    assert d.rate.findData(96000) == -1
+    d.rate.setCurrentIndex(d.rate.findData(48000))
+    d.quality.setCurrentIndex(d.quality.findData(192))
+    d.limit_click.click()
+    d.ok.click()
+    d = dialog()
+    assert (d.rate.currentData(), d.quality.currentData()) == (48000, 192)
+    assert not d.limit_click.isChecked()
+    d.fmt.group.button(d.fmt.values.index("flac")).click()
+    assert (d.rate.currentData(), d.quality.currentData()) == (88200, 24)
+    d.reject()
+
+
+@pytest.fixture(params=[True, False], ids=["dark", "light"])
+def mixer_theme(request, wave_window, qt_app, monkeypatch):
+    from countin import theme
+    monkeypatch.setattr(gui, "is_dark", lambda app: request.param)
+    monkeypatch.setattr(theme, "is_dark", lambda app: request.param)
+    wave_window.setStyleSheet(gui.style_sheet(qt_app))
+    qt_app.processEvents()
+
+
+def _drag_from_mute(fader):
+    from PySide6.QtWidgets import QStyle, QStyleOptionSlider
+
+    assert fader.isEnabled() and _displayed_db(fader) == fader.minimum()
+    opt = QStyleOptionSlider()
+    fader.initStyleOption(opt)
+    left = fader.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, fader).center()
+    QTest.mousePress(fader, Qt.LeftButton, pos=left)
+    assert fader.muted
+    middle = QPoint(fader.width()//2, left.y())
+    QTest.mouseMove(fader, middle)
+    QTest.mouseRelease(fader, Qt.LeftButton, pos=middle)
+    assert not fader.muted and abs(fader.value() - (fader.maximum()+fader.minimum())/2) <= 1
+    assert _displayed_db(fader) == fader.value()
+
+
+def test_muted_drag_instruments_and_click(wave_window, mixer_theme):
+    w = wave_window
+    w.stem_cache = (0, {k:w.pcm for k, *_ in gui.PARTS})
+    for name, fader in w.parts.items():
+        fader.setValue(-4)
+        mute = w.mute_b[name]
+        mute.click()
+        _drag_from_mute(fader)
+        assert not mute.isChecked()
+        db = fader.value()
+        assert w.player.gains[name] == pytest.approx(10**(db/20))
+        mute.click()
+        mute.click()
+        assert _displayed_db(fader) == db
+        mute.click()
+        QTest.keyClick(fader, Qt.Key_Left)
+        assert mute.isChecked() and fader.value() == db
+        QTest.keyClick(fader, Qt.Key_Right)
+        assert not mute.isChecked() and fader.value() == fader.minimum()+1
+        mute.click()
+        QTest.mouseClick(fader, Qt.LeftButton, pos=fader.rect().center())
+        assert not mute.isChecked() and abs(fader.value() - db) <= 1
+
+
+def test_muted_drag_guitar_strip(wave_window, mixer_theme, reamp_deck):
+    from countin.editor_controls import Fader
+    w = wave_window
+    _press(w.mix_shortcut)
+    strip = w.take_panel.mix_strip
+    fader = strip.findChild(Fader)
+    fader.setValue(-6)
+    _press(strip.controls[0])
+    _drag_from_mute(fader)
+    assert not reamp_deck.mine.muted
+    assert reamp_deck.mine.level == pytest.approx(10**(fader.value()/20))
+    assert _displayed_db(reamp_deck.mine_controls[0]) == fader.value()
+    reamp_deck.monitoring(True, True)
+    assert not reamp_deck.mine_controls[0].isEnabled()
+
+
+def test_eq_transport_song(transport_window, mixer_theme):
+    from countin import smoke
+    from countin.equalizer import Equalizer
+    w = transport_window
+    w.count_enabled.setChecked(False)
+    w._set_speed(100)
+    w._to_start()
+    w._refresh()
+    with smoke.test_output() as output:
+        dlg = Equalizer(w)
+        dlg.show()
+        QTest.qWait(30)
+        try:
+            assert abs((dlg.home.x()+dlg.loop.geometry().right())/2 - dlg.width()/2) <= 3
+            assert dlg.play.width() == dlg.play.height() > dlg.stop.width()
+            assert all(not b.icon().isNull() for b in dlg.controls.values())
+            _press(dlg.play)
+            for _ in range(300):
+                if w.play_start is not None:
+                    break
+                QTest.qWait(10)
+            assert output.current and output.current.active
+            for _ in range(36):
+                assert np.any(output.current.read())
+            QTest.qWait(85)
+            assert dlg.play.property("playState") == "pause"
+            at = w.wave.cursor_t
+            assert at > 0
+            QTest.keyClick(dlg, Qt.Key_Space)
+            assert output.current.closed and dlg.paused_at == at
+            _press(dlg.play)
+            assert output.current.active and w.player.pos >= round(at*w.sr)-1
+            _press(dlg.stop)
+            assert output.current.closed and dlg.paused_at is None
+            w.wave.sel = (1., 3.)
+            dlg.tick()
+            _press(dlg.loop)
+            assert w.loop_on and w.loop == (1., 3.) and dlg.loop.isChecked()
+            _press(dlg.loop)
+            assert not w.loop_on and not dlg.loop.isChecked()
+            _press(dlg.home)
+            assert w.wave.play_t == 0 and w.play_start is None
+        finally:
+            w._stop()
+            dlg.reject()
+
+
+def test_eq_transport_take(transport_window, mixer_theme, tmp_path, monkeypatch):
+    import soundfile as sf
+    from countin import smoke, equalizer
+
+    w = transport_window
+    w.current.key = "eq-transport"
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    folder = tmp_path / "takes" / w.current.key / f"{w.sr}-0-{len(w.pcm)}"
+    folder.mkdir(parents=True)
+    sf.write(folder / "take.wav", np.full((3*w.sr, 2), .1, np.float32), w.sr)
+    with smoke.test_output() as output:
+        _press(w.mode_buttons.group.button(1))
+        panel = w.take_panel
+        assert gui.QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+        _press(_button(panel, "С миксом"))
+        dlg = equalizer.Equalizer(w, take=(equalizer.initial(None), lambda *_: None))
+        dlg.show()
+        QTest.qWait(30)
+        try:
+            _press(dlg.loop)
+            assert panel.repeat.isChecked()
+            _press(dlg.play)
+            for _ in range(300):
+                if panel.busy() and dlg.home.isEnabled() and dlg.play.property("playState") == "pause":
+                    break
+                QTest.qWait(10)
+            assert panel.busy() and w.player.stream is None
+            assert any(np.any(output.current.read()) for _ in range(20))
+            _press(dlg.home)
+            QTest.keyClick(dlg, Qt.Key_Space)
+            assert not panel.busy() and output.current.closed
+            _press(dlg.play)
+            for _ in range(300):
+                if panel.busy() and dlg.stop.isEnabled():
+                    break
+                QTest.qWait(10)
+            assert panel.busy()
+            _press(dlg.stop)
+            assert not panel.busy() and output.current.closed and w.player.stream is None
+        finally:
+            panel.finish()
+            dlg.reject()

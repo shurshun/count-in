@@ -49,7 +49,7 @@ def save(k: str, state: dict) -> None:
 
 def _analysis_path(k: str) -> Path:
     # Bump this version when the detector, its model or the cached fields change.
-    return folder().with_name("analysis-dev-v1") / f"{k}.json"
+    return folder().with_name("analysis-dev-v2") / f"{k}.json"
 
 
 def load_analysis(k: str, sr: int, frames: int) -> tuple[Analysis, tuple[int, bool, float]] | None:
@@ -82,6 +82,39 @@ def load_analysis(k: str, sr: int, frames: int) -> tuple[Analysis, tuple[int, bo
 def save_analysis(k: str, sr: int, frames: int, rhythm: Analysis, tonal: tuple[int, bool, float]) -> None:
     data = {**vars(rhythm), "beats": rhythm.beats.tolist(), "downbeats": rhythm.downbeats.tolist()}
     _write(_analysis_path(k), {"audio": [sr, frames], "rhythm": data, "tonal": tonal})
+
+
+def proposed_grid(key, analysis, sr, frames, meter, drums, legacy):
+    """Only detector results are cached. User maps are restored separately by the editor."""
+    from . import tempo
+
+    # Bump when the grid algorithm changes, independently of beat_this.
+    version = 4
+    duration = frames / sr
+    beats, first = analysis.beats, analysis.first_downbeat
+    digest = hashlib.sha256(np.asarray(beats, dtype="<f8").tobytes())
+    digest.update(np.asarray(analysis.downbeats, dtype="<f8").tobytes())
+    identity = [version, sr, frames, meter, first, digest.hexdigest(), drums.revision]
+    path = folder().with_name("grid-dev") / f"{key}.json"
+    if key and not drums.failed:
+        try:
+            saved = json.loads(path.read_text("utf-8"))
+            if saved["inputs"] == identity:
+                raw = saved["grid"]
+                if hashlib.sha256(raw.encode()).hexdigest() == saved["sha256"]:
+                    sections, bars = json.loads(raw)
+                    return [tempo.Section(**s) for s in sections], [tempo.Bar(**b) for b in bars]
+        except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError):
+            pass
+    sections = tempo.refine(legacy, beats, duration, drums, downs=analysis.downbeats)
+    bars = tempo.bars(sections, beats, first, duration, drums)
+    if key and not drums.failed:
+        try:
+            raw = json.dumps([[vars(s) for s in sections], [vars(b) for b in bars]], allow_nan=False)
+            _write(path, {"inputs": identity, "grid": raw, "sha256": hashlib.sha256(raw.encode()).hexdigest()})
+        except (OSError, TypeError, ValueError):
+            pass
+    return sections, bars
 
 
 def _write(dest: Path, data: dict) -> None:

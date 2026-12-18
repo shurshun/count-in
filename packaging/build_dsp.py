@@ -25,6 +25,9 @@ def build(root):
     shutil.copyfile(binary, module.with_suffix(".tmp"))
     module.with_suffix(".tmp").replace(module)
     with (dest / "LICENSE-DSP.txt").open("w", encoding="utf-8") as notices:
+        for folder in ("signalsmith", "signalsmith/dsp"):
+            print(folder, file=notices)
+            print((crate / "vendor" / folder / "LICENSE.txt").read_text(encoding="utf-8"), file=notices)
         for dep in meta["packages"]:
             if dep["source"] is None:
                 continue

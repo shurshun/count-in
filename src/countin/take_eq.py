@@ -4,12 +4,13 @@ from copy import deepcopy
 import numpy as np
 from PySide6.QtCore import Qt, QThreadPool, Slot, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QFrame, QVBoxLayout, QLabel, QPushButton, QCheckBox, QSlider, QWidget, QSizePolicy, QComboBox
+from PySide6.QtWidgets import QApplication, QFrame, QVBoxLayout, QLabel, QPushButton, QCheckBox, QSlider, QWidget, QSizePolicy, QComboBox
 
 from . import equalizer, studio, take_editor
 from .core import tone, eqmatch
 from .i18n import _
 from .jobs import Job
+from .theme import is_dark
 
 
 def match_passage(job, wet, rate, guitar, sr, clock, passage, semis, offset, start, lap, detail=False):
@@ -115,7 +116,7 @@ class Spectrum(QWidget):
     def __init__(self, eq):
         super().__init__(eq)
         self.eq = eq
-        self.setMinimumHeight(90)
+        self.setMinimumHeight(50)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAccessibleName(_("Спектр гитар и кривая EQ"))
 
@@ -164,12 +165,15 @@ class GuitarEQ(QFrame):
         super().__init__()
         self.w, self.update_audio = w, update_audio
         self.path = self.job = self.solo = None
-        self.setMinimumWidth(326)
+        self.setObjectName("well")
+        self.setMinimumWidth(346)
+        self.setMinimumHeight(166)
         col = QVBoxLayout(self)
-        col.setContentsMargins(6, 0, 6, 0)
-        col.setSpacing(5)
+        col.setContentsMargins(9, 4, 9, 4)
+        col.setSpacing(2)
         self.edit = QPushButton("EQ", accessibleName=_("Настроить EQ"), clicked=self.open_editor)
         self.edit.setToolTip(_("Открыть полосы и пресеты выбранного канала"))
+        self.match_ready = False
         self.auto = QPushButton(_("Подобрать"), objectName="go", clicked=request)
         self.auto.setToolTip(_("Сравнить Wet с гитарой песни на том же фрагменте"))
         self.amount = QSlider(Qt.Horizontal, maximum=100, value=100)
@@ -191,22 +195,23 @@ class GuitarEQ(QFrame):
         self.channel.activated.connect(lambda index: self.choose(self.channel.itemData(index)))
         self.direct_wet = False
         for control in (self.edit, self.channel, self.auto):
-            control.setFixedHeight(32)
-        studio.row(col, QLabel("Guitar Match", objectName="headline"), None, self.channel, self.edit, self.auto)
+            control.setFixedHeight(27)
+        studio.row(col, self.channel, self.edit, None, self.auto)
         self.graph = Spectrum(self)
         ref = QLabel(_("● Оригинал"))
-        ref.setStyleSheet("color:#b28bed")
+        dark = is_dark(QApplication.instance())
+        ref.setStyleSheet("color:#c39bff" if dark else "color:#7740bd")
         signal = QLabel("● Wet")
-        signal.setStyleSheet("color:#20b398")
+        signal.setStyleSheet("color:#4fdcc2" if dark else "color:#007662")
         legend = QLabel("— EQ")
-        legend.setStyleSheet("color:#d99c30")
+        legend.setStyleSheet("color:#ffc768" if dark else "color:#9c5a03")
         studio.row(col, ref, signal, legend, None, self.match_level)
         col.addWidget(self.graph, 1)
         self.before = QPushButton(_("До EQ"), checkable=True)
         self.after = QPushButton(_("После EQ"), checkable=True)
         self.before.clicked.connect(lambda: self.bypass(True))
         self.after.clicked.connect(lambda: self.bypass(False))
-        studio.row(col, self.before, self.after, self.amount, self.level)
+        studio.row(col, self.before, self.after, self.amount, self.level).setStretch(2, 1)
         col.addWidget(self.note)
         col.addWidget(self.hint)
         self.amount.valueChanged.connect(self.changed)
@@ -216,6 +221,11 @@ class GuitarEQ(QFrame):
         self.direct.clicked.connect(lambda: self.direct.setChecked(True))
         self.monitor.toggled.connect(self.monitor_changed)
         self.load(None)
+
+    def set_note(self, text=""):
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
+        self.hint.setVisible(not text)
 
     def cancel(self):
         if self.job:
@@ -253,7 +263,7 @@ class GuitarEQ(QFrame):
         self.amount.blockSignals(True)
         self.amount.setValue(amount if type(amount) is int and 0 <= amount <= 100 else 100)
         self.amount.blockSignals(False)
-        self.note.clear()
+        self.set_note()
         self.sync()
 
     def state(self):
@@ -282,6 +292,7 @@ class GuitarEQ(QFrame):
         self.update_audio()
 
     def sync(self):
+        self.auto.setEnabled(self.match_ready and self.job is None)
         self.channel.setCurrentIndex(self.channel.findData(self.key))
         audible = self.key != "wet" or not self.direct_wet
         for control in (self.before, self.after, self.edit):
@@ -305,7 +316,7 @@ class GuitarEQ(QFrame):
             try:
                 take_editor.save_notes(self.path, guitar_eq=self.state())
             except OSError as exc:
-                self.note.setText(str(exc))
+                self.set_note(str(exc))
 
     def monitor_changed(self, on):
         self.direct.setChecked(not on)
@@ -366,9 +377,9 @@ class GuitarEQ(QFrame):
 
     def analyse(self, *args):
         self.cancel()
-        self.note.setText(_("Сравниваю с гитарой песни…"))
+        self.set_note(_("Сравниваю с гитарой песни…"))
         self.job = Job(match_passage, *args, True)
-        self.edit.setEnabled(False)
+        self.sync()
         self.job.signals.done.connect(self.matched)
         self.job.signals.failed.connect(self.failed)
         QThreadPool.globalInstance().start(self.job)
@@ -383,7 +394,7 @@ class GuitarEQ(QFrame):
         bands, self.levels, self.target, self.gain = result
         self.bank = dict(side="B", A=deepcopy(self.bank[self.bank["side"]]),
                          B=dict(on=True, bands=bands or equalizer.flat("guitar")))
-        self.note.setText(_("Сравните «До EQ» и «После EQ».") if bands else _("Звук уже близок к оригиналу."))
+        self.set_note(_("Сравните «До EQ» и «После EQ».") if bands else _("Звук уже близок к оригиналу."))
         self.changed()
 
     @Slot(str)
@@ -391,4 +402,4 @@ class GuitarEQ(QFrame):
         if self.job and self.sender() == self.job.signals:
             self.job = None
             self.sync()
-            self.note.setText(message)
+            self.set_note(message)

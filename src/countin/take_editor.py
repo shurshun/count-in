@@ -9,7 +9,7 @@ from PySide6.QtGui import QPainter, QPixmap, QColor, QBrush
 from PySide6.QtWidgets import QWidget, QListWidget
 
 from . import take_playback as cue
-from .core import songs, eqmatch
+from .core import songs, eqmatch, tone
 from .i18n import _
 from .theme import AMBER
 
@@ -235,11 +235,16 @@ def passage(path, sr, frames):
     raise ValueError(_("Проверьте файл дубля"))
 
 
+def _peak_bins(data, indices):
+    if hasattr(tone.native, "peak_bins") and data.dtype == np.float32:
+        return tone.native.peak_bins(data[:, None] if data.ndim == 1 else data, indices.astype(np.int64, copy=False))
+    values = np.maximum(np.maximum.reduceat(data, indices), -np.minimum.reduceat(data, indices))
+    return values.max(axis=1) if values.ndim == 2 else values
+
+
 def envelope(data, normalize=True):
     indices = np.arange(0, len(data), max(1, len(data)//16000))
-    values = np.maximum(np.maximum.reduceat(data, indices), -np.minimum.reduceat(data, indices))
-    if values.ndim == 2:
-        values = values.max(axis=1)
+    values = _peak_bins(data, indices)
     return values/max(float(values.max()), .001) if normalize else values
 
 
@@ -254,9 +259,7 @@ def _mapped_peaks(data, clock, sr, left, right):
         if j <= i or hi <= lo:
             continue
         indices = np.linspace(0, j-i, hi-lo, endpoint=False, dtype=np.intp)
-        part = data[i:j]
-        maxima = np.maximum(np.maximum.reduceat(part, indices), -np.minimum.reduceat(part, indices))
-        peaks[lo:hi] = maxima.max(axis=1) if maxima.ndim == 2 else maxima
+        peaks[lo:hi] = _peak_bins(data[i:j], indices)
     return peaks/max(float(peaks.max()), .001)
 
 
@@ -392,10 +395,10 @@ class TakeWave(QWidget):
         end = (stop-1) * len(points) // total + 1
         offsets = (np.arange(start, end)*total + len(points)-1)//len(points)
         offsets[0] = self.live_frames
-        block = np.abs(samples[self.live_frames:stop]).reshape(stop-self.live_frames, -1)
+        block = samples[self.live_frames:stop].reshape(stop-self.live_frames, -1)
         for i, (name, lane) in enumerate(self.live_lanes):
-            signal = block[:, 0] if name == "DI" else block[:, i:].max(axis=1)
-            values = np.maximum.reduceat(signal, offsets-self.live_frames)
+            signal = block[:, :1] if name == "DI" else block[:, i:]
+            values = _peak_bins(signal, offsets-self.live_frames)
             lane[start:end] = np.maximum(lane[start:end], values)
         self.live_frames, self.live_end = stop, end
         # Include the open peak bucket and both cursor positions. Qt coalesces
@@ -556,7 +559,9 @@ class TakeWave(QWidget):
                 p.drawRoundedRect(self.rect(), 12, 12)
                 if self.peaks is None and not self.live:
                     p.setPen(QColor("#b4c6d9"))
-                    p.drawText(self.rect(), Qt.AlignCenter, _("Здесь появится волна записанного дубля"))
+                    message = (_("Выберите дубль или запишите гитару во вкладке «Запись».")
+                               if self.deck is not None else _("Здесь появится волна записанного дубля"))
+                    p.drawText(self.rect().adjusted(12, 0, -12, 0), Qt.AlignCenter | Qt.TextWordWrap, message)
                 else:
                     count = max(1, w//88)
                     for i in range(count+1):

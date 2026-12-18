@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import tone
+
 FRAME = 4096
 GATE_DB = 30.0  # frames this far under the loud ones count as silence or separation residue
 FLOOR_DB = 50.0  # bands this far under a signal's loudest band carry no tone, only noise
@@ -42,6 +44,8 @@ def mono(x: np.ndarray) -> np.ndarray:
 
 def bands(x: np.ndarray, sr: int) -> np.ndarray:
     """Mono signal to its average power per band in dB, over frames within GATE_DB of the loud ones."""
+    if hasattr(tone.native, "match_bands") and x.dtype == np.float32 and x.ndim == 1:
+        return tone.native.match_bands(np.ascontiguousarray(x), sr, FRAME, CENTERS.tolist(), GATE_DB)
     hop = FRAME // 2
     n = 1 + max(0, len(x) - FRAME) // hop
     if len(x) < FRAME:
@@ -83,6 +87,10 @@ def fit(source_db: np.ndarray, target_db: np.ndarray, sr: int, max_moves: int = 
         stop_db: float = 1.0) -> Result:
     """Moves for band levels: cheap, so the app refits whenever the band count or the cap changes."""
     s, t = source_db, target_db
+    if hasattr(tone.native, "match_fit") and s.dtype == t.dtype == np.float64:
+        moves, level, mask, left = tone.native.match_fit(
+            s.tolist(), t.tolist(), sr, CENTERS.tolist(), QS, EDGE, max_moves, (FLOOR_DB, stop_db, cap_db, SHELF_Q))
+        return Result([Move(*m) for m in moves], level, s, t, np.asarray(mask), left)
     ok = (s > s.max() - FLOOR_DB) & (t > t.max() - FLOOR_DB)
     diff = np.convolve(np.pad(t - s, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
     level = float(diff[ok].mean()) if ok.any() else 0.

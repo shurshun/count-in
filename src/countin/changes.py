@@ -8,6 +8,18 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.12.dev170", "2026-12-18", [
+        ("**Playback.** Try the new 95% speed button. Count-In prepares audio ahead of playback so you can start during the count-in and switch speeds sooner.",
+         "**Воспроизведение.** Добавили кнопку 95%. Программа готовит звук с опережением, чтобы быстрее запускать песню с любой доли отсчёта и менять скорость."),
+        ("**Tempo and count-in.** Improved beat tracking around fills and tempo changes. Trim the intro to the first attack and the count-in follows the new start.",
+         "**Темп и отсчёт.** Метроном точнее следует за ударными после сбивок и на сменах темпа. Если обрезать вступление до первой атаки, отсчёт подстроится под новое начало."),
+        ("**Save.** Edit the name and choose a folder directly in the export window. Use it once or remember your settings. Choose a sample rate and bit depth or MP3 bitrate.",
+         "**Сохранение.** Меняй имя и папку прямо в окне экспорта. Папку можно выбрать разово или запомнить. Доступны частота дискретизации и разрядность или битрейт MP3."),
+        ("**Mixer and EQ.** Move a muted fader to bring the track back at the new level. Control playback directly in the EQ window.",
+         "**Микшер и EQ.** Сдвинь ползунок приглушённой дорожки, чтобы включить её с новой громкостью. В окне эквалайзера появились кнопки управления воспроизведением."),
+        ("**Reamp.** Compare both guitars on separate tracks, spread them across the stereo field and open Guitar Match when you need it.",
+         "**Реампинг.** Сравнивай гитары на отдельных дорожках, разведи их по панораме и открывай Guitar Match, когда нужно подобрать звук."),
+    ]),
     ("0.12.12.dev169", "2026-12-17", [
         ("**Record.** Capture dry (DI) and processed (Wet) guitar together or use either input alone. Listen back to Wet by default, compare takes and trim silence. The backing and click stay out of the recording.",
          "**Запись.** Записывай чистую (DI) и обработанную (Wet) гитару вместе или по отдельности. Если есть Wet, он звучит первым при прослушивании. Можно сравнить дубли и обрезать тишину. Микс и клик в запись не попадут."),

@@ -236,6 +236,8 @@ class TakePlayer(Player):
         if initial:
             self._previous_voice = None
         self.voice = wet, processor
+        if self._control:
+            self._control.publish()
 
     def _segment(self, base, stems, a, b, ticks):
         mix, take = stems["studio"]

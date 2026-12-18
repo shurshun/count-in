@@ -517,9 +517,12 @@ def spectrum_axes(sr):
 
 def analyse(job, key, chunks, sr, curve):
     window, freq, f = spectrum_axes(sr)
-    data = np.concatenate(chunks)[-8192:]
-    power = np.abs(np.fft.rfft(data * window[-len(data):, None], n=8192, axis=0))**2
-    amp = np.sqrt(power.mean(axis=1))/2048
+    data = chunks[-1][-8192:] if len(chunks[-1]) >= 8192 else np.concatenate(chunks)[-8192:]
+    if hasattr(tone.native, "eq_amplitude") and data.dtype == np.float32:
+        amp = tone.native.eq_amplitude(data, window)
+    else:
+        power = np.abs(np.fft.rfft(data * window[-len(data):, None], n=8192, axis=0))**2
+        amp = np.sqrt(power.mean(axis=1))/2048
     if curve and isinstance(curve[0], int):
         gain = abs(np.fft.rfft(tone.kernel(sr, curve), 8192))
     else:
@@ -643,10 +646,7 @@ class Equalizer(QDialog):
         self.hints.toggled.connect(self.note.setVisible)
         self.note.setVisible(self.hints.isChecked())
         layout.addWidget(self.note)
-        self.play = QPushButton(_("Играть"), clicked=w._play)
-        self.play.setMinimumWidth(100)
-        studio.row(layout, studio.close_button(self), self.spec, self.freeze, self.match, self.hints, None,
-                   self.play, None, QPushButton(_("Применить"), objectName="go", clicked=self.accept))
+        self._transport(layout)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
             button.setFocusPolicy(Qt.TabFocus)
@@ -665,7 +665,109 @@ class Equalizer(QDialog):
             return
         w.ab.setChecked(False)
         # Keep the first FFT out of the initial layout and font loading pass.
-        self.play.setText(_("Пауза") if w.play_start is not None or w.want_play else _("Играть"))
+    def _transport(self, layout):
+        from .gui import glyph_button
+
+        self.paused_at = None
+        footer = QHBoxLayout()
+        layout.addLayout(footer)
+        left, keys, right = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
+        for group, stretch in ((left, 1), (keys, 0), (right, 1)):
+            footer.addLayout(group, stretch)
+            group.setSpacing(7)
+        apply = QPushButton(_("Применить"), objectName="go", clicked=self.accept)
+        right.addStretch()
+        for group, buttons in ((left, (studio.close_button(self), self.spec, self.freeze)),
+                               (right, (self.match, self.hints, apply))):
+            for button in buttons:
+                button.setStyleSheet("padding:6px 8px")
+                group.addWidget(button)
+        left.addStretch()
+
+        def control(kind, title):
+            primary = kind == "play"
+            size = 48 if primary else 36
+            button = glyph_button(kind, title, lambda: self._command(kind), "eqTransport",
+                                  QColor("#071b2d" if primary else "#e0e9f5"), 24 if primary else 20)
+            button.setStyleSheet(f"""
+                QPushButton#eqTransport {{ padding:0; border:none; border-radius:{size//2}px;
+                    min-width:{size}px; max-width:{size}px; min-height:{size}px; max-height:{size}px;
+                    background:{'#24b5ff' if primary else '#303c4c'}; }}
+                QPushButton#eqTransport:hover {{ background:{'#55c6ff' if primary else '#42536a'}; }}
+                QPushButton#eqTransport:checked {{ background:#0967ac; }}
+                QPushButton#eqTransport:disabled {{ background:#29323f; }}
+            """)
+            keys.addWidget(button, 0, Qt.AlignCenter)
+            return button
+
+        self.home = control("start", _("В начало") if self.take else _("К отсчёту (Home)"))
+        self.stop = control("stop", _("Стоп"))
+        self.play = control("play", _("Играть"))
+        self.loop = control("loop", _("Цикл"))
+        self.loop.setCheckable(True)
+        self.controls = dict(start=self.home, stop=self.stop, play=self.play, loop=self.loop)
+        self._sync_transport()
+
+    def _command(self, kind):
+        w = self.w
+        if self.take:
+            if w.take_panel:
+                if kind == "stop" and w.take_panel.preparing():
+                    w.take_panel.cancel_prepare()
+                else:
+                    w.take_panel.transport_buttons[kind].click()
+        elif kind == "start":
+            self.paused_at = None
+            w._to_start()
+        elif kind == "stop":
+            self.paused_at = None
+            w._stop()
+        elif kind == "loop":
+            self.paused_at = None
+            w._song_loop()
+        elif w.play_start is not None or w.want_play:
+            self.paused_at = w.player.source_position(w.ready_preview) if w.play_start is not None else None
+            w._stop()
+        elif self.paused_at is not None:
+            at, self.paused_at = self.paused_at, None
+            w._play_at(at)
+        else:
+            w._play_song()
+        self._sync_transport()
+
+    def _sync_transport(self):
+        from .gui import glyph
+
+        w = self.w
+        if self.take:
+            panel = w.take_panel
+            if not panel:
+                for button in self.controls.values():
+                    button.setEnabled(False)
+                return
+            for kind, button in self.controls.items():
+                button.setEnabled(panel.transport_buttons[kind].isEnabled() or (kind == "stop" and panel.preparing()))
+            self.loop.setChecked(panel.repeat.isChecked())
+            playing = panel.busy()
+        else:
+            playing = w.play_start is not None or w.want_play
+            ready = bool(w.current and w.current.analysis and not w.job and
+                         not (w.take_panel and w.take_panel.capturing()))
+            self.play.setEnabled(ready and not self.listening)
+            self.home.setEnabled(ready and not self.listening)
+            self.stop.setEnabled(playing or self.paused_at is not None)
+            self.loop.setChecked(w.loop_on)
+            self.loop.setEnabled(ready and not self.listening and bool(w.wave.sel or w.loop))
+            tip = _("Петля") if w.wave.sel or w.loop else _("Выделить фрагмент для повтора (L)")
+            if self.loop.toolTip() != tip:
+                self.loop.setToolTip(tip)
+        icon = "pause" if playing else "play"
+        if self.play.property("playState") != icon:
+            self.play.setProperty("playState", icon)
+            self.play.setIcon(glyph(icon, QColor("#071b2d"), 24))
+            text = _("Пауза") if playing else _("Играть")
+            self.play.setToolTip(text)
+            self.play.setAccessibleName(text)
 
     @property
     def bank(self):
@@ -963,16 +1065,13 @@ class Equalizer(QDialog):
 
     def tick(self):
         w = self.w
+        self._sync_transport()
         if self.take:
-            self.play.setText(_("Пауза") if w.take_panel and w.take_panel.busy() else _("Играть"))
             return
         if w.current is not self.song:
             self.reject()
             return
         playing = w.play_start is not None
-        label = _("Пауза") if playing or w.want_play else _("Играть")
-        if self.play.text() != label:
-            self.play.setText(label)
         info = "◉  SOLO" if self.listening else ""
         if w.sep_job and self.requested:
             info = _("Готовлю дорожки…")
@@ -1000,7 +1099,11 @@ class Equalizer(QDialog):
         w.player.eq_tap = self.blocks if key == tone.MIX else None
         if self.pending_fft:
             return
+        sr = w.sr
         if key == tone.MIX:
+            # The native analyser tap is sampled at the actual output rate.
+            if w.player._control and w.player.stream:
+                sr = round(w.player.stream.samplerate)
             chunks = list(self.blocks)
             if not chunks:
                 return
@@ -1013,7 +1116,7 @@ class Equalizer(QDialog):
             chunks = [data[max(0, end-8192):end]]
         curve = self.monitor() if self.listening else tone.active(self.view)
         self.pending_fft = True
-        task = Job(analyse, key, chunks, w.sr, curve)
+        task = Job(analyse, key, chunks, sr, curve)
         task.signals.done.connect(self.spectrum_ready)
         task.signals.failed.connect(self.spectrum_failed)
         QThreadPool.globalInstance().start(task)
@@ -1058,7 +1161,7 @@ class Equalizer(QDialog):
                     self.s_down = True
                     self.audition(True)
                 elif not self.listening:
-                    self.w._play()
+                    self.play.click()
         else:
             super().keyPressEvent(event)
 

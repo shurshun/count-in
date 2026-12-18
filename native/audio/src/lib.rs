@@ -8,7 +8,11 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 mod device;
 mod mixer;
+mod rhythm;
+mod scene;
+mod spectral;
 mod stream;
+mod stretch;
 
 type Audio<'p> = Bound<'p, PyArray2<f32>>;
 type Samples<'p> = PyReadonlyArray2<'p, f32>;
@@ -364,11 +368,19 @@ impl WetBuffer {
 }
 #[pymodule]
 fn _countin_dsp(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("API_VERSION", 1)?;
+    m.add("API_VERSION", 4)?;
+    m.add_class::<stretch::Stretch>()?;
+    m.add_class::<scene::Clip>()?;
+    m.add_class::<scene::MixPlan>()?;
+    m.add_class::<scene::Offline>()?;
+    m.add_class::<stream::Tape>()?;
     device::register(m)?;
     m.add_class::<stream::DeviceCallback>()?;
     m.add_class::<WetBuffer>()?;
     macro_rules! register { ($($f:ident),*) => {$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}; }
     register!(response, impulse, transfer, spectrum, prepare, parametric);
+    m.add_function(wrap_pyfunction!(stretch::stem_sum, m)?)?;
+    rhythm::register(m)?;
+    spectral::register(m)?;
     mixer::register(m)
 }

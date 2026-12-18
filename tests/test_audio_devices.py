@@ -26,24 +26,41 @@ def test_explicit_core_audio_period_wins_over_profile(monkeypatch, profile):
     assert audio.stream_latency(route) == ("high" if profile == "safe" else "low")
 
 
-def test_live_stream_restores_runtime_after_last_close(monkeypatch):
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_live_stream_restores_runtime_after_last_close(monkeypatch, platform):
     import gc
     import sys
     from countin import mac_audio
     events = []
+    monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(mac_audio, "_activity", lambda: lambda: events.append("end"))
     before = sys.getswitchinterval(), gc.get_threshold()
-    a = mac_audio.LiveStream(SimpleNamespace(close=lambda: events.append("a")))
-    b = mac_audio.LiveStream(SimpleNamespace(close=lambda: events.append("b")))
+    a = audio.live_stream(SimpleNamespace(_ptr=1, blocksize=128, close=lambda: events.append("a")))
+    b = audio.live_stream(SimpleNamespace(_ptr=2, blocksize=256, close=lambda: events.append("b")))
     try:
         a.close()
         a.close()
         assert events == ["a"]
         assert sys.getswitchinterval() <= .00075
         assert gc.get_threshold()[:2] == before[1][:2]
+        assert gc.get_threshold()[2] == 2**31-1
     finally:
         b.close()
-    assert events == ["a", "b", "end"]
+    assert events == (["a", "b", "end"] if platform == "darwin" else ["a", "b"])
+    assert (sys.getswitchinterval(), gc.get_threshold()) == before
+
+
+def test_native_stream_leaves_python_runtime_alone(monkeypatch):
+    import gc
+    import sys
+    from countin import mac_audio
+    monkeypatch.setattr(mac_audio, "_activity", lambda: None)
+    before = sys.getswitchinterval(), gc.get_threshold()
+    stream = audio.live_stream(SimpleNamespace(native_callback=object(), blocksize=128, close=lambda: None))
+    try:
+        assert (sys.getswitchinterval(), gc.get_threshold()) == before
+    finally:
+        stream.close()
     assert (sys.getswitchinterval(), gc.get_threshold()) == before
 
 
