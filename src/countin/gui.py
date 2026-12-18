@@ -4180,7 +4180,8 @@ class Window(QMainWindow):
             self.count_strip.setFixedHeight(20 if short else 34)
             self.wave.setMinimumHeight(46 if short else 110)
             self.wave.overview.setFixedHeight(29 if short else 46)
-            self.editor_split.widget(0).layout().setSpacing(4 if short else 8)
+            # The tall layout must still allow a direct resize to 720p on Windows.
+            self.editor_split.widget(0).layout().setSpacing(4 if short else 6)
             self.editor_split.parentWidget().layout().setSpacing(4 if short else 8)
             self._compact_studio()
             self._place_mixer()

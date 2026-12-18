@@ -1750,6 +1750,9 @@ def test_transport_downbeat_matches_metronome(wave_window):
     w = wave_window
     w.count_enabled.setChecked(True)
     w.click_all.setChecked(True)
+    # Wait for the transport to fill its viewport before sampling segment interiors.
+    QTest.qWait(50)
+    assert w.lcd_pulse.width() >= 24
     for t in (-2., 0.):
         w.wave.cursor_t = t
         w._nav_changed()
