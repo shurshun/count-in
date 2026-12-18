@@ -14,6 +14,7 @@ import numpy as np
 import soundfile as sf
 import soxr
 
+from . import tone
 from .io import resource
 from .stems import balanced
 
@@ -66,6 +67,8 @@ def click_grid(first_downbeat: float, period: float, bars: int, meter: str) -> l
     beats, sub = meter_shape(meter)
     per_bar = beats * sub
     step = period / sub
+    if tone.native is not None and bars > 0:
+        return [Click(*v) for v in tone.native.count_grid(first_downbeat, step, bars, per_bar, False, 1., 1.)]
     n = bars * per_bar
     return [Click(first_downbeat - (n - k) * step, k % per_bar == 0) for k in range(n)]
 
@@ -77,6 +80,9 @@ def buildup_grid(first_downbeat: float, period: float, bars: int, meter: str) ->
     per_bar = beats * sub
     step = period / sub
     n = bars * per_bar
+    if tone.native is not None and bars > 0:
+        return [Click(*v) for v in tone.native.count_grid(first_downbeat, step, bars, per_bar, True,
+                                                         BUILDUP_FROM, BUILDUP_TO)]
     half = per_bar // 2
 
     # Positions in clicks before the downbeat: -n .. -(half+1) plain, then -half .. -0.5 in half steps.
@@ -207,8 +213,11 @@ VOICES = {"beep": "Метроном", "stick": "Палочки", "cowbell": "К�
 
 def leading_silence(pcm: np.ndarray, sr: int) -> float:
     level = 10 ** (SILENCE_DB / 20)
-    loud = np.flatnonzero(np.abs(pcm).max(axis=1) > level)
-    return (loud[0] if len(loud) else len(pcm)) / sr
+    for start in range(0, len(pcm), 4096):
+        loud = np.any(np.abs(pcm[start:start+4096]) > level, axis=1)
+        if loud.any():
+            return (start + int(loud.argmax())) / sr
+    return len(pcm) / sr
 
 
 @dataclass
@@ -236,23 +245,96 @@ class ClickBus:
             events.sort(key=lambda pair: pair[0])
             self.lanes.append((events, [at for at, hit in events], max(len(hit) for at, hit in events)))
 
-    def mix(self, out, start, gain=1.):
-        end = start + len(out)
-        peak = 0.
+    def hits(self, start, end):
+        """Yield only clicks intersecting this block, including tails from earlier beats."""
         for events, offsets, tail in self.lanes:
             for i in range(bisect_left(offsets, start - tail + 1), bisect_left(offsets, end)):
                 at, hit = events[i]
-                lo, hi = max(at, start), min(at + len(hit), end)
-                if lo < hi:
-                    samples = hit[lo-at:hi-at]
-                    out[lo-start:hi-start] += samples[:, None] * gain
-                    peak = max(peak, float(samples.max()), -float(samples.min()))
+                if at + len(hit) > start:
+                    yield at, hit
+
+    def mix(self, out, start, gain=1.):
+        end = start + len(out)
+        peak = 0.
+        for at, hit in self.hits(start, end):
+            lo, hi = max(at, start), min(at + len(hit), end)
+            samples = hit[lo-at:hi-at]
+            if len(samples):
+                out[lo-start:hi-start] += samples[:, None] * gain
+                peak = max(peak, float(samples.max()), -float(samples.min()))
         return peak
 
     def render(self, frames):
         out = np.zeros((frames, 1), np.float32)
         self.mix(out, 0)
         return out
+
+
+class StreamTrack:
+    """A bounded preview. The audio thread reads the same pages via Clip."""
+
+    dtype = np.dtype("float32")
+    ndim = 2
+
+    def __init__(self, batch, lane, frames, channels):
+        self.batch, self.lane = batch, lane
+        self.shape = frames, channels
+        self.nbytes = frames * channels * self.dtype.itemsize
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __array__(self, dtype=None, copy=None):
+        data = self[:]
+        return data.astype(dtype, copy=False) if dtype else data
+
+    def __getitem__(self, index):
+        # Non-native consumers (analysis, old playback path) can request a
+        # slice without materialising the whole song. Never used by PortAudio.
+        rows = index[0] if isinstance(index, tuple) else index
+        if isinstance(rows, slice) and rows.step in (1, None):
+            a, b, _ = rows.indices(len(self))
+            b = max(a, b)
+            rest = (slice(None), *index[1:]) if isinstance(index, tuple) else slice(None)
+        else:
+            a, b, rest = 0, len(self), index
+        _wait_stretch(self.batch, b, None)
+        return self.batch.read(self.lane, a, b)[rest]
+
+
+def _wait_stretch(batch, frames, check_cancel):
+    while not batch.wait(frames):
+        if check_cancel:
+            check_cancel()
+    if check_cancel:
+        check_cancel()
+
+
+def _native_tracks(parts, sr):
+    return (tone.native is not None and 1000 <= sr <= 384000 and 0 < len(parts) <= 16
+            and parts[0].ndim == 2 and 1 <= parts[0].shape[1] <= 8
+            and all(x.shape == parts[0].shape and x.dtype == np.float32 for x in parts))
+
+
+def stream_preview(parts, sr, semis, regions, cursor, check_cancel, *, subtract_stems=False):
+    frames = sum(region[3] for region in regions)
+    if (not frames or not _native_tracks(parts, sr)
+            or not semis and all(region[2] == 1 for region in regions)):
+        return None
+    workers, budget = _dsp_budget(_limited_dsp.get(), True)
+    channels = parts[0].shape[1]
+    if (parts[0].nbytes + frames * channels * 4) * len(parts) > budget:
+        return None
+    batch = (tone.native.Stretch(parts, sr, semis, regions, workers, subtract_stems=True)
+             if subtract_stems else tone.native.Stretch(parts, sr, semis, regions, workers))
+    while not batch.prime(round(cursor * sr)):
+        if check_cancel:
+            check_cancel()
+    if check_cancel:
+        check_cancel()
+    # The extra lane sums the residual and the stems in their original order.
+    song = StreamTrack(batch, len(parts) if len(parts) > 1 else 0, frames, channels)
+    return song, [StreamTrack(batch, i, frames, channels) for i in range(len(parts)-1)]
 
 
 class Preroll:
@@ -274,14 +356,19 @@ class Preroll:
         return out
 
 
+def click_positions(clicks, sr):
+    pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
+    return pad, [round(c.time*sr) + pad for c in clicks]
+
+
 def preview_mix(song, sr, clicks, *, lazy=False):
     """The base stays dry. Only a negative count-in needs a padded copy."""
-    pad = max(0, -math.floor(min((c.time for c in clicks), default=0.) * sr))
-    if lazy and pad and song.nbytes >= 16 * 1024**2:
+    pad, starts = click_positions(clicks, sr)
+    if lazy and pad and (isinstance(song, StreamTrack) or song.nbytes >= 16 * 1024**2):
         base = Preroll(song, pad)
     else:
         base = np.pad(song, ((pad, 0), (0, 0))) if pad else song
-    bus = ClickBus(((c, round(c.time * sr) + pad) for c in clicks), sr)
+    bus = ClickBus(zip(clicks, starts), sr)
     return base, bus, pad / sr, 0
 
 
@@ -291,6 +378,12 @@ def stretch(x: np.ndarray, sr: int, speed: float, semis: float = 0.0) -> np.ndar
     millisecond. The result has round(n / speed) samples."""
     if (speed == 1.0 and not semis) or not len(x):
         return x
+    if _native_tracks([x], sr):
+        return stretch_many([x], sr, speed, semis)[0]
+    return _reference_stretch(x, sr, speed, semis)
+
+
+def _reference_stretch(x, sr, speed, semis=0.):
     import python_stretch as ps
 
     st = ps.Signalsmith.Stretch()
@@ -421,6 +514,23 @@ def _dsp_budget(limited, urgent):
             workers, budget = min(workers, 2), 192
     except (OSError, AttributeError, ValueError):
         pass
+    if sys.platform == "darwin":
+        import ctypes as c
+        # Sample current VM pressure on job admission. Older kernels may not expose it.
+        try:
+            value = c.c_int()
+            length = c.c_size_t(c.sizeof(value))
+            if c.CDLL(None).sysctlbyname(b"kern.memorystatus_vm_pressure_level",
+                                         c.byref(value), c.byref(length), None, 0) == 0:
+                if value.value >= 4:
+                    workers, budget = 1, 96
+                elif value.value >= 2:
+                    workers, budget = min(workers, 2), min(budget, 192)
+        except (AttributeError, OSError):
+            pass
+    if _stretch_memory_in_use:
+        budget = max(64, budget - _stretch_memory_in_use // 1024**2)
+        workers = min(workers, 2)
     return workers, max(1, budget) * 1024**2
 
 
@@ -459,15 +569,9 @@ def _stretch_windows(data, sr, speed, semis, check_cancel, urgent, capacity):
 
 def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 0.0, *,
                  check_cancel=None, urgent=False, _windowed=False) -> list[np.ndarray]:
-    """stretch() in a pool of processes, several signals in parallel. Signalsmith holds the GIL for about 2 s per
-    part of a whole song, which froze the window when it ran in the app's process. The pool starts on first use
-    and stays."""
+    """Use native workers, retaining the process pool for source-only installs."""
     if (speed == 1.0 and not semis) or not parts:
         return list(parts)
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor, wait
-    from concurrent.futures.process import BrokenProcessPool
-
     # Keep a continuous DSP stream whenever a single channel fits the budget.
     limited = _limited_dsp.get()
     per_part = max(1, int(parts[0].nbytes * (1 + 1 / speed)))
@@ -480,6 +584,19 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
         return [y for i in range(0, len(parts), group)
                 for y in stretch_many(parts[i:i + group], sr, speed, semis,
                                       check_cancel=check_cancel, urgent=urgent)]
+    if _native_tracks(parts, sr):
+        frames = round(len(parts[0]) / speed)
+        if not frames:
+            return [x[:0] for x in parts]
+        if check_cancel:
+            check_cancel()
+        batch = tone.native.Stretch(parts, sr, semis, [(0, len(parts[0]), speed, frames, 0, 0)], workers)
+        _wait_stretch(batch, frames, check_cancel)
+        return [batch.read(i, 0, frames) for i in range(len(parts))]
+
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, wait
+    from concurrent.futures.process import BrokenProcessPool
     pending = []
     pool = None
     storage = None
@@ -544,7 +661,7 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
 def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
            pre_roll: str = "keep", volume_db: float = 0.0,
            samples: tuple[np.ndarray, np.ndarray] | None = None, speed: float = 1.0, semis: float = 0.0,
-           click_pan: int = 0) -> Rendered:
+           click_pan: int = 0, limit_click=True) -> Rendered:
     """Mix clicks into the song. Audio before the downbeat stays and gets the clicks on top.
 
     trim cuts leading silence first, never past the downbeat.
@@ -582,7 +699,7 @@ def render(pcm: np.ndarray, sr: int, clicks: list[Click], first_downbeat: float,
         y = out[s:end]
         over = (np.abs(y + x) > CEILING) & (x != 0)
         scale = 1.
-        if over.any():
+        if limit_click and over.any():
             room = np.where(np.sign(y) == np.sign(x), CEILING - np.abs(y), CEILING + np.abs(y))
             k = np.clip(room[over] / np.abs(np.broadcast_to(x, y.shape)[over]), 0.0, 1.0).min()
             scale = max(k, 10 ** (-LIMIT_DB / 20))

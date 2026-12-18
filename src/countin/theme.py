@@ -1,6 +1,6 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate
 
 
 GREEN = QColor(48, 209, 88)
@@ -9,6 +9,24 @@ ICE = QColor("#a3d9ff")
 GRAPHITE_LANE = QColor("#101e2e")
 MINT = QColor("#42d2a0")
 AMBER = QColor("#f9b858")
+
+
+class ChoiceDelegate(QStyledItemDelegate):
+    """Keep the committed choice marked while the popup cursor moves."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if index.row() == self.parent().currentIndex():
+            option.state |= QStyle.State_Selected
+        elif option.state & QStyle.State_Selected:
+            option.state &= ~QStyle.State_Selected
+            option.state |= QStyle.State_MouseOver
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        if index.data(Qt.AccessibleDescriptionRole) == "separator":
+            size.setHeight(4)
+        return size
 
 
 def is_dark(app: QApplication) -> bool:

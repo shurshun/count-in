@@ -86,6 +86,10 @@ In Settings (⌘,) you can pick one output folder and have files sorted into Art
 
 The bottom bar shows the file format, bitrate or bit depth, sample rate and length, plus the app version.
 
+Click the tempo track to edit a section. Choose Whole song to use one BPM throughout and keep meter changes. Check the beats on the waveform before applying.
+
+![Tempo and meter](docs/guide/img/tempo-editor-en.png)
+
 When the detector is unsure, an orange hint appears above the waveform. ×2 and ÷2 fix a doubled or halved tempo; Tap sets the tempo by tapping.
 
 ### File names
@@ -160,6 +164,8 @@ uv run pytest                  # including a neural network run
 ```
 
 ### Build and release
+
+Desktop builds require Rust 1.89+ and Cargo on the build machine. PyInstaller builds the audio extension from `native/audio`. To run it from source, use `uv run python packaging/build_dsp.py`, then add `build/dsp` to `PYTHONPATH` before starting the app. Live device I/O requires the native extension. NumPy remains available for offline processing and reference tests.
 
 ```bash
 uv run pyinstaller packaging/countin.spec --noconfirm --distpath build/dist --workpath build/work  # app and CLI in one bundle
@@ -270,6 +276,10 @@ Count-In находит темп и первую сильную долю пес�
 
 В нижней панели видны формат файла, битрейт или разрядность, частота дискретизации, длительность и версия программы.
 
+Нажмите на темпо-трек, чтобы изменить участок. Выберите «Вся песня», чтобы задать один темп и сохранить смены размера. Перед применением проверьте доли на волне.
+
+![Темп и размер](docs/guide/img/tempo-editor.png)
+
 Если детектор не уверен в результате, над волной появляется оранжевая подсказка. Кнопки ×2 и ÷2 исправляют удвоенный или половинный темп, Tap задаёт темп постукиванием.
 
 #### Имена файлов
@@ -344,6 +354,8 @@ uv run pytest                  # вместе с прогоном нейросе
 ```
 
 #### Сборка и релиз
+
+Для сборки нужны Rust 1.89+ и Cargo. PyInstaller собирает аудиомодуль из `native/audio`. Для запуска из исходников выполните `uv run python packaging/build_dsp.py` и добавьте `build/dsp` в `PYTHONPATH`. Для работы с аудиоустройством нужен нативный модуль. NumPy остаётся доступен для обработки файлов и сравнительных тестов. Пользователям готового приложения устанавливать Rust не нужно.
 
 ```bash
 uv run pyinstaller packaging/countin.spec --noconfirm --distpath build/dist --workpath build/work  # приложение и CLI в одном бандле

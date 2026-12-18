@@ -1,3 +1,7 @@
+import { promote, shared } from "./shared";
+import { admin } from "./admin";
+import { KEEP_INPUT_S, inputKey } from "./input";
+
 // Count-In API: hand-issued tokens in front of a RunPod separation endpoint.
 //
 // The app talks to /v1 with its token. The RunPod worker talks to /w with short-lived signed URLs, so it holds
@@ -16,12 +20,15 @@ export interface Env {
   OVERLAP: string;
   TELEGRAM_TOKEN: string;
   TELEGRAM_CHAT: string;
+  RUNPOD_QUEUE: Queue<Step>;
+  ADMIN_KEY: string;
+  MUSIC_ORIGIN: string;
+  MUSIC_SECRET: string;
 }
 
 const STEMS = ["guitar", "vocals", "bass", "drums", "piano"];
 const MAX_INPUT_BYTES = 120 * 1024 * 1024;
 const URL_TTL_S = 2 * 3600; // a cold start plus a long song fits
-const KEEP_INPUT_S = 24 * 3600;
 const KEEP_STEMS_S = 30 * 24 * 3600;
 const HASH = /^[0-9a-f]{16,64}$/;
 const OVERLAPS = [2, 4, 8]; // windows per chunk; more is slower and a little cleaner
@@ -85,6 +92,7 @@ async function runpod(env: Env, path: string, body?: unknown): Promise<any> {
     method: body ? "POST" : "GET",
     headers: { authorization: `Bearer ${env.RUNPOD_API_KEY}`, "content-type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(30_000),
   });
   if (!r.ok) throw new Error(`runpod ${path}: ${r.status} ${await r.text()}`);
   return r.json();
@@ -99,36 +107,139 @@ const stemLinks = (id: string) => Object.fromEntries(STEMS.map((s) => [s, `/v1/j
 
 // --- app routes ---
 
+function musicEnabled(env: Env): boolean {
+  return Boolean(env.MUSIC_ORIGIN && env.MUSIC_SECRET);
+}
+
+async function music(env: Env, t: Token, req: Request, url: URL): Promise<Response> {
+  if (!musicEnabled(env)) return fail(403, "Music search is disabled");
+  const path = url.pathname.slice("/v1/music".length);
+  const get = /^\/(artists|artists\/\d+\/tracks|tracks\/\d+\/quality|jobs\/[a-f0-9]{32}(\/audio)?)$/;
+  const allowed = (req.method === "GET" && get.test(path))
+    || (req.method === "POST" && path === "/jobs")
+    || (req.method === "DELETE" && /^\/jobs\/[a-f0-9]{32}$/.test(path));
+  if (!allowed) return fail(404, "not found");
+  const origin = new URL(env.MUSIC_ORIGIN);
+  origin.pathname = "/import" + path;
+  const query = url.searchParams.get("q");
+  if (query !== null) origin.searchParams.set("q", query.slice(0, 100));
+  let body: string | undefined;
+  if (req.method === "POST") {
+    // Fixed, small JSON body. The client cannot supply an origin path or URL.
+    const reader = req.body?.getReader();
+    if (!reader) return fail(400, "track_id required");
+    const decoder = new TextDecoder();
+    let input = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (input.length + value.length > 128) {
+        await reader.cancel();
+        return fail(413, "request too large");
+      }
+      input += decoder.decode(value, { stream: true });
+    }
+    let track: number;
+    try { track = JSON.parse(input + decoder.decode()).track_id; } catch { return fail(400, "invalid JSON"); }
+    if (!Number.isSafeInteger(track) || track < 1) return fail(422, "invalid track_id");
+    body = JSON.stringify({ track_id: track });
+  }
+  const r = await fetch(origin, {
+    method: req.method, body, redirect: "manual",
+    headers: {
+      "content-type": "application/json",
+      "x-music-secret": env.MUSIC_SECRET,
+      "x-music-owner": await hmac(env.MUSIC_SECRET, t.hash),
+      "x-musicbox-client": "1",
+    },
+  });
+  if (r.status >= 300 && r.status < 400) return fail(502, "Unexpected redirect from music origin");
+  const headers = new Headers({ "cache-control": "private, no-store" });
+  for (const field of ["content-type", "content-length", "content-disposition"]) {
+    const value = r.headers.get(field);
+    if (value) headers.set(field, value);
+  }
+  return new Response(r.body, { status: r.status, headers });
+}
+
 async function me(env: Env, t: Token) {
-  return json({ name: t.name, used: await used(env, t), limit: t.monthly_limit, max_seconds: Number(env.MAX_SECONDS) });
+  return json({ name: t.name, used: await used(env, t), limit: t.monthly_limit, max_seconds: Number(env.MAX_SECONDS),
+    music_search: musicEnabled(env) });
 }
 
 async function create(env: Env, t: Token, req: Request) {
-  const body = await req.json<{ duration_s?: number; hash?: string; overlap?: number }>().catch(() => ({} as Record<string, never>));
+  const body = await req.json<{
+    duration_s?: number; hash?: string; overlap?: number; track_title?: string; app_version?: unknown; request_id?: unknown;
+  }>()
+    .catch(() => ({} as Record<string, never>));
   const dur = Number(body.duration_s);
   if (!(dur > 0) || !HASH.test(String(body.hash ?? ""))) return fail(400, "duration_s and a hex hash are required");
   const overlap = body.overlap ?? Number(env.OVERLAP);
   if (!OVERLAPS.includes(overlap)) return fail(400, `overlap must be one of ${OVERLAPS.join(", ")}`);
   const hash = `${body.hash}-o${overlap}`; // parts made with another overlap are another song for the cache
-  const id = crypto.randomUUID();
-  const kept = await env.DB.prepare("SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?").bind(t.hash, hash).first();
-  if (kept) {
-    await env.DB.batch([
+  if (body.request_id !== undefined && (typeof body.request_id !== "string" || !/^[0-9a-f]{32}$/.test(body.request_id)))
+    return fail(400, "invalid request_id");
+  // A replay after a lost response resolves to the same primary key, scoped to the caller's token.
+  const id = body.request_id ? (await sha256(`${t.hash}/job/${body.request_id}`)).slice(0, 32) : crypto.randomUUID();
+  const uploadCutoff = now() - KEEP_INPUT_S;
+  const resume = (j: any) => {
+    if (j.song_hash !== hash || j.duration_s !== dur)
+      return fail(409, "request_id already used for different audio or separation settings");
+    if (j.status === "uploading" && (j.input_uploaded_at ?? j.created_at) <= uploadCutoff)
+      return json({ id: j.id, status: "failed", error: "input upload expired" });
+    return jobResponse(j);
+  };
+  const inFlight = "(status IN ('queued', 'running') OR (status = 'uploading' AND COALESCE(input_uploaded_at, created_at) > ?))";
+  const active = () => env.DB.prepare(`SELECT * FROM jobs WHERE token_hash = ? AND song_hash = ? AND duration_s = ?
+    AND ${inFlight}
+    ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, created_at, id LIMIT 1`)
+    .bind(t.hash, hash, dur, uploadCutoff).first();
+  if (body.request_id) {
+    const existing = await job(env, t, id);
+    if (existing) return resume(existing);
+  }
+  const title = typeof body.track_title === "string"
+    ? body.track_title.slice(0, 240).replace(/[\u0000-\u001f\u007f]/g, " ").trim().toWellFormed() || null
+    : null;
+  const version = typeof body.app_version === "string" ? body.app_version.trim() : "";
+  const appVersion = /^[0-9][0-9A-Za-z.!+-]{0,63}$/.test(version) ? version : null;
+  const kept = () => env.DB.prepare("SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?").bind(t.hash, hash).first();
+  const fromCache = async () => {
+    const [, inserted] = await env.DB.batch([
       env.DB.prepare("UPDATE songs SET accessed_at = ? WHERE token_hash = ? AND song_hash = ?").bind(now(), t.hash, hash),
-      env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, finished_at, song_hash, cached)
-                      VALUES (?, ?, 'done', ?, ?, ?, ?, 1)`).bind(id, t.hash, dur, now(), now(), hash),
+      env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, finished_at, song_hash, cached, track_title, app_version)
+                      VALUES (?, ?, 'done', ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(id) DO NOTHING`)
+        .bind(id, t.hash, dur, now(), now(), hash, title, appVersion),
     ]);
+    if (!inserted.meta.changes) return resume(await job(env, t, id));
     note(`${t.name}: song found in the cache, no upload`, { user: t.name, job: id, song_s: Math.round(dur), overlap });
     return json({ id, status: "done", cached: true, stems: stemLinks(id) }, 201);
-  }
+  };
+  if (await kept()) return fromCache();
+  const pending = await active();
+  if (pending) return resume(pending);
   if (dur > Number(env.MAX_SECONDS)) note(`${t.name}: song too long`, { user: t.name, song_s: Math.round(dur) });
   if (dur > Number(env.MAX_SECONDS)) return fail(413, "song too long", { max_seconds: Number(env.MAX_SECONDS) });
   if ((await used(env, t)) >= t.monthly_limit) {
+    const existing = await job(env, t, id) ?? await active();
+    if (existing) return resume(existing);
+    if (await kept()) return fromCache();
     note(`${t.name}: monthly limit reached`, { user: t.name, limit: t.monthly_limit });
     return fail(429, "monthly limit reached", { limit: t.monthly_limit });
   }
-  await env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, song_hash)
-                        VALUES (?, ?, 'uploading', ?, ?, ?)`).bind(id, t.hash, dur, now(), hash).run();
+  const inserted = await env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, song_hash, track_title, app_version)
+                        SELECT ?, ?, 'uploading', ?, ?, ?, ?, ?
+                        WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE token_hash = ? AND song_hash = ? AND duration_s = ?
+                          AND ${inFlight})
+                        AND NOT EXISTS (SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?)
+                        ON CONFLICT(id) DO NOTHING`)
+    .bind(id, t.hash, dur, now(), hash, title, appVersion, t.hash, hash, dur, uploadCutoff, t.hash, hash).run();
+  if (!inserted.meta.changes) {
+    const existing = await job(env, t, id) ?? await active();
+    if (existing) return resume(existing);
+    if (await kept()) return fromCache();
+    return fail(503, "separation state changed, retry");
+  }
   note(`${t.name}: new song, waiting for the upload`, { user: t.name, job: id, song_s: Math.round(dur), overlap });
   return json({ id, status: "uploading", upload: `/v1/jobs/${id}/input`, max_bytes: MAX_INPUT_BYTES }, 201);
 }
@@ -136,56 +247,147 @@ async function create(env: Env, t: Token, req: Request) {
 async function upload(env: Env, t: Token, id: string, req: Request) {
   const j = await job(env, t, id);
   if (!j) return fail(404, "no such job");
-  if (j.status !== "uploading") return fail(409, "already uploaded");
   const size = Number(req.headers.get("content-length"));
   if (!size || size > MAX_INPUT_BYTES) return fail(413, "input must be 1 byte to 120 MB with a Content-Length");
-  await env.AUDIO.put(`jobs/${id}/input.flac`, req.body);
-  await env.DB.prepare("UPDATE jobs SET input_bytes = ? WHERE id = ?").bind(size, id).run();
+  if (j.input_bytes) return j.input_bytes === size ? json({ ok: true }) : fail(409, "different input already uploaded");
+  if (j.status !== "uploading") return fail(409, "not waiting for input");
+  const key = inputKey(id);
+  const uploaded = await env.AUDIO.put(key, req.body, { onlyIf: new Headers({ "If-None-Match": "*" }) })
+    ?? await env.AUDIO.head(key);
+  if (!uploaded) return fail(503, "input unavailable, retry the upload");
+  if (uploaded.size !== size) return fail(409, "different input already uploaded");
+  await env.DB.prepare("UPDATE jobs SET input_bytes = ?, input_uploaded_at = ? WHERE id = ? AND input_bytes IS NULL")
+    .bind(uploaded.size, Math.floor(uploaded.uploaded.getTime() / 1000), id).run();
   note(`${t.name}: song uploaded, ${mb(size)} MB`, { user: t.name, job: id, mb: mb(size) });
   return json({ ok: true });
 }
 
 async function start(env: Env, t: Token, id: string) {
-  const j = await job(env, t, id);
+  let j = await job(env, t, id);
   if (!j) return fail(404, "no such job");
-  if (j.status !== "uploading" || !j.input_bytes) return fail(409, "upload the input first");
-  if ((await used(env, t)) >= t.monthly_limit) return fail(429, "monthly limit reached", { limit: t.monthly_limit });
-  const outputs: Record<string, string> = {};
-  for (const s of STEMS) outputs[s] = await signed(env, "PUT", `/w/${id}/${s}.flac`);
-  const r = await runpod(env, "run", {
-    input: { input_url: await signed(env, "GET", `/w/${id}/input.flac`), outputs, stems: STEMS, overlap: Number(j.song_hash.split("-o").pop()) },
-  });
-  await env.DB.prepare("UPDATE jobs SET status = 'queued', runpod_id = ?, started_at = ? WHERE id = ?")
-    .bind(r.id, now(), id).run();
-  note(`${t.name}: sent to RunPod for separation`, { user: t.name, job: id, runpod: r.id });
-  return json({ id, status: "queued" }, 202);
+  if (j.status === "uploading") {
+    if (!j.input_bytes) return fail(409, "upload the input first");
+    await env.DB.prepare(`UPDATE jobs SET status = 'queued', started_at = ? WHERE id = ? AND status = 'uploading'
+      AND (SELECT COUNT(*) FROM jobs WHERE token_hash = ? AND started_at >= ? AND status != 'failed') < ?`)
+      .bind(now(), id, t.hash, monthStart(), t.monthly_limit).run();
+    j = await job(env, t, id);
+    if (j.status === "uploading") return fail(429, "monthly limit reached", { limit: t.monthly_limit });
+  }
+  // If the first enqueue failed, retrying /start can restore it. The consumer claims dispatch in D1.
+  if (j.status === "queued" && j.dispatch_started_at == null && !j.runpod_id)
+    await env.RUNPOD_QUEUE.send({ id, op: "run" });
+  return jobResponse(j, j.status === "queued" ? 202 : 200);
+}
+
+// RunPod refuses Worker subrequests made on behalf of clients from some countries, so every RunPod call
+// runs in the queue consumer, which has no client. Requests from the app only read and write D1.
+type Step = { id: string; op: "run" | "poll"; fails?: number };
+const POLL_S = 2;
+const MAX_FAILS = 5;
+const DISPATCH_STALE_S = 600;
+const RUNPOD_TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"]);
+
+function separationJob(env: Env, id: string) {
+  return env.DB.prepare("SELECT jobs.*, tokens.name FROM jobs JOIN tokens ON tokens.hash = jobs.token_hash WHERE id = ?")
+    .bind(id).first<any>();
+}
+
+async function step(env: Env, m: Step) {
+  const j = await separationJob(env, m.id);
+  if (!j || (j.status !== "queued" && j.status !== "running")) return;
+  if (m.op === "run") {
+    if (j.runpod_id || j.dispatch_started_at != null) return;
+    const outputs: Record<string, string> = {};
+    for (const s of STEMS) outputs[s] = await signed(env, "PUT", `/w/${j.id}/${s}.flac`);
+    const input_url = await signed(env, "GET", `/w/${j.id}/input.flac`);
+    const claim = await env.DB.prepare(`UPDATE jobs SET dispatch_started_at = ?
+      WHERE id = ? AND status = 'queued' AND runpod_id IS NULL AND dispatch_started_at IS NULL`).bind(now(), j.id).run();
+    if (!claim.meta.changes) return;
+    // A failed response may hide an accepted RunPod request. Never submit the same job a second time.
+    let r;
+    try {
+      r = await runpod(env, "run", {
+        input: { input_url, outputs, stems: STEMS, overlap: Number(j.song_hash.split("-o").pop()) },
+        webhook: await signed(env, "POST", `/w/${j.id}/complete`),
+      });
+      if (typeof r.id !== "string" || !r.id) throw new Error("RunPod returned no job ID");
+    } catch (e) {
+      console.error(e);
+      await env.DB.prepare(`UPDATE jobs SET status = 'failed', finished_at = ?, error = ?
+        WHERE id = ? AND status = 'queued' AND runpod_id IS NULL`)
+        .bind(now(), "RunPod did not confirm submission", j.id).run();
+      return;
+    }
+    await env.DB.prepare("UPDATE jobs SET runpod_id = ? WHERE id = ?").bind(r.id, j.id).run();
+    note(`${j.name}: sent to RunPod for separation`, { user: j.name, job: j.id, runpod: r.id });
+    await env.RUNPOD_QUEUE.send({ id: j.id, op: "poll" }, { delaySeconds: POLL_S });
+    return;
+  }
+  const r = await runpod(env, `status/${j.runpod_id}`);
+  await recordRunpodStatus(env, j, r, "poll");
+}
+
+async function recordRunpodStatus(env: Env, j: any, r: any, source: "poll" | "webhook") {
+  const next = ({ IN_QUEUE: "queued", IN_PROGRESS: "running", COMPLETED: "done" } as Record<string, string>)[r.status] ?? "failed";
+  const error = next === "failed" ? String(r.error ?? r.status) : null;
+  const ended = next === "done" || next === "failed";
+  const gpuSeconds = Number.isFinite(r.executionTime) && r.executionTime > 0 ? r.executionTime / 1000 : null;
+  const progress = r.output?.progress ? JSON.stringify(r.output.progress) : null;
+  const update = env.DB.prepare(`UPDATE jobs SET status = ?, progress = ?, finished_at = ?, gpu_seconds = ?, error = ?
+    WHERE id = ? AND status IN ('queued', 'running') AND NOT (status = 'running' AND ? = 'queued')`)
+    .bind(next, progress, ended ? now() : null, gpuSeconds, error, j.id, next);
+  const result = next === "done" ? (await env.DB.batch([
+    update,
+    env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at)
+      SELECT token_hash, song_hash, ?, ? FROM jobs WHERE id = ? AND status = 'done' AND changes() > 0
+      ON CONFLICT DO UPDATE SET accessed_at = excluded.accessed_at`).bind(now(), now(), j.id),
+  ]))[0] : await update.run();
+  if (!result.meta.changes) return;
+  if (!ended) {
+    await env.RUNPOD_QUEUE.send({ id: j.id, op: "poll" }, { delaySeconds: POLL_S });
+    return;
+  }
+  if (next === "done") {
+    try { await promote(env, j); }
+    catch { console.warn("Optional shared cache promotion failed"); }
+  }
+  note(`${j.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: j.name, job: j.id, status: next,
+    gpu_s: gpuSeconds, wait_s: now() - j.started_at, worker: r.workerId ?? null, source, error });
+}
+
+async function runpodCompletion(env: Env, req: Request, url: URL, id: string) {
+  if (!(await verified(env, req, url))) return fail(403, "bad or expired signature");
+  let r;
+  try {
+    r = await req.json() as { id?: string; status?: string } | null;
+  } catch {
+    return fail(400, "invalid webhook JSON");
+  }
+  if (typeof r?.id !== "string" || !r.id || !RUNPOD_TERMINAL.has(r.status ?? ""))
+    return fail(400, "expected a terminal RunPod status");
+  const j = await separationJob(env, id);
+  if (!j) return fail(404, "no such job");
+  // A fast callback can beat the submission response. Let RunPod retry once the ID is saved.
+  if (!j.runpod_id && j.status === "queued" && j.dispatch_started_at != null)
+    return fail(503, "waiting for RunPod job ID");
+  if (j.runpod_id !== r.id) return fail(409, "wrong RunPod job ID");
+  if (j.status === "queued" || j.status === "running") await recordRunpodStatus(env, j, r, "webhook");
+  return json({ ok: true });
 }
 
 async function status(env: Env, t: Token, id: string) {
   const j = await job(env, t, id);
   if (!j) return fail(404, "no such job");
-  if (j.status === "done") return json({ id, status: "done", cached: !!j.cached, stems: stemLinks(id) });
-  if (j.status !== "queued" && j.status !== "running") return json({ id, status: j.status, error: j.error });
+  return jobResponse(j);
+}
 
-  const r = await runpod(env, `status/${j.runpod_id}`);
-  const next = ({ IN_QUEUE: "queued", IN_PROGRESS: "running", COMPLETED: "done" } as Record<string, string>)[r.status] ?? "failed";
-  const error = next === "failed" ? String(r.error ?? r.status) : null;
-  const ended = next === "done" || next === "failed";
-  await env.DB.prepare("UPDATE jobs SET status = ?, finished_at = ?, gpu_seconds = ?, error = ? WHERE id = ?")
-    .bind(next, ended ? now() : null, r.executionTime ? r.executionTime / 1000 : null, error, id).run();
-  if (ended) {
-    await purgeInput(env, id);
-    note(`${t.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: t.name, job: id, status: next,
-      gpu_s: r.executionTime / 1000 || null, wait_s: now() - j.started_at, worker: r.workerId ?? null, error });
-  }
-  if (next === "done") {
-    await env.DB.prepare(`INSERT INTO songs (token_hash, song_hash, created_at, accessed_at) VALUES (?, ?, ?, ?)
-                          ON CONFLICT DO UPDATE SET accessed_at = excluded.accessed_at`)
-      .bind(t.hash, j.song_hash, now(), now()).run();
-    return json({ id, status: "done", cached: false, stems: stemLinks(id) });
-  }
-  if (next === "failed") return json({ id, status: next, error });
-  return json({ id, status: next, progress: r.output?.progress ?? null });
+function jobResponse(j: any, code = 200): Response {
+  const result = { id: j.id, status: j.status };
+  if (j.status === "done") return json({ ...result, cached: !!j.cached, stems: stemLinks(j.id) }, code);
+  if (j.status === "uploading") return json({ ...result, upload: `/v1/jobs/${j.id}/input`,
+    input_uploaded: !!j.input_bytes, max_bytes: MAX_INPUT_BYTES }, code);
+  if (j.status !== "queued" && j.status !== "running") return json({ ...result, error: j.error }, code);
+  return json({ ...result, progress: j.progress ? JSON.parse(j.progress) : null }, code);
 }
 
 async function stem(env: Env, t: Token, id: string, name: string) {
@@ -199,12 +401,9 @@ async function stem(env: Env, t: Token, id: string, name: string) {
 
 async function remove(env: Env, t: Token, id: string) {
   if (!(await job(env, t, id))) return fail(404, "no such job");
-  await purgeInput(env, id);
+  await env.AUDIO.delete(inputKey(id));
+  await env.DB.prepare("UPDATE jobs SET input_uploaded_at = NULL WHERE id = ?").bind(id).run();
   return json({ ok: true });
-}
-
-async function purgeInput(env: Env, id: string) {
-  await env.AUDIO.delete(`jobs/${id}/input.flac`);
 }
 
 // --- worker routes (signed URLs) ---
@@ -212,7 +411,7 @@ async function purgeInput(env: Env, id: string) {
 async function workerFile(env: Env, req: Request, url: URL, id: string, name: string) {
   if (!(await verified(env, req, url))) return fail(403, "bad or expired signature");
   if (req.method === "GET") {
-    const o = await env.AUDIO.get(`jobs/${id}/${name}`);
+    const o = name === "input.flac" ? await env.AUDIO.get(inputKey(id)) : null;
     if (o) note("RunPod fetched the song", { job: id, mb: mb(o.size) });
     return o ? new Response(o.body, { headers: { "content-length": String(o.size) } }) : fail(404, "no such file");
   }
@@ -304,9 +503,13 @@ export default {
     const url = new URL(req.url);
     const p = url.pathname.split("/").filter(Boolean);
     try {
+      if (p[0] === "w" && p.length === 3 && p[2] === "complete" && req.method === "POST") {
+        return await runpodCompletion(env, req, url, p[1]);
+      }
       if (p[0] === "w" && p.length === 3 && (req.method === "GET" || req.method === "PUT")) {
         return await workerFile(env, req, url, p[1], p[2]);
       }
+      if (p[0] === "admin") return await admin(env, req, url);
       if (p[0] !== "v1") return fail(404, "not found");
       if (p[1] === "report" && p.length === 2 && req.method === "POST") return await report(env, req);
       const t = await auth(env, req);
@@ -315,6 +518,9 @@ export default {
         return fail(401, "invalid or revoked key");
       }
       if (p[1] === "me" && req.method === "GET") return await me(env, t);
+      if (p[1] === "shared" && req.method === "POST" && p.length <= 3)
+        return await shared(env, t.hash, req, p[2]);
+      if (p[1] === "music") return await music(env, t, req, url);
       if (p[1] !== "jobs") return fail(404, "not found");
       if (p.length === 2 && req.method === "POST") return await create(env, t, req);
       const id = p[2];
@@ -330,11 +536,38 @@ export default {
     }
   },
 
-  // Uploaded songs go after a day, separated parts 30 days after their last use.
-  async scheduled(_c: ScheduledController, env: Env): Promise<void> {
-    for (const o of (await env.AUDIO.list({ prefix: "jobs/" })).objects) {
-      if (o.uploaded.getTime() / 1000 < now() - KEEP_INPUT_S) await env.AUDIO.delete(o.key);
+  // Uploaded audio expires after 21 days; stems expire 30 days after their last use.
+  async queue(batch: MessageBatch<Step>, env: Env): Promise<void> {
+    for (const m of batch.messages) {
+      try {
+        await step(env, m.body);
+      } catch (e) {
+        const fails = (m.body.fails ?? 0) + 1;
+        console.error(e);
+        if (fails < MAX_FAILS) {
+          await env.RUNPOD_QUEUE.send({ ...m.body, fails }, { delaySeconds: POLL_S * fails });
+        } else {
+          await env.DB.prepare("UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status IN ('queued', 'running')")
+            .bind(now(), `RunPod unreachable: ${String(e).slice(0, 300)}`, m.body.id).run();
+        }
+      }
+      m.ack();
     }
+  },
+  async scheduled(_c: ScheduledController, env: Env): Promise<void> {
+    await env.DB.prepare(`UPDATE jobs SET status = 'failed', finished_at = ?, error = 'RunPod did not confirm submission'
+      WHERE status = 'queued' AND runpod_id IS NULL AND dispatch_started_at < ?`).bind(now(), now() - DISPATCH_STALE_S).run();
+    // A job whose queue message got lost gets it again within the hour.
+    const stuck = await env.DB.prepare("SELECT id, runpod_id FROM jobs WHERE status IN ('queued', 'running') AND started_at < ?")
+      .bind(now() - 600).all<{ id: string; runpod_id: string | null }>();
+    for (const j of stuck.results) await env.RUNPOD_QUEUE.send({ id: j.id, op: j.runpod_id ? "poll" : "run" });
+    let cursor: string | undefined;
+    do {
+      const page = await env.AUDIO.list({ prefix: "jobs/", cursor });
+      const expired = page.objects.filter((o) => o.uploaded.getTime() / 1000 <= now() - KEEP_INPUT_S);
+      if (expired.length) await env.AUDIO.delete(expired.map((o) => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
     const old = await env.DB.prepare("SELECT token_hash, song_hash FROM songs WHERE accessed_at < ?")
       .bind(now() - KEEP_STEMS_S).all<{ token_hash: string; song_hash: string }>();
     for (const s of old.results) {

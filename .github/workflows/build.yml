@@ -1,6 +1,8 @@
 name: build
 run-name: >-
   ${{ github.event_name == 'pull_request' && format('PR #{0} · {1} → {2}', github.event.number, github.head_ref, github.base_ref) ||
+      github.event.inputs.sign_dev_run && format('Dev · Sign macOS · run {0}', github.event.inputs.sign_dev_run) ||
+      github.event.inputs.publish_dev == 'true' && format('Dev · Release · {0}', github.event.inputs.stable_tag || github.ref_name) ||
       github.ref_type == 'tag' && format('Stable · Release · {0}', github.ref_name) ||
       format('Build · {0}', github.ref_name) }}
 
@@ -11,6 +13,31 @@ on:
   pull_request:
     paths-ignore: ["**.md", "docs/**", "promo/**", "backend/**"]
   workflow_dispatch:
+    inputs:
+      stable_tag:
+        description: "Published stable tag to merge into the dev build"
+        type: string
+        required: false
+      stable_commit:
+        description: "Commit behind the stable tag"
+        type: string
+        required: false
+      publish_dev:
+        description: "Publish both dev builds on the public dev prerelease"
+        type: boolean
+        default: false
+      sign_dev_run:
+        description: "Internal: source Dev run for the pinned signing workflow"
+        type: string
+        required: false
+
+env:
+  DEV_RELEASE_TAG: dev-0.10.0-1
+
+# Hold the queue from number allocation through publication. Other builds can run independently.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10' && 'count-in-dev-build' || format('count-in-build-{0}', github.run_id) }}
+  queue: max
 
 jobs:
   # A PR that only bumps the version needs no new bundles: the tag build makes the release ones.
@@ -77,11 +104,38 @@ jobs:
             fi
           done
 
+  dev-number:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      number: ${{ steps.number.outputs.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pick the next Dev build number
+        id: number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DEV_RELEASE_TAG")
+          jq -e '.prerelease and (.draft | not)' <<< "$release" >/dev/null
+          last=$(jq -erf .github/scripts/dev-build-number.jq <<< "$release")
+          number=$((last + 1))
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "Next Dev build: dev$number"
+
   build:
-    needs: [changes, reuse]
+    needs: [changes, reuse, dev-number]
 
     # Tags without a PR build to reuse and manual runs always build; a failed check builds too.
-    if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/v-dev-macos-') && needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
+    if: >-
+      ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
+          (needs.dev-number.result == 'success' || needs.dev-number.result == 'skipped') &&
+          needs.reuse.outputs.run == '' && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +151,8 @@ jobs:
       group: desktop-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.run_id }}-${{ matrix.os }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ${{ matrix.os }}
+    outputs:
+      dev_version: ${{ steps.dev-version.outputs.version }}
     permissions:
       contents: read
     defaults:
@@ -104,6 +160,24 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.stable_tag != '' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Merge the published stable commit into the dev source
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10' && inputs.stable_tag != ''
+        env:
+          STABLE_TAG: ${{ inputs.stable_tag }}
+          STABLE_COMMIT: ${{ inputs.stable_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$STABLE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$STABLE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse "refs/tags/$STABLE_TAG^{commit}")" == "$STABLE_COMMIT" ]]
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            merge --no-commit --no-ff "$STABLE_COMMIT"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          [[ "v$version" == "$STABLE_TAG" ]] || { echo "Dev version base does not match $STABLE_TAG" >&2; exit 1; }
 
       # A tag must match the version the update check compares against.
       - name: tag matches pyproject version
@@ -127,8 +201,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           # Dated build pinned by hash. BtbN prunes old autobuilds; on a 404 move to a newer one and update both lines.
-          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-14-12-45/ffmpeg-n8.1.4-24-ge1b5b997de-win64-lgpl-8.1.zip
-          echo "e514897c53902d0337574bce0f10ede9365396406150e54272814f58727fb785  ff.zip" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n9.1-53-gc00b149001-win64-lgpl-9.1.zip
+          echo "c651731d7fc9cb04d51140dad9e2b4c24fbef58d9cfb5bdffba82c61347b5f5a  ff.zip" | sha256sum -c -
           7z x -y ff.zip > /dev/null
           mkdir -p bin
           cp ffmpeg-*/bin/ffmpeg.exe ffmpeg-*/bin/ffprobe.exe bin/
@@ -145,14 +219,33 @@ jobs:
         if: runner.os == 'macOS' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: brew install lame mpg123 && packaging/build_ffmpeg.sh
 
-      - run: uv sync --locked
-      - run: uv run pytest -m 'not slow' -q
+      - name: set dev build version
+        id: dev-version
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10'
+        env:
+          DEV_BUILD_NUMBER: ${{ needs.dev-number.outputs.number }}
+        run: |
+          [[ "$DEV_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid dev build number" >&2; exit 1; }
+          uv version --no-sync --bump patch --bump "dev=$DEV_BUILD_NUMBER"
+          echo "version=$(uv version --short)" >> "$GITHUB_OUTPUT"
 
+      - run: uv sync --locked
+      # The library button opens the model installer if the separator is missing.
       - uses: actions/cache/restore@v6
         with:
           path: models
           key: models-${{ hashFiles('packaging/fetch_models.sh') }}
       - run: packaging/fetch_models.sh
+
+      - name: Build and test the Rust audio engine and NumPy fallback
+        run: |
+          uv run python packaging/build_dsp.py
+          PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md tests experiments/rust_audio/parity.py
+
+      - name: Report Qt button coverage
+        if: always()
+        run: |
+          if [ -f buttons.md ]; then cat buttons.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       # The Core ML model the smoke test exports on a miss (about a minute). The key covers everything that shapes
       # the export, so a change to it exports again inside the bundle.
@@ -167,6 +260,12 @@ jobs:
         with:
           path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
           key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
+
+      - name: Build pinned PortAudio for Core Audio
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/build_portaudio_macos.sh "$RUNNER_TEMP/portaudio"
+          echo "COUNTIN_PORTAUDIO=$RUNNER_TEMP/portaudio" >> "$GITHUB_ENV"
 
       - name: Package desktop app
         run: |
@@ -192,6 +291,7 @@ jobs:
           uv run python -c "import numpy as np, soundfile as sf; sr=44100; x=np.zeros((12*sr,2),np.float32); [x.__setitem__(slice(int(t*sr),int(t*sr)+400), 0.8) for t in np.arange(1,12,0.5)]; sf.write('smoke.wav', x, sr)"
           expected=$(uv version --short)
           actual=$(${{ matrix.cli }} --version)
+          ${{ matrix.cli }} --check-dsp
           echo "Bundle version: $actual"
           [ "$actual" = "$expected" ] || { echo "Expected $expected, got $actual" >&2; exit 1; }
 
@@ -207,8 +307,8 @@ jobs:
           # A cached Core ML model that fails to load falls back to torch quietly; the Mac must separate with Core ML.
           if [ "$RUNNER_OS" = macOS ]; then grep -q "with Core ML" <<<"$out"; fi
 
-      # The app itself: starts offscreen with the bundled Qt plugins, icons and PortAudio, then quits.
-      - name: smoke test (app)
+      - name: Packaged app · Play, audio signal, clock and Stop
+        timeout-minutes: 2
         env:
           COUNTIN_ASSETS: ${{ github.workspace }}/models
           QT_QPA_PLATFORM: offscreen
@@ -219,10 +319,14 @@ jobs:
       # Level 1: torch and Qt libraries halve, weights barely shrink. Higher levels save ~5% for 4x the time.
       - name: pack
         run: |
+          bundle=Count-In
+          if [[ "$(uv version --short)" == *.dev* ]]; then bundle="Count-In Dev"; fi
           if [ "$RUNNER_OS" = Windows ]; then
-            (cd dist && 7z a -tzip -mx=1 "../${{ matrix.name }}.zip" Count-In > /dev/null)
+            if [[ "$bundle" != Count-In ]]; then mv dist/Count-In "dist/$bundle"; fi
+            (cd dist && 7z a -tzip -mx=1 "../${{ matrix.name }}.zip" "$bundle" > /dev/null)
           else
-            ditto -c -k --zlibCompressionLevel 1 --keepParent dist/Count-In.app "${{ matrix.name }}.zip"
+            if [[ "$bundle" != Count-In ]]; then mv dist/Count-In.app "dist/$bundle.app"; fi
+            ditto -c -k --zlibCompressionLevel 1 --keepParent "dist/$bundle.app" "${{ matrix.name }}.zip"
           fi
 
       # Uploaded as-is, so the artifact is the release zip itself rather than a zip inside a zip.
@@ -231,27 +335,179 @@ jobs:
           path: ${{ matrix.name }}.zip
           archive: false
 
-  # Signs, notarizes and staples the macOS bundle, built here or reused from the PR run. The signing secrets live
-  # in the `release` environment, which only v* tags may use, so PR builds stay unsigned.
-  sign-macos:
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.reuse.outputs.run != '') }}
-    needs: [reuse, build]
-    runs-on: macos-latest
-    environment: release
+  # Keep signing credentials on a reviewed tag. The Dev branch only requests a signature.
+  request-dev-signature:
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev-0.10' && inputs.publish_dev }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
     permissions:
+      actions: write
       contents: read
+    outputs:
+      run: ${{ steps.sign.outputs.run }}
+    steps:
+      - id: sign
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url=$(gh workflow run build.yml --ref v-dev-macos-signing-2 -f sign_dev_run="$GITHUB_RUN_ID")
+          id=${url##*/}
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "Signing run: $url"
+          for attempt in 1 2 3; do
+            while :; do
+              state=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.conclusion // .status')
+              case "$state" in
+                success) echo "run=$id" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                queued|in_progress|waiting|pending|requested) sleep 45 ;;
+                *) break ;;
+              esac
+            done
+            # Retry only a signing job that GitHub cancelled before assigning a host.
+            job=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq '.jobs[] | select(.name=="sign-macos" and .conclusion=="cancelled" and (.runner_id // 0)==0) | .id')
+            [[ "$attempt" -lt 3 && "$job" =~ ^[0-9]+$ ]] || exit 1
+            gh run rerun "$id" --job "$job"
+            sleep 30
+          done
+          exit 1
+
+  publish-dev:
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.request-dev-signature.result == 'success' && needs.request-dev-signature.outputs.run != '' }}
+    needs: [build, request-dev-signature]
+    runs-on: ubuntu-latest
+    permissions:
       actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DEV_VERSION: ${{ needs.build.outputs.dev_version }}
+      STABLE_TAG: ${{ inputs.stable_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
+          pattern: Count-In-windows-x64.zip
+          merge-multiple: true
+          skip-decompress: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: signed-macos
+          run-id: ${{ needs.request-dev-signature.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Publish verified dev archives
+        run: |
+          set -euo pipefail
+          [[ "$DEV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[1-9][0-9]*$ ]]
+          tag=$DEV_RELEASE_TAG
+          release=$(gh api "repos/$GH_REPO/releases/tags/$tag")
+          jq -e '.prerelease and (.draft | not)' <<< "$release" >/dev/null
+          last=$(jq -erf .github/scripts/dev-build-number.jq <<< "$release")
+          number=${DEV_VERSION##*.dev}
+          if (( number != last + 1 )); then
+            if (( number != last )) || ! jq -e --arg version "$DEV_VERSION" '
+              any(.assets[]; .state == "uploaded" and (.name == ("Count-In-dev-" + $version + "-windows-x64.zip")
+                  or .name == ("Count-In-dev-" + $version + "-macos-arm64.zip")))
+            ' <<< "$release" >/dev/null; then
+              echo "::error::Cannot publish dev$number after dev$last. Start a new Dev build to allocate the next number."
+              exit 1
+            fi
+          fi
+          for platform in windows-x64 macos-arm64; do
+            test -s "Count-In-$platform.zip"
+            mv "Count-In-$platform.zip" "Count-In-dev-$DEV_VERSION-$platform.zip"
+          done
+          pending=()
+          for platform in windows-x64 macos-arm64; do
+            asset="Count-In-dev-$DEV_VERSION-$platform.zip"
+            existing=$(jq -r --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest // "missing"' <<< "$release")
+            if [[ -z "$existing" ]]; then
+              pending+=("$asset")
+            else
+              digest=$(sha256sum "$asset" | cut -d ' ' -f 1)
+              [[ "$existing" == "sha256:$digest" ]] || { echo "Different archive already published: $asset" >&2; exit 1; }
+            fi
+          done
+          for asset in "${pending[@]}"; do
+            gh release upload "$tag" "$asset"
+          done
+          if [[ -n "$STABLE_TAG" && "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" != "$STABLE_TAG" ]]; then
+            echo "::notice::A newer stable release is already current. The archives were uploaded without replacing the dev download links."
+            exit 0
+          fi
+          base="https://github.com/$GH_REPO/releases/download/$tag"
+          {
+            printf 'Тестовая сборка Count-In %s из ветки dev-0.10.\n\n' "$DEV_VERSION"
+            if [[ -n "$STABLE_TAG" ]]; then
+              printf 'Основана на [стабильной версии %s](https://github.com/%s/releases/tag/%s).\n\n' "$STABLE_TAG" "$GH_REPO" "$STABLE_TAG"
+            fi
+            printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.zip) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.zip)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
+            printf '%s\n' '### Что нового' ''
+            printf '%s\n' '- Сетка долей видна при правке темпа участка. Единый BPM на всю песню сохраняет смены размера.'
+            printf '%s\n' '- В паузах по умолчанию звучат ровные удары. Сохранённый рисунок остаётся прежним.'
+            printf '%s\n' '- Границы выделения можно поставить клавишами I и O. Добавлены фейды и сворачивание вырезанных участков.'
+            printf '%s\n' '- При облачном разделении режим «Авто» ищет готовые дорожки того же файла. Скачивание не расходует лимит.'
+            printf '%s\n' '- Исправлены экспорт MP3 с обложками и ошибка поля BPM при быстром закрытии окна.'
+            printf '\n%s\n' 'Music Search и облачное разделение доступны по ключу с соответствующими правами.'
+          } > release-notes.md
+          gh release edit "$tag" --title "Count-In dev $DEV_VERSION" --notes-file release-notes.md --prerelease --latest=false
+
+  # Signs, notarizes and staples the macOS bundle, built here or reused from the PR run. The signing secrets live
+  # in the `release` environment, which only v* tags may use, so PR builds stay unsigned.
+  sign-macos:
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-signing-2' && inputs.sign_dev_run != '') ||
+        (startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
+         (needs.build.result == 'success' || needs.reuse.outputs.run != ''))) }}
+    needs: [reuse, build]
+    runs-on: macos-latest
+    environment: release
+    env:
+      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-signing-2' && inputs.sign_dev_run || '' }}
+      APP: ${{ github.ref == 'refs/tags/v-dev-macos-signing-2' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify the requesting Dev run
+        if: env.DEV_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DEV_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_repository.full_name == $repo and .head_branch == "dev-0.10" and
+              .event == "workflow_dispatch" and .path == ".github/workflows/build.yml" and
+              .status == "in_progress"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEV_RUN/jobs" |
+            jq -e 'any(.jobs[]; .name == "request-dev-signature" and .status == "in_progress")' >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
           pattern: Count-In-macos-arm64.zip
-          run-id: ${{ needs.reuse.outputs.run || github.run_id }}
+          run-id: ${{ env.DEV_RUN || needs.reuse.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           skip-decompress: true
+
+      - name: Check bundle before signing
+        run: |
+          set -euo pipefail
+          ditto -x -k Count-In-macos-arm64.zip unpacked
+          expected=local.countin
+          if [[ -n "$DEV_RUN" ]]; then expected=local.countin.dev; fi
+          [[ -d "$APP" && ! -L "$APP" ]]
+          [[ "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" == "$expected" ]]
 
       - name: import the certificate
         env:
@@ -273,8 +529,7 @@ jobs:
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          ditto -x -k Count-In-macos-arm64.zip unpacked
-          packaging/sign_macos.sh unpacked/Count-In.app "$MACOS_SIGN_IDENTITY"
+          packaging/sign_macos.sh "$APP" "$MACOS_SIGN_IDENTITY"
 
       # notarytool exits 0 on a rejected submission, so the status gets checked and Apple's log printed.
       - name: notarize and staple
@@ -286,18 +541,18 @@ jobs:
           key="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$NOTARY_KEY_P8" > "$key"
           auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
-          ditto -c -k --zlibCompressionLevel 1 --keepParent unpacked/Count-In.app notarize.zip
+          ditto -c -k --zlibCompressionLevel 1 --keepParent "$APP" notarize.zip
           xcrun notarytool submit notarize.zip "${auth[@]}" --wait --timeout 1h --output-format json > result.json
           cat result.json
           if [ "$(jq -r .status result.json)" != Accepted ]; then
             xcrun notarytool log "$(jq -r .id result.json)" "${auth[@]}"
             exit 1
           fi
-          xcrun stapler staple unpacked/Count-In.app
-          xcrun stapler validate unpacked/Count-In.app
-          spctl --assess --type execute -vv unpacked/Count-In.app
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute -vv "$APP"
           mkdir signed
-          ditto -c -k --zlibCompressionLevel 1 --keepParent unpacked/Count-In.app signed/Count-In-macos-arm64.zip
+          ditto -c -k --zlibCompressionLevel 1 --keepParent "$APP" signed/Count-In-macos-arm64.zip
 
       - name: remove the keychain and the key
         if: always()

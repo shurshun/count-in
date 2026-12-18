@@ -38,11 +38,14 @@ def decorate(dialog, width=600, *, reusable=False):
         QListWidget::item {{ padding:6px; border-radius:8px; color:{ink}; }}
         QListWidget::item:selected {{ background:{accent}; color:{on}; }}
         QPushButton {{ color:{ink}; background:{inset}; border:1px solid {edge};
-                       border-radius:14px; padding:6px 13px; min-height:18px; font-weight:550; }}
+                       border-radius:9px; padding:6px 13px; min-height:18px; font-weight:550; }}
+        QPushButton[dialogAction=true] {{ min-height:22px; font-size:14px; font-weight:600; }}
         QPushButton:hover {{ border-color:{accent}; }}
+        QPushButton:pressed {{ background:rgba(128,145,166,65); }}
         QPushButton#go, QPushButton:checked {{ background:{accent}; color:{on}; border-color:{accent}; }}
         QPushButton#record {{ background:#c73749; color:white; }}
-        QPushButton:disabled {{ color:{muted}; border-color:transparent; background:transparent; }}
+        QPushButton:disabled, QPushButton#record:disabled, QPushButton#go:disabled {{
+            color:{muted}; border-color:{edge}; background:transparent; }}
         QLineEdit, QSpinBox, QKeySequenceEdit {{ min-height:24px; border:1px solid {edge}; border-radius:7px;
                                               padding:3px 6px; background:{inset}; color:{ink}; }}
         QProgressBar {{ background:{inset}; border:0; border-radius:3px; }}
@@ -70,7 +73,7 @@ def close_button(window):
                          cursor=Qt.PointingHandCursor, clicked=window.close)
     button.setStyleSheet("QPushButton#dialogClose {border:1px solid rgba(128,145,166,125);"
                          "min-height:34px; max-height:34px;"
-                         "border-radius:18px; padding:0 14px; font-size:14px; font-weight:600;"
+                         "border-radius:9px; padding:0 14px; font-size:14px; font-weight:600;"
                          "background:rgba(128,145,166,25)}"
                          "QPushButton#dialogClose:hover {border-color:palette(highlight)}"
                          "QPushButton#dialogClose:pressed {background:rgba(128,145,166,65)}")
@@ -128,76 +131,9 @@ def fader(layout, title, low=-12, high=12, scale=1):
 
 
 def equalizer(w):
-    d, layout = panel(w, _("Эквалайзер дорожек"))
-    names = [k for k in w.parts if k != "click"]
-    if not names:
-        d.deleteLater()
-        return
-    eq = dict(w.player.eq)
-    from .separation import PARTS
-    titles = {k: name for k,name,*rest in PARTS}
-    tabs = QButtonGroup(d)
-    strip = QHBoxLayout()
-    for i, name in enumerate(names):
-        button = QPushButton(_(titles.get(name,name.title())), checkable=True)
-        tabs.addButton(button, i)
-        strip.addWidget(button)
-    layout.addLayout(strip)
-    presets = QComboBox()
-    presets.addItems([_("Вручную"), _("Ровно"), _("Убрать низ"), _("Атака"),
-                      _("Место для гитары"), _("Мягче")])
-    enabled = QCheckBox("EQ")
-    row(layout, QLabel(_("Низ · Середина · Верх   /   240 Гц · 3,2 кГц")), None, enabled)
-    sliders = QHBoxLayout()
-    layout.addLayout(sliders)
-    values = [fader(sliders, s)[0] for s in (_("Низ"), _("Середина"), _("Верх"))]
-    row(layout, QLabel(_("Пресет")), presets, None, QLabel("±12 dB", objectName="secondary"))
-    presets_db = [(0,0,0),(-5,0,0),(0,1,3),(0,-3,0),(0,0,-4)]
-    bypassed = set()
-    loading = False
+    from .equalizer import Equalizer
 
-    def select(i):
-        nonlocal loading
-        loading = True
-        name = names[i]
-        for slider, gain in zip(values, eq.get(name, (0,0,0))):
-            slider.setValue(gain)
-        loading = False
-        presets.setCurrentIndex(0)
-        enabled.setChecked(name not in bypassed)
-
-    def edit():
-        if loading:
-            return
-        eq[names[tabs.checkedId()]] = tuple(x.value() for x in values)
-        presets.setCurrentIndex(0)
-
-    def bypass(on):
-        name = names[tabs.checkedId()]
-        (bypassed.discard if on else bypassed.add)(name)
-        for x in (*values, presets):
-            x.setEnabled(on)
-
-    def preset(index):
-        if index:
-            for x, val in zip(values, presets_db[index-1]):
-                x.setValue(val)
-            presets.setCurrentIndex(index)
-
-    for slider in values:
-        slider.valueChanged.connect(edit)
-    tabs.idClicked.connect(select)
-    enabled.toggled.connect(bypass)
-    presets.activated.connect(preset)
-    tabs.button(0).setChecked(True)
-    select(0)
-    if buttons(d, layout):
-        w.player.eq = {k:v for k,v in eq.items() if k in names and k not in bypassed and any(v)}
-        for gains in w.player.eq.values():
-            tone.kernel(w.sr, gains)
-        w._song_changed()
-        if w.player.eq and not w._activate_mix() and w._full_stems() is None:
-            w._request_parts()
+    Equalizer(w).exec()
 
 
 def columns(layout, labels):
@@ -321,7 +257,7 @@ def history(w):
     tags = t.info.tags if t.info else {}
     row.update(title=tags.get("title") or t.path.stem, artist=tags.get("artist",""), bpm=round(t.bpm,1),
                key=analyze.key_name(*t.tonal[:2]) if t.tonal else "", gp=bool(t.guitar_import or t.legacy_guitar_import),
-               stems=[t.stem_cache_key] if t.stem_cache_key else [], opened=int(time.time()))
+               stems=list(set(t.stem_keys.values())), opened=int(time.time()))
     row["duration"] = t.duration
     if w.started_at is not None:
         elapsed = time.monotonic()-w.started_at
@@ -613,6 +549,7 @@ def menu(w, file, play):
     tools = w.menuBar().addMenu(_("Репетиция"))
     tools.addAction(_("Мини-плеер"), lambda: mini(w))
     tools.addAction(_("История занятий"), lambda: journal(w))
+    tools.addAction(_("Гитара в миксе"), lambda: invoke(lambda window: window._pedal_eq()))
     tools.addAction(_("Клавиши и MIDI-педаль"), w.controls.edit)
     tools.addSeparator()
 
@@ -623,14 +560,13 @@ def menu(w, file, play):
             action(w)
 
     def record(window):
-        from .takes import record_dialog
-        record_dialog(window)
+        window._set_mode("record")
 
     for title, action in [(_("Настроить тренажёр…"), trainer),
                           (_("Сценарий репетиции…"), routine),
                           (_("Эквалайзер дорожек…"), equalizer),
                           (_("Варианты микса…"), mixes),
-                          (_("Запись дублей…"), record)]:
+                          (_("Запись дублей и реампинг…"), record)]:
         # macOS otherwise merges "Configure trainer" into the app's Settings action.
         item = QAction(title, tools)
         item.setMenuRole(QAction.NoRole)
@@ -639,24 +575,21 @@ def menu(w, file, play):
 
 
 def snapshot(w):
-    return dict(levels={k:v.value() for k,v in w.parts.items()},
-                before_mute=[m.level for m in w.mutes],
+    return dict(levels=w._stored_levels(), muted=sorted(w._muted_parts()),
                 pans={k:v.value() for k,v in w.pans.items()},
                 solos=[k for k,v in w.solo_b.items() if v.isChecked()],
-                eq=w.player.eq.copy(), lead=w.suppress_lead.isChecked())
+                eq=w.player.eq.copy(), eq_banks=w.player.eq_banks.copy(), lead=w.suppress_lead.isChecked())
 
 
 def apply_mix(w, data):
     w.ab.setChecked(False)
-    w.player.eq = {k:tuple(v) for k,v in data.get("eq",{}).items() if k in w.parts}
-    for values in w.player.eq.values():
-        tone.kernel(w.sr,values)
-    for k, slider in w.parts.items():
-        slider.setValue(data["levels"].get(k,0))
+    w.player.eq = tone.restore(data.get("eq"), w.parts)
+    w.player.eq_banks = tone.restore_banks(data.get("eq_banks"), w.parts)
+    w.eq_b.setChecked(bool(w.player.eq))
+    w._restore_levels({k:data["levels"].get(k,0) for k in w.parts}, data.get("muted", []),
+                      data.get("solos", []), data.get("before_mute", []))
+    for k in w.parts:
         w.pans[k].setValue(data["pans"].get(k,0))
-        w.solo_b[k].setChecked(k in data["solos"])
-    for m, level in zip(w.mutes,data.get("before_mute",[])):
-        m.level = level
     w.suppress_lead.setChecked(data.get("lead",False))
     w._sync_channels()
     w._song_changed()
@@ -700,7 +633,7 @@ def mixes(w):
             bar.setValue(value)
             grid.addWidget(QLabel(_(labels.get(channel,"Клик")), objectName="secondary"), i, 0)
             grid.addWidget(bar, i, 1)
-            grid.addWidget(QLabel("M" if value==slider.minimum() else f"{value:+} dB",
+            grid.addWidget(QLabel("M" if value==slider.minimum() or channel in data.get("muted", []) else f"{value:+} dB",
                                   objectName="secondary"), i, 2)
         grid.setColumnStretch(1,1)
         names.setItemWidget(item,body)
@@ -757,7 +690,7 @@ def changes(w):
     steps = past+[w.undo_base]+list(reversed(w.redo_stack))
     items.addItem(_("Начало истории"))
     groups = [(_("Темп"),(0,1,2,6)),(_("Паузы"),(3,4)),(_("Метки"),(5,)),
-              (_("Монтаж"),(7,8)),(_("Петля"),(9,11,12,13)),("Guitar Pro",(10,14))]
+              (_("Монтаж"),(7,8,15)),(_("Петля"),(9,11,12,13)),("Guitar Pro",(10,14))]
     for i, (a,b) in enumerate(zip(steps,steps[1:]),1):
         what = " · ".join(name for name,keys in groups if any(a[j]!=b[j] for j in keys))
         details = []

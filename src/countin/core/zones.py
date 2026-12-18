@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from .render import Click
+from . import tone
 
 # A bar this far below the song's average level counts as silent. On the demo track the bars left with only
 # reverb tails sit at -20 dB and below, bars with any instrument at -14 dB and above.
@@ -70,7 +71,16 @@ def quiet_bars(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, t
     return quiet_from_levels(*pause_levels(pcm, sr, bars, reference_db), threshold_db)
 
 
-def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, *, mix=None) -> tuple[list[float], list[float]]:
+def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float, *,
+                 mix=None, subtract=None) -> tuple[list[float], list[float]]:
+    if ((mix is None or subtract is not None) and _native_pcm(pcm)
+            and all(_native_pcm(x) and x.shape == pcm.shape for x, _ in subtract or ())
+            and all(b.start >= 0 and (len(b.beats) < 2 or b.beats[1] >= 0) for b in bars)):
+        spans = [(int(b.start*sr), int(_head_end(b)*sr)) for b in bars]
+        spans.extend((int(b.beats[1]*sr), int(b.end*sr)) if len(b.beats)>1 else (0, 0) for b in bars)
+        db = [v - reference_db for v in tone.native.levels(pcm, spans, subtract)]
+        return db[:len(bars)], db[len(bars):]
+
     def measure(a, b):
         span = slice(int(a * sr), int(b * sr))
         x = mix(span) if mix else pcm[span]
@@ -81,6 +91,8 @@ def pause_levels(pcm: np.ndarray, sr: int, bars: list[Bar], reference_db: float,
 
 
 def quiet_from_levels(heads, tails, threshold_db):
+    if tone.native is not None:
+        return set(tone.native.quiet(heads, tails, threshold_db))
     out = {i for i, db in enumerate(heads) if db < threshold_db}
     for a, _b in ranges(out):
         if a > 0 and tails[a - 1] < threshold_db:
@@ -120,13 +132,23 @@ def threshold_from_levels(heads):
     return float(np.clip((lv[k - 1] + lv[k]) / 2, -36.0, -12.0))  # the slider's range
 
 
+def _native_pcm(x):
+    return (tone.native is not None and isinstance(x, np.ndarray) and x.ndim == 2
+            and x.dtype == np.float32 and x.flags.c_contiguous and x.size > 0)
+
+
 def level_db(x: np.ndarray) -> float:
+    if _native_pcm(x):
+        return tone.native.levels(x, [(0, len(x))])[0]
     return float(20 * np.log10(np.sqrt(np.mean(np.square(x, dtype=np.float64))) + 1e-12))
 
 
 def bar_levels(pcm: np.ndarray, sr: int, bars: list[Bar], ref: float | None = None) -> list[float]:
     """Level of every bar in dB against the whole song's level (ref, when already known)."""
     ref = level_db(pcm) if ref is None else ref
+    if _native_pcm(pcm) and all(b.start >= 0 and b.end >= 0 for b in bars):
+        levels = tone.native.levels(pcm, [(int(b.start*sr), int(b.end*sr)) for b in bars])
+        return [v-ref if b.end>b.start else -120. for v,b in zip(levels,bars)]
     return [level_db(pcm[int(b.start * sr) : int(b.end * sr)]) - ref if b.end > b.start else -120.0 for b in bars]
 
 

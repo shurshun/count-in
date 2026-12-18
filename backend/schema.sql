@@ -14,14 +14,19 @@ CREATE TABLE IF NOT EXISTS jobs (
   status TEXT NOT NULL,          -- uploading, queued, running, done, failed, deleted
   duration_s REAL NOT NULL,
   input_bytes INTEGER,
+  track_title TEXT,
+  app_version TEXT,
+  input_uploaded_at INTEGER,
   runpod_id TEXT,
+  dispatch_started_at INTEGER,
   created_at INTEGER NOT NULL,
   started_at INTEGER,
   finished_at INTEGER,
   gpu_seconds REAL,
   error TEXT,
   song_hash TEXT NOT NULL,       -- the app's hash of the source file and model settings
-  cached INTEGER NOT NULL DEFAULT 0
+  cached INTEGER NOT NULL DEFAULT 0,
+  progress TEXT                  -- the worker's last {done, total}, JSON
 );
 
 -- Separated songs kept per token, so the same file never goes through the model twice.

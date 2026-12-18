@@ -9,6 +9,47 @@ from countin import gui
 from countin.core import analyze, daw, songs, tempo, timeline, zones
 
 
+def test_first_attack_protects_pickup_and_music():
+    from countin.core import render
+    sr = 44100
+    pcm = np.full((sr, 2), .04, np.float32)
+    a = analyze.Analysis(np.arange(.047, 4, .5), np.array([.047]), 120., .047, 1., 1., 1., 4)
+    assert analyze.first_attack(pcm, sr, a) is None
+    pcm[round(.036*sr):] = .15
+    assert analyze.first_attack(pcm, sr, a) == pytest.approx(.036, abs=.002)
+    a.pickup_start = .01
+    assert analyze.first_attack(pcm, sr, a) is None
+    a.first_downbeat, a.pickup_start = .8, None
+    pcm[round(.8*sr):] = .6
+    assert analyze.first_attack(pcm, sr, a) is None
+    pcm[:8193] = 0.
+    assert render.leading_silence(pcm, sr) == 8193/sr
+    assert render.leading_silence(pcm[:8193], sr) == 8193/sr
+
+
+@pytest.mark.parametrize("rate", [.90, .95, 1.])
+def test_cut_across_first_beat_uses_surviving_pulse(tmp_path, rate):
+    from countin import loop_audio, take_playback
+    sr = 16000
+    beats = np.arange(.05, 5., .5)
+    a = analyze.Analysis(beats, beats[::4], 120., .05, 1., 1., 1., 4)
+    sections = [tempo.Section(0., 120., "4/4", .05)]
+    t = gui.Track(tmp_path / "clip.wav", a, t0=.05, duration=5., sections=sections,
+                  bars=tempo.bars(sections, beats, .05, 5.), edits=(timeline.Edit(0., .065),))
+    s = gui.Settings("even", 1, "4/4", None, 0., speed=rate, click_all=True, fill=False)
+    clock = loop_audio.edit_clock(t, s)
+    clicks = loop_audio.edited_clicks(t, s, clock)
+    assert clicks[4].time == pytest.approx((.55-.065)/rate)
+    assert clicks[4].time - clicks[3].time == pytest.approx(.5/rate)
+    pcm = np.full((sr*5, 2), .1, np.float32)
+    cue, intro = take_playback.monitor(pcm, sr, t, s, clock, 0., None)
+    assert intro == int(np.ceil(-clicks[0].time*sr))
+    _, base, _, _, _, _, _, state = gui.preview_job(gui.Job(None), t, s, pcm, sr, None, False)
+    assert abs(round(state.seconds_at(.55)*sr)-round(2*sr/rate)) <= 1
+    assert round(state.seconds_at(.55)*sr) == round(intro+clock.output_at(.55)*sr)
+    assert abs(len(base) - intro - round(clock.length*sr)) <= 1
+
+
 def test_no_count_in_starts_from_audio_with_no_clicks(tmp_path):
     sr = 8000
     pcm = np.full((6 * sr, 2), .125, np.float32)

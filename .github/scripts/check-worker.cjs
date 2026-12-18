@@ -1,15 +1,16 @@
 // Exercise the bundled Worker against Wrangler's own local D1 emulator.
 const assert = require("node:assert/strict");
-const { createHash, randomUUID } = require("node:crypto");
+const { createHash, createHmac, randomUUID } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const backend = createRequire(process.cwd() + "/package.json");
 const { Miniflare, convertV4MiniflareOptions } = createRequire(backend.resolve("wrangler"))("miniflare");
 
 async function check() {
+  const signing = randomUUID();
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, scriptPath: "dist/index.js", d1Databases: ["DB"],
-    bindings: { MAX_SECONDS: "720", OVERLAP: "4" },
+    r2Buckets: ["AUDIO"], bindings: { SIGNING_KEY: signing, MAX_SECONDS: "720", OVERLAP: "4" },
   }));
   try {
     const db = await mf.getD1Database("DB");
@@ -31,6 +32,49 @@ async function check() {
     assert.equal((await resumed.json()).status, job.status);
     assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE token_hash = ? AND song_hash = ?")
       .bind(digest, "a".repeat(64) + "-o8").first("n"), 1);
+    const hash = x => createHash("sha256").update(x).digest("hex");
+    const mac = (k, x) => createHmac("sha256", k).update(x).digest("hex");
+    const bucket = await mf.getR2Bucket("AUDIO");
+    const other = randomUUID(), verifier = hash(randomUUID());
+    await db.prepare("INSERT INTO tokens(hash,name,monthly_limit,created_at) VALUES (?, 'listener',0,unixepoch())")
+      .bind(hash(other)).run();
+    const names = ["guitar", "vocals", "bass", "drums", "piano"];
+    const id = "1".repeat(32), higher = "2".repeat(32);
+    const entry = {verifier, sr: 44100, frames: 400, channels: 2, input: hash("source"),
+      parts: Object.fromEntries(names.map(n => [n, hash(n)])), higher: {"8": higher}};
+    for (const n of names) await bucket.put("shared/v1/objects/" + hash(n), n);
+    await bucket.put("shared/v1/catalog.json", JSON.stringify({[id]:entry}));
+    const now = Math.floor(Date.now()/1000);
+    function get(part="", quality=0, signer=other, time=now, proofKey=verifier) {
+      const proof = mac(proofKey, [hash(signer), id, quality, time, part || "lookup"].join("/"));
+      const body = JSON.stringify({id, quality, time, proof});
+      return mf.dispatchFetch("http://localhost/v1/shared" + (part ? "/" + part : ""),
+        { method:"POST", body, headers:{...headers, authorization:"Bearer "+other, "content-length": String(body.length)} });
+    }
+    assert.equal((await mf.dispatchFetch("http://localhost/v1/shared", {method:"POST"})).status, 401);
+    for (const res of [await get("",0,key), await get("",0,other,now-600), await get("",0,other,now,id),
+                       await get("",8), await get("input",2), await get("bass",2,key)])
+      assert.deepEqual(await res.json(), {hit:false});
+    assert.equal((await (await get()).json()).quality, 2);
+    for (const n of names) assert.equal(await (await get(n,2)).text(), n);
+    assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs").first("n"), 1);
+    // An unverified upload must never populate the higher quality cache.
+    for (const input of ["different", "source"]) {
+      const path = "/w/" + job.id + "/complete", exp = now + 60;
+      const sig = mac(signing, ["POST", path, exp].join("\n"));
+      await db.prepare("UPDATE jobs SET runpod_id='gpu', status='running', song_hash=? WHERE id=?")
+        .bind(higher+"-o8", job.id).run();
+      await bucket.put("jobs/"+job.id+"/input.flac", input);
+      for (const n of names) await bucket.put("stems/"+digest+"/"+higher+"-o8/"+n+".flac", n+"8");
+      const done = await mf.dispatchFetch("http://localhost"+path+"?exp="+exp+"&sig="+sig,
+        {method:"POST", headers, body:JSON.stringify({id:"gpu", status:"COMPLETED"})});
+      assert.equal(done.status, 200);
+      assert.equal((await (await get()).json()).quality, input==="source" ? 8 : 2);
+    }
+    assert.equal(await (await get("bass",8)).text(), "bass8");
+    assert.equal(await (await get("bass",2)).text(), "bass");
+    await db.prepare("UPDATE tokens SET revoked_at=unixepoch() WHERE hash=?").bind(hash(other)).run();
+    assert.equal((await get()).status, 401);
   } finally {
     await mf.dispose();
   }

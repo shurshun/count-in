@@ -59,6 +59,100 @@ def test_fit_grid_handles_half_time_intro():
     assert p == pytest.approx(period) and phase == pytest.approx(6.0) and share == 1
 
 
+@pytest.mark.parametrize("width", [3, 4])
+def test_opening_pulse_rejects_subdivisions(width):
+    from countin.core import analyze as an
+
+    period, first = .44, 1.5
+    # After the first two bars the detector starts reporting eighths too.
+    pulses = np.arange(40)
+    extra = np.arange(2 * width, 38) + .5
+    peaks = first + np.sort(np.r_[pulses, extra]) * period
+    downs = first + np.arange(9) * width * period
+    result = an._opening_grid(peaks, downs, period)
+    assert result is not None
+    p, t0, _, _, grouping, agreement = result
+    assert grouping == width and agreement == 1
+    assert p == pytest.approx(period) and t0 == pytest.approx(first)
+
+
+def test_duplicate_bar_labels_cost_confidence_without_halving_the_bar():
+    first, period = .3, .63
+    beats = first + np.arange(40) * period
+    # A second label one pulse late on the first two bars, then half bars.
+    downs = beats[[0, 1, 4, 5, 8, 12, 14, 16, 18]]
+    pcm = impulse_song(first, period, 12)
+    prob = np.ones(50 * 28)
+    # Small performance variation makes the long fit less reliable.
+    beats = beats + np.tile([0., -.014, 0., .014], 10)
+    a = analyze(pcm, SR, (beats, downs, prob))
+    assert a.beats_per_bar == 4
+    assert a.bar_agreement == pytest.approx(4 / 7)
+    assert a.first_downbeat == pytest.approx(first, abs=.001)
+    assert a.alt_downbeat is None
+
+
+def test_dense_intro_needs_four_matching_bars_to_use_half_time():
+    first, period = .25, .36
+    peaks = first + np.arange(64) * period / 2
+    pcm = impulse_song(first, period, 12)
+    prob = np.full(12 * 50, .3)
+    a = analyze(pcm, SR, (peaks, peaks[::8], prob))
+    assert a.period == pytest.approx(period)
+    assert a.beats_per_bar == 4
+    assert a.confidence <= prob.max()
+    short = analyze(pcm, SR, (peaks, peaks[:24:8], prob))
+    assert short.period == pytest.approx(period / 2)
+
+
+def test_short_intro_cannot_override_conflicting_later_phase():
+    from countin.core import analyze as an
+
+    beats = .4 + np.arange(40) * .5
+    assert an._opening_grid(beats, beats[[0, 4, 8, 13, 17, 21]], .5) is None
+    assert an._opening_grid(beats, beats[[0, 4, 8, 12]], .5) is None
+    moved = beats.copy()
+    moved[8:] += .25
+    assert an._opening_grid(moved, beats[::4], .5) is None
+
+
+def test_local_fit_survives_a_missed_beat_and_a_late_fill(monkeypatch):
+    from countin.core import analyze as an, tone
+
+    first, period = 1.5, .435
+    beats = first + np.arange(36) * period
+    downs = beats[::4]
+    # The opening pickup belongs before the first full bar.
+    peaks = np.sort(np.r_[first - period, np.delete(beats, [1, 13, 15]), beats[13] + .5 * period,
+                          beats[15] + .5 * period])
+    song = impulse_song(first - period, period, 12, lead_silence=first-period)
+    raw = peaks, downs, np.ones(50 * 20)
+    native = an.analyze(song, SR, raw)
+    monkeypatch.setattr(tone, "native", None)
+    fallback = an.analyze(song, SR, raw)
+    assert native.first_downbeat == pytest.approx(first, abs=.001)
+    assert native.period == pytest.approx(period)
+    assert native.pickup_start == pytest.approx(first - period, abs=.001)
+    assert native.confidence == pytest.approx(fallback.confidence)
+    assert native.first_downbeat == pytest.approx(fallback.first_downbeat)
+
+
+def test_quiet_entry_requires_both_predictions_and_preserves_weak_warning():
+    from countin.core import analyze as an
+
+    first, period = .25, .66
+    beats = first + np.arange(32) * period
+    beats[1:] -= .045
+    pcm = np.zeros((SR * 2, 2), np.float32)
+    pcm[SR // 4:] = .002
+    raw = beats, beats[::4], np.full(1200, .2)
+    a = analyze(pcm, SR, raw)
+    assert a.first_downbeat == pytest.approx(first, abs=.001)
+    assert a.confidence < an.LOW_CONFIDENCE
+    other = analyze(pcm, SR, (beats, beats[::4] + .04, raw[2]))
+    assert other.first_downbeat < first - .01
+
+
 @pytest.mark.parametrize("false_first", [False, True])
 def test_pickup_does_not_move_the_first_full_bar(false_first):
     pickup, first_bar, period = 0.5, 1.5, 0.5
@@ -902,4 +996,34 @@ def test_changes_newest_first_and_since():
     assert keys == sorted(keys, reverse=True)
     assert [r[0] for r in changes.since("0.8.2", "0.9.1")] == ["0.9.1"]
     assert changes.since("0.10.0", "0.10.0rc1") == []
+    assert [r[0] for r in changes.since("0.12.12.dev168", "0.12.12.dev169")] == ["0.12.12.dev169"]
+    assert [r[0] for r in changes.since("0.12.11", "0.12.12")] == ["0.12.12"]
+    assert not changes.since("0.12.12.dev169", "0.12.12.dev169+local.224")
     assert changes.rich("**a<b** c") == "<b>a&lt;b</b> c"
+def test_eq_match_brings_one_spectrum_to_the_other():
+    from countin.core import eqmatch
+
+    sr = 44100
+    rng = np.random.default_rng(1)
+    noise = lambda: rng.standard_normal(sr * 4) * 0.1
+    gaps = np.repeat(rng.random(16) > 0.3, sr // 4)  # the original guitar rests in a third of the song
+    true = [eqmatch.Move(90, -6.0, 0.707, "low"), eqmatch.Move(400, 5.0, 1.0), eqmatch.Move(2500, -4.0, 1.4),
+            eqmatch.Move(7000, 4.0, 0.707, "high")]
+    target = eqmatch.apply(noise(), sr, true, level_db=-6.0) * gaps
+    source = noise()
+    r = eqmatch.match(source, target, sr)
+    assert 1 <= len(r.moves) <= 6 and all(abs(m.gain_db) <= 6 for m in r.moves)
+    assert abs(r.level_db + 6.0) < 1.5
+    left = eqmatch.bands(target, sr) - eqmatch.bands(eqmatch.apply(source, sr, r.moves, r.level_db), sr)
+    assert np.abs(left).max() < 2.0 and r.left_db < 2.0
+
+
+def test_eq_match_lines_a_take_up_with_the_stem():
+    from countin.core import eqmatch
+
+    sr = 44100
+    rng = np.random.default_rng(2)
+    ref = rng.standard_normal(sr * 6) * np.repeat(rng.random(24) > 0.5, sr // 4)
+    take = np.r_[np.zeros(31234), ref * 0.5][: len(ref)]  # started 0.7 s late
+    assert abs(eqmatch.offset(take, ref, sr) + 31234) <= sr // 1000
+    assert abs(eqmatch.offset(ref[5000:], ref, sr) - 5000) <= sr // 1000

@@ -6,14 +6,14 @@ export const useFocusPoints = (): [number, number, number][] => {
   const lang = useContext(LangContext);
   return [
     [0.5, 0.5, 1],
-    [0.458, 0.170, 2.6],   // tempo track
-    [0.449, 0.211, 3],     // first downbeat
-    [lang === "ru" ? 0.382 : 0.332, 0.115, 2.4], // Guitar Pro import
-    [0.423, 0.626, 2.6],   // count-in pattern
-    [0.350, 0.864, 2.8],   // hi-hat in pauses
-    [0.697, 0.591, 2.8],   // mute guitar
-    [0.663, 0.487, 3],     // speed
-    [0.697, 0.649, 2.8],   // mute vocals
+    [0.456, 0.128, 2.6],   // tempo track
+    [0.449, 0.168, 3],     // first downbeat
+    [lang === "ru" ? 0.421 : 0.368, 0.445, 2.4], // Guitar Pro import
+    [0.423, 0.668, 2.6],   // count-in pattern
+    [0.350, 0.884, 2.8],   // hi-hat in pauses
+    [0.699, 0.631, 2.8],   // mute guitar
+    [0.685, 0.529, 3],     // speed
+    [0.699, 0.685, 2.8],   // mute vocals
     [0.5, 0.5, 1],
   ];
 };

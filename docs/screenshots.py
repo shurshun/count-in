@@ -194,6 +194,11 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             app.processEvents()
             w.grab().save(str(GUIDE / f"window{sfx}.png"))
             w.wave.grab().save(str(GUIDE / f"wave{sfx}.png"))
+            w._edit_tempo_section(w.section_i, w.wave.mapToGlobal(QPoint(40, 40)), span=w.wave.sel)
+            editor = gui.QApplication.activePopupWidget()
+            app.processEvents()
+            editor.grab().save(str(GUIDE / f"tempo-editor{sfx}.png"))
+            editor.reject()
             w.show_busy(_("Разделяю на дорожки"), _(gui.BUSY_WHY["separation"]), 0.44,
                         _("осталось ~{m}:{s:02d}", m=1, s=24), docked=True)
             w.tip_timer.stop()
