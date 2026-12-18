@@ -626,6 +626,28 @@ def test_click_strip_routes_all_lanes_without_separation(wave_window):
     np.testing.assert_array_equal(p._mix_segment(base, p.src[1], 0, sr, [], False), song)
 
 
+def test_pause_even_default_and_explicit_override(wave_window, tmp_path, monkeypatch):
+    w = wave_window
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    s = QSettings()
+    s.setValue("fill/buildup", True)
+    w._load_defaults()
+    assert w.fill_build.value() is False
+    s.setValue("defaults/style", "buildup")
+    assert gui.default_pause_build() is True
+    s.setValue(gui.FILL_BUILD_KEY, False)
+    assert gui.default_pause_build() is False
+    w.current.key = "explicit"
+    assert w.style_seg.value() == "buildup"
+    w.fill_build.group.button(1).click()
+    assert w.fill_build.value() is True
+    w._flush_song()
+    w._load_defaults()
+    assert w.fill_build.value() is False
+    w._restore_song(w.current)
+    assert w.fill_build.value() is True
+
+
 def test_new_song_defaults_are_independent_of_restored_mix(wave_window, tmp_path, monkeypatch):
     w = wave_window
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
@@ -3902,7 +3924,10 @@ def test_eq_transport_song(transport_window, mixer_theme):
             assert output.current and output.current.active
             for _ in range(36):
                 assert np.any(output.current.read())
-            QTest.qWait(85)
+            for _ in range(100):
+                if dlg.play.property("playState") == "pause" and (w.wave.cursor_t or 0) > 0:
+                    break
+                QTest.qWait(10)
             assert dlg.play.property("playState") == "pause"
             at = w.wave.cursor_t
             assert at > 0

@@ -997,6 +997,7 @@ def test_changes_newest_first_and_since():
     assert [r[0] for r in changes.since("0.8.2", "0.9.1")] == ["0.9.1"]
     assert changes.since("0.10.0", "0.10.0rc1") == []
     assert [r[0] for r in changes.since("0.12.12.dev168", "0.12.12.dev169")] == ["0.12.12.dev169"]
+    assert [r[0] for r in changes.since("0.12.11", "0.12.12")] == ["0.12.12"]
     assert not changes.since("0.12.12.dev169", "0.12.12.dev169+local.224")
     assert changes.rich("**a<b** c") == "<b>a&lt;b</b> c"
 def test_eq_match_brings_one_spectrum_to_the_other():

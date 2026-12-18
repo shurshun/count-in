@@ -28,6 +28,45 @@ def http_error(request, code):
     return urllib.error.HTTPError(request.full_url, code, "", None, io.BytesIO(b""))
 
 
+@pytest.mark.parametrize("corrupt", [True, False])
+def test_shared_stems_use_only_cache_routes_and_validate_all_five(monkeypatch, tmp_path, corrupt):
+    import hashlib
+    import hmac
+
+    source = tmp_path / "track.wav"
+    pcm = np.ones((512, 2), dtype=np.float32) * .25
+    sf.write(source, pcm, 44100)
+    sid = stemcache.key(source)
+    verifier = hashlib.sha256(b"count-in:shared:v1\0" + source.read_bytes()).hexdigest()
+    files = {name: cloud._flac(pcm, 44100) for name in ("bass", "drums", "piano", "vocals", "guitar")}
+
+    def send(req, timeout):
+        assert req.method == "POST" and req.full_url.startswith(cloud.API + "/v1/shared")
+        name = req.full_url.removeprefix(cloud.API + "/v1/shared").lstrip("/") or "lookup"
+        body = json.loads(req.data)
+        account = hashlib.sha256(b"other").hexdigest()
+        quality = 0 if name == "lookup" else 2
+        msg = f"{account}/{sid}/{quality}/{body['time']}/{name}".encode()
+        assert body["proof"] == hmac.digest(verifier.encode(), msg, "sha256").hex()
+        if name == "lookup":
+            payload = dict(hit=True, quality=2, frames=len(pcm), channels=2, sr=44100,
+                           parts={k: hashlib.sha256(v).hexdigest() for k,v in files.items()})
+            return response(json.dumps(payload).encode(), "application/json")
+        return response(b"bad" if corrupt and name == "piano" else files[name], "audio/flac")
+
+    monkeypatch.setattr(cloud, "_open", send)
+    cache = {}
+    args = (source, sid, 0, 44100, pcm.shape, lambda *_: None, lambda: False, cache)
+    if corrupt:
+        with pytest.raises(cloud.CloudError, match="checksum"):
+            cloud.shared_parts(*args, token="other")
+        assert not cache
+    else:
+        parts, overlap = cloud.shared_parts(*args, token="other")
+        assert overlap == 2 and cache == files
+        assert all(np.array_equal(v, pcm) for v in parts.values())
+
+
 def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch, tmp_path):
     from countin.core import stemcache
     monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "stems")

@@ -8,6 +8,20 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.12", "2026-12-19", [
+        ("**Playback.** Start on any count-in beat, switch speed sooner and try 95%. The beat grid follows fills more closely. Trim the intro and the count-in follows the first attack.",
+         "**Воспроизведение.** Начинай с любой доли отсчёта, быстрее меняй скорость и попробуй 95%. Метроном точнее следует за сбивками. При обрезке вступления отсчёт подстраивается под первую атаку."),
+        ("**Editing.** Set one tempo for the song or edit individual sections. Set selection edges with I and O, add fades and collapse cuts. Pauses now default to even clicks. Saved patterns are preserved.",
+         "**Монтаж.** Задай темп для всей песни или отдельных участков. Ставь границы выделения клавишами I и O, добавляй фейды и сворачивай вырезанные участки. По умолчанию в паузах звучат ровные удары. Сохранённые настройки остаются в силе."),
+        ("**Record and reamp.** Choose interface channels, record DI and Wet together or separately, compare takes and loop a DI through your processor. Compare both guitars with Guitar Match.",
+         "**Запись и реампинг.** Выбирай каналы интерфейса, записывай DI и Wet вместе или по отдельности, сравнивай дубли и отправляй DI в процессор по кругу. Сравнить звучание гитар поможет Guitar Match."),
+        ("**Mixer.** Your guitar has its own channel. Move a muted fader to bring a track back. Control playback in the EQ window.",
+         "**Микшер.** У твоей гитары свой канал. Сдвинь ползунок приглушённой дорожки, чтобы включить её с новой громкостью. Управлять воспроизведением можно прямо в окне EQ."),
+        ("**Library.** Separate songs locally in the background and set a cache limit. Count-In checks for ready stems before processing a song again.",
+         "**Библиотека.** Разделяй песни локально в фоне и выбирай размер кэша. Перед повторным разделением программа проверяет, есть ли готовые дорожки."),
+        ("**Save.** Edit file names and folders, sample rate, bit depth or MP3 bitrate in the export window. Fixed MP3 export with embedded artwork.",
+         "**Сохранение.** Меняй имя, папку, частоту дискретизации, разрядность или битрейт MP3 в окне экспорта. Исправили сохранение MP3 с обложками."),
+    ]),
     ("0.12.12.dev171", "2026-12-18", [
         ("**Tempo and meter.** Edit the BPM below the tempo track and preview the beat grid. Set one tempo for the entire song without losing meter changes.",
          "**Темп и размер.** Меняй BPM прямо под темпо-треком и проверяй сетку на волне. Можно задать единый темп на всю песню с сохранением смен размера."),
@@ -382,4 +396,5 @@ def since(seen: str, current: str) -> list:
     def key(version):
         dev = re.search(r"\.dev(\d+)", version)
         return (*version_key(version), int(dev[1]) if dev else float("inf"))
-    return [r for r in RELEASES if key(seen) < key(r[0]) <= key(current)]
+    return [r for r in RELEASES if key(seen) < key(r[0]) <= key(current)
+            and (".dev" in current or ".dev" not in r[0])]

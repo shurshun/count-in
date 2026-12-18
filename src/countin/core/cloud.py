@@ -6,6 +6,7 @@ nothing from the monthly limit. Parts come back as 16-bit FLAC, the same as the 
 """
 
 import hashlib
+import hmac
 import http.client
 import io
 import ipaddress
@@ -303,6 +304,82 @@ def me(token: str | None = None) -> dict:
 def report(payload: dict) -> dict:
     """Sends a bug report; it needs no key, the server limits how many one address may send."""
     return _call("POST", "/v1/report", "", payload)
+
+
+def shared_verifier(source, cancelled=lambda: False):
+    """Separate from the public lookup key. Never transmitted by listeners."""
+    digest = hashlib.sha256(b"count-in:shared:v1\0")
+    with source.open("rb") as file:
+        while chunk := file.read(1024 * 1024):
+            if cancelled():
+                raise Cancelled
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def shared_request(token, verifier, source_id, quality, part="lookup"):
+    stamp = int(time.time())
+    account = hashlib.sha256(token.encode()).hexdigest()
+    msg = f"{account}/{source_id}/{quality}/{stamp}/{part}".encode()
+    return {"id": source_id, "quality": quality, "time": stamp,
+            "proof": hmac.digest(verifier.encode(), msg, "sha256").hex()}
+
+
+def shared_parts(source, source_id, quality, sr, shape, report, cancelled, cache_flac, *, token=None):
+    """A cache-only lookup. It never posts a job, sends audio or consumes credits."""
+    import soundfile as sf
+    from ..i18n import _
+
+    token = token or key()
+    if not token:
+        raise CloudError("no key")
+    proof_key = shared_verifier(source, cancelled)
+    payload = shared_request(token, proof_key, source_id, quality)
+    try:
+        info = _call("POST", "/v1/shared", token, payload)
+    except CloudError as exc:
+        if str(exc).split(" ", 1)[0] == "404":  # server predating the shared catalog
+            return None
+        raise
+    if not info.get("hit"):
+        return None
+    chosen = info.get("quality")
+    files = info.get("parts", {})
+    if (chosen not in OVERLAPS or quality not in (0, chosen)
+            or set(files) != {"guitar", "vocals", "bass", "piano", "drums"}
+            or (info.get("frames"), info.get("channels")) != shape or info.get("sr") != sr):
+        raise CloudError("unexpected shared stem metadata")
+
+    def fetch(name):
+        if cancelled():
+            raise Cancelled
+        body = shared_request(token, proof_key, source_id, chosen, name)
+        def check(*_):
+            if cancelled():
+                raise Cancelled
+        data = _call("POST", "/v1/shared/" + name, token, body, progress=check)
+        if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != files[name]:
+            raise CloudError("shared stem checksum mismatch")
+        with sf.SoundFile(io.BytesIO(data)) as audio:
+            if (audio.format != "FLAC" or audio.subtype != "PCM_16" or audio.samplerate != sr
+                    or (audio.frames, audio.channels) != shape):
+                raise CloudError("invalid shared audio")
+            pcm = audio.read(dtype="float32", always_2d=True)
+            if pcm.shape != shape:
+                raise CloudError("truncated shared audio")
+        return name, pcm, data
+
+    title = _("Дорожки этой песни уже есть на сервере") + f" · {chosen}×"
+    report(title, 0, len(files))
+    parts, compressed = {}, {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for future in as_completed([pool.submit(fetch, name) for name in files]):
+            name, parts_out, data = future.result()
+            parts[name], compressed[name] = parts_out, data
+            report(title, len(parts), len(files))
+    if cache_flac is not None:
+        cache_flac.update(compressed)
+    return parts, chosen
 
 
 def _flac(x: np.ndarray, sr: int) -> bytes:

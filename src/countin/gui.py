@@ -1347,7 +1347,17 @@ OUT_DIR, OUT_GROUP = "output/dir", "output/group"
 OUT_REVEAL = "output/reveal"
 FILL_KEY = "fill/enabled"
 UPDATE_CHANNEL_KEY = "updates/channel"
-FILL_BUILD_KEY = "fill/buildup"
+FILL_BUILD_KEY = "defaults/pause_buildup"  # old fill/buildup also stored incidental UI state
+
+
+def default_pause_build():
+    st = QSettings()
+    if st.contains(FILL_BUILD_KEY):
+        return pref_bool(FILL_BUILD_KEY, False)
+    # Only Save as default wrote defaults/style together with the legacy flag.
+    return st.contains("defaults/style") and pref_bool("fill/buildup", False)
+
+
 PREROLL_KEY = "click/preroll"
 GEOMETRY_KEY = "window/geometry"
 SCALE_KEY = "editor/scale"
@@ -3014,10 +3024,10 @@ class PrefsDialog(CredentialDialog):
             g4.addWidget(self.cloud, 0, 0, 1, 2)
             g4.addWidget(QLabel(_("Перекрытие"), objectName="field"), 1, 0)
             self.overlap = QComboBox()
-            for n, text in ((2, _("2 · быстрее")), (4, "4"), (8, _("8 · чище"))):
+            for n, text in ((0, _("Авто · готовые дорожки")), (2, _("2 · быстрее")), (4, "4"), (8, _("8 · чище"))):
                 self.overlap.addItem(text, n)
             self.overlap.setCurrentIndex(self.overlap.findData(cloud_overlap()))
-            self.overlap.setToolTip(_("Сколько раз модель слушает каждый момент песни. Больше даёт чуть чище дорожки и дольше разделение. Новое значение действует на песни, открытые после смены; дорожки каждого значения хранятся отдельно."))
+            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества."))
             self.overlap.currentIndexChanged.connect(lambda _i: QSettings().setValue(CLOUD_OVERLAP, self.overlap.currentData()))
             g4.addWidget(self.overlap, 1, 1)
             self.cloud_l = QLabel(_("проверяю ключ…"), objectName="field", wordWrap=True)
@@ -4778,7 +4788,7 @@ class Window(QMainWindow):
         self.fill = Switch(_("Заполнение пауз"), pref_bool(FILL_KEY, True))
         self.fill.setToolTip(_("Заполнять тихие такты выбранным звуком"))
         self.fill_build = Segmented([(_("Ровный"), False), (_("Нарастание"), True)],
-                                    pref_bool(FILL_BUILD_KEY, False), stretch=True, rounded=True)
+                                    default_pause_build(), stretch=True, rounded=True)
         self.fill_build.setAccessibleName(_("Рисунок"))
         self._line(v, QLabel(_("Паузы"), objectName="cardTitle"), None, self.fill,
                    self._icon_button("reset", _("Сбросить настройки пауз"), self._reset_pauses))
@@ -6451,7 +6461,7 @@ class Window(QMainWindow):
         st = QSettings()
         with QSignalBlocker(self.fill), QSignalBlocker(self.fill_voice), QSignalBlocker(self.fill_db):
             self.fill.setChecked(pref_bool(FILL_KEY, True))
-            self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
+            self.fill_build.set_value(default_pause_build())
             self._restore_fill_sound(st.value(DEFAULTS + "fill_voice"), st.value(DEFAULTS + "fill_db", 0),
                                      st.value(DEFAULTS + "fill_bars", -1, type=int))
         try:
@@ -8033,7 +8043,7 @@ class Window(QMainWindow):
                                  st.value(DEFAULTS + "fill_bars", -1, type=int))
         for key, value in song_defaults().items():
             self.apply_song_option(key, value)
-        self.fill_build.set_value(pref_bool(FILL_BUILD_KEY, False))
+        self.fill_build.set_value(default_pause_build())
         if st.value(DEFAULTS + "style") is None:
             return
 

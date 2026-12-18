@@ -1,3 +1,4 @@
+import { promote, shared } from "./shared";
 import { admin } from "./admin";
 import { KEEP_INPUT_S, inputKey } from "./input";
 
@@ -180,9 +181,19 @@ async function create(env: Env, t: Token, req: Request) {
     return fail(400, "invalid request_id");
   // A replay after a lost response resolves to the same primary key, scoped to the caller's token.
   const id = body.request_id ? (await sha256(`${t.hash}/job/${body.request_id}`)).slice(0, 32) : crypto.randomUUID();
-  const resume = (j: any) => j.song_hash === hash && j.duration_s === dur
-    ? jobResponse(j)
-    : fail(409, "request_id already used for different audio or separation settings");
+  const uploadCutoff = now() - KEEP_INPUT_S;
+  const resume = (j: any) => {
+    if (j.song_hash !== hash || j.duration_s !== dur)
+      return fail(409, "request_id already used for different audio or separation settings");
+    if (j.status === "uploading" && (j.input_uploaded_at ?? j.created_at) <= uploadCutoff)
+      return json({ id: j.id, status: "failed", error: "input upload expired" });
+    return jobResponse(j);
+  };
+  const inFlight = "(status IN ('queued', 'running') OR (status = 'uploading' AND COALESCE(input_uploaded_at, created_at) > ?))";
+  const active = () => env.DB.prepare(`SELECT * FROM jobs WHERE token_hash = ? AND song_hash = ? AND duration_s = ?
+    AND ${inFlight}
+    ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, created_at, id LIMIT 1`)
+    .bind(t.hash, hash, dur, uploadCutoff).first();
   if (body.request_id) {
     const existing = await job(env, t, id);
     if (existing) return resume(existing);
@@ -192,8 +203,8 @@ async function create(env: Env, t: Token, req: Request) {
     : null;
   const version = typeof body.app_version === "string" ? body.app_version.trim() : "";
   const appVersion = /^[0-9][0-9A-Za-z.!+-]{0,63}$/.test(version) ? version : null;
-  const kept = await env.DB.prepare("SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?").bind(t.hash, hash).first();
-  if (kept) {
+  const kept = () => env.DB.prepare("SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?").bind(t.hash, hash).first();
+  const fromCache = async () => {
     const [, inserted] = await env.DB.batch([
       env.DB.prepare("UPDATE songs SET accessed_at = ? WHERE token_hash = ? AND song_hash = ?").bind(now(), t.hash, hash),
       env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, finished_at, song_hash, cached, track_title, app_version)
@@ -203,21 +214,32 @@ async function create(env: Env, t: Token, req: Request) {
     if (!inserted.meta.changes) return resume(await job(env, t, id));
     note(`${t.name}: song found in the cache, no upload`, { user: t.name, job: id, song_s: Math.round(dur), overlap });
     return json({ id, status: "done", cached: true, stems: stemLinks(id) }, 201);
-  }
+  };
+  if (await kept()) return fromCache();
+  const pending = await active();
+  if (pending) return resume(pending);
   if (dur > Number(env.MAX_SECONDS)) note(`${t.name}: song too long`, { user: t.name, song_s: Math.round(dur) });
   if (dur > Number(env.MAX_SECONDS)) return fail(413, "song too long", { max_seconds: Number(env.MAX_SECONDS) });
   if ((await used(env, t)) >= t.monthly_limit) {
-    if (body.request_id) {
-      const existing = await job(env, t, id);
-      if (existing) return resume(existing);
-    }
+    const existing = await job(env, t, id) ?? await active();
+    if (existing) return resume(existing);
+    if (await kept()) return fromCache();
     note(`${t.name}: monthly limit reached`, { user: t.name, limit: t.monthly_limit });
     return fail(429, "monthly limit reached", { limit: t.monthly_limit });
   }
   const inserted = await env.DB.prepare(`INSERT INTO jobs (id, token_hash, status, duration_s, created_at, song_hash, track_title, app_version)
-                        VALUES (?, ?, 'uploading', ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
-    .bind(id, t.hash, dur, now(), hash, title, appVersion).run();
-  if (!inserted.meta.changes) return resume(await job(env, t, id));
+                        SELECT ?, ?, 'uploading', ?, ?, ?, ?, ?
+                        WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE token_hash = ? AND song_hash = ? AND duration_s = ?
+                          AND ${inFlight})
+                        AND NOT EXISTS (SELECT 1 FROM songs WHERE token_hash = ? AND song_hash = ?)
+                        ON CONFLICT(id) DO NOTHING`)
+    .bind(id, t.hash, dur, now(), hash, title, appVersion, t.hash, hash, dur, uploadCutoff, t.hash, hash).run();
+  if (!inserted.meta.changes) {
+    const existing = await job(env, t, id) ?? await active();
+    if (existing) return resume(existing);
+    if (await kept()) return fromCache();
+    return fail(503, "separation state changed, retry");
+  }
   note(`${t.name}: new song, waiting for the upload`, { user: t.name, job: id, song_s: Math.round(dur), overlap });
   return json({ id, status: "uploading", upload: `/v1/jobs/${id}/input`, max_bytes: MAX_INPUT_BYTES }, 201);
 }
@@ -324,6 +346,10 @@ async function recordRunpodStatus(env: Env, j: any, r: any, source: "poll" | "we
   if (!ended) {
     await env.RUNPOD_QUEUE.send({ id: j.id, op: "poll" }, { delaySeconds: POLL_S });
     return;
+  }
+  if (next === "done") {
+    try { await promote(env, j); }
+    catch { console.warn("Optional shared cache promotion failed"); }
   }
   note(`${j.name}: separation ${next === "done" ? "finished" : "failed"}`, { user: j.name, job: j.id, status: next,
     gpu_s: gpuSeconds, wait_s: now() - j.started_at, worker: r.workerId ?? null, source, error });
@@ -492,6 +518,8 @@ export default {
         return fail(401, "invalid or revoked key");
       }
       if (p[1] === "me" && req.method === "GET") return await me(env, t);
+      if (p[1] === "shared" && req.method === "POST" && p.length <= 3)
+        return await shared(env, t.hash, req, p[2]);
       if (p[1] === "music") return await music(env, t, req, url);
       if (p[1] !== "jobs") return fail(404, "not found");
       if (p.length === 2 && req.method === "POST") return await create(env, t, req);

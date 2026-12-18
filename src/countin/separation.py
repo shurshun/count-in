@@ -63,10 +63,10 @@ def cloud_overlap() -> int:
     from .core import cloud
 
     try:
-        v = int(QSettings().value(CLOUD_OVERLAP, 8))
+        v = int(QSettings().value(CLOUD_OVERLAP, 0))
     except (TypeError, ValueError):
         v = 8
-    return v if v in cloud.OVERLAPS else 8
+    return v if v in (0, *cloud.OVERLAPS) else 8
 
 
 def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None, *,
@@ -88,7 +88,22 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             title = tags.get("title", "").strip()
             artist = tags.get("artist", "").strip()
             track_title = " — ".join(filter(None, (artist, title))) if title else song.name
-            overlap = cloud_overlap()
+            quality = cloud_overlap()
+            local_key = (stem_keys or {}).get(2) or stemcache.key(song, 2)
+            shared = cloud.shared_parts(song, local_key, quality, sr, pcm.shape, job.report,
+                                        job.cancelled.is_set, cache_flac)
+            if shared is not None:
+                parts, chosen = shared
+                # The GPU input is normalized to fit PCM16, local 2x seeds are not.
+                if chosen > 2 and pcm.size:
+                    peak = max(float(pcm.max()), -float(pcm.min()))
+                    if peak > 1.0:
+                        for part in parts.values():
+                            part *= peak
+                        if cache_flac is not None:
+                            cache_flac.clear()
+                return parts, chosen, False
+            overlap = quality or 8
             key = (stem_keys or {}).get(overlap) or stemcache.key(song, overlap)
             st = cloud.separate(pcm, sr, key, job.report, job.cancelled.is_set, overlap,
                                 track_title=track_title, cache_flac=cache_flac,
@@ -198,9 +213,12 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False)
     job.report(_("Разделение на дорожки"))
     requested_overlap = cloud_overlap() if cloud_on() else None
     try:
-        k = t.stem_keys.get(requested_overlap) or stemcache.key(t.path, requested_overlap)
         with job.local_work(_("Чтение дорожек из кэша")):
-            st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
+            for quality in ((8, 4, 2) if requested_overlap == 0 else (requested_overlap,)):
+                k = t.stem_keys.get(quality) or stemcache.key(t.path, quality)
+                st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
+                if st is not None:
+                    break
     except Cancelled:
         raise
     except Exception:

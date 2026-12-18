@@ -58,7 +58,7 @@ button.danger { color: var(--bad); }
 details summary { cursor: pointer; } pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 6px 0 0; max-height: 360px; overflow: auto; }
 .token { font: 13px ui-monospace, Menlo, monospace; word-break: break-all; padding: 10px; border: 1px dashed var(--accent); border-radius: 8px; }
 </style></head><body><main>
-<nav><b>Count-In admin</b><a href="/admin">Ключи</a><a href="/admin/jobs">Разделения</a><a href="/admin/reports">Отчёты</a></nav>
+<nav><b>Count-In admin</b><a href="/admin">Ключи</a><a href="/admin/jobs">Разделения</a><a href="/admin/music">Поиск музыки</a><a href="/admin/reports">Отчёты</a></nav>
 ${body}</main></body></html>`, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
@@ -232,6 +232,57 @@ async function signedIn(env: Env, req: Request): Promise<boolean> {
   return !!c && c === (await sha256(`admin/${env.ADMIN_KEY}`));
 }
 
+interface ProviderStats {
+  configured?: boolean;
+  state: "idle" | "ok" | "degraded" | "paused" | "probing" | "retry";
+  healthy: boolean | null;
+  retry_in: number;
+  calls: number;
+  errors: number;
+  average_ms: number | null;
+  hits: number;
+  last_ok: number | null;
+}
+
+async function musicStats(env: Env): Promise<Response> {
+  const title = "Поиск музыки";
+  const heading = `<h1>${title}</h1>`;
+  try {
+    if (!env.MUSIC_SECRET || !env.MUSIC_ORIGIN) throw new Error();
+    const response = await fetch(new URL("/import/admin/connectors", env.MUSIC_ORIGIN), {
+      headers: { "x-music-secret": env.MUSIC_SECRET, "x-music-owner": "0".repeat(64) },
+      redirect: "error", signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error();
+    const { since, providers } = await response.json<{ since: number; providers: Record<string, ProviderStats> }>();
+    const rows = Object.entries({ jackett: "Jackett · RuTracker", prowlarr: "Prowlarr · RuTor",
+      nnmclub: "Prowlarr · NNM-Club" }).map(([key, name]) => {
+      const p = providers[key];
+      if (!p || p.configured === false) {
+        const state = p?.healthy === false ? "Сервис недоступен" : "Не подключён";
+        return `<tr><td><b>${name}</b></td><td><span class="pill warn">${state}</span></td>
+          <td colspan="6" class="muted">${key === "nnmclub" ? "Нужен NoNaMe ClubL с авторизацией" : "—"}</td></tr>`;
+      }
+      const label = { idle: "Нет запросов", ok: "Работает", paused: `Пауза · ${p.retry_in} с`,
+        retry: "Ждёт проверки", probing: "Проверяется", degraded: "Есть ошибки" }[p.state];
+      const success = p.calls ? (100 * (p.calls - p.errors) / p.calls).toFixed(1) + "%" : "—";
+      const tone = !p.healthy || p.state === "paused" ? "bad" : p.state === "ok" ? "ok" : "warn";
+      return `<tr><td><b>${name}</b></td><td><span class="pill ${tone}">${esc(p.healthy === false ? "Сервис недоступен" : label)}</span></td>
+        <td class="num">${esc(p.calls)}</td><td class="num">${esc(success)}</td><td class="num">${esc(p.errors)}</td>
+        <td class="num">${p.average_ms == null ? "—" : esc(p.average_ms) + " мс"}</td>
+        <td class="num">${esc(p.hits)}</td><td>${when(p.last_ok) || "—"}</td></tr>`;
+    });
+    return page(title, heading + `<p class="sub">С запуска сервера ${when(since)} UTC · <a href="/admin/music">Обновить</a></p>
+      <div class="card scroll"><table><thead><tr><th>Источник</th><th>Состояние</th><th class="num">Запросы</th>
+      <th class="num">Успешно</th><th class="num">Ошибки</th><th class="num">Среднее время</th>
+      <th class="num">Из кэша</th><th>Последний успех (UTC)</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>
+      <p class="sub">Каждая попытка обращения к источнику учитывается отдельно. Ответ без совпадений считается успешным.
+      Попадания в кэш и отменённые запросы в расчёт не входят.</p>`);
+  } catch {
+    return page(title, heading + '<p>Статистика временно недоступна. <a href="/admin/music">Повторить</a></p>', 503);
+  }
+}
+
 export async function admin(env: Env, req: Request, url: URL): Promise<Response> {
   const p = url.pathname.split("/").filter(Boolean).slice(1);
   if (p[0] === "login" && req.method === "POST") {
@@ -244,6 +295,7 @@ export async function admin(env: Env, req: Request, url: URL): Promise<Response>
     return redirect("/admin", `${COOKIE}=${value}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000`);
   }
   if (!(await signedIn(env, req))) return LOGIN();
+  if (req.method === "GET" && p.length === 1 && p[0] === "music") return musicStats(env);
   if (req.method === "GET" && p.length === 3 && p[0] === "jobs" && p[2] === "input")
     return downloadInput(env, p[1]);
   if (p[0] === "logout") return redirect("/admin", `${COOKIE}=; Path=/admin; Max-Age=0`);
