@@ -130,6 +130,65 @@ def _covers(cached, i0: int, i1: int) -> bool:
     return bool(cached) and cached[0] <= i0 and cached[0] + len(cached[1]["guitar"]) >= i1
 
 
+def prepare_library(job, paths):
+    """Prepare only local stems. Never open a song in the editor or consult cloud credentials."""
+    from .core import stemcache
+    from .export import source_revision
+
+    names = tuple(name for name, *_ in PARTS)
+    verified, failed = set(), []
+    created = 0
+
+    def readable(key, pcm, sr):
+        import soundfile as sf
+        try:
+            parts = stemcache.load(key, names, len(pcm), parallel=False)
+            return parts is not None and all(
+                parts[name].shape == pcm.shape and sf.info(stemcache.folder() / key / (name + ".flac")).samplerate == sr
+                for name in names)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def prepare(path, label):
+        revision = source_revision(path)
+        key = stemcache.source_keys(path, job.check_cancel)[1][None]
+        if key in verified:
+            return False
+        with job.local_work(label):
+            pcm, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True)
+            cached = readable(key, pcm, info.sr)
+        job.check_cancel()
+        if not cached:
+            parts, _, _ = _stems(job, pcm, info.sr, label)
+            job.check_cancel()
+            if source_revision(path) != revision:
+                raise RuntimeError("source changed during separation")
+            with job.local_work(label):
+                stemcache.save(key, parts, info.sr, check_cancel=job.check_cancel)
+                del parts
+                if not readable(key, pcm, info.sr):
+                    raise RuntimeError("stem cache verification failed")
+        verified.add(key)
+        return not cached
+
+    for n, path in enumerate(paths, 1):
+        label = f"{n}/{len(paths)} · {path.stem}"
+        job.report(label)
+        try:
+            created += prepare(path, label)
+        except Cancelled:
+            raise
+        except Exception:
+            job.check_cancel()
+            log.exception("library separation failed on item %d", n)
+            failed.append(path.name)
+    # Pruning a later song can evict one of the earlier ones.
+    present = sum(all((stemcache.folder() / k / (name + ".flac")).is_file() for name in names) for k in verified)
+    log.info("library local stems: %d ready, %d created, %d failed, %d evicted",
+             present, created, len(failed), len(verified) - present)
+    return present, created, failed, len(verified) - present
+
+
 def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False):
     """Separates the whole song in the background right after it opens, or takes the stems from the disk cache
     when the song was separated before. Returns (track, (0, stems), from the cache)."""

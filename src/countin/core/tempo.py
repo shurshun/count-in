@@ -29,6 +29,17 @@ class Section:
         return 60 / self.bpm
 
 
+def constant_tempo(sections, first, bpm):
+    """Keep the entrance and metre changes on one pulse grid."""
+    result = []
+    for s in sections:
+        if result and s.meter == result[-1].meter:
+            continue
+        anchor = first if not result else first + math.ceil((s.start - first) * bpm / 60 - 1e-8) * 60 / bpm
+        result.append(replace(s, bpm=bpm, anchor=anchor, shift=0., fixed=True, certain=True))
+    return result
+
+
 def index(sections, t):
     return max(0, bisect_right([s.start for s in sections], t) - 1)
 

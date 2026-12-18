@@ -38,8 +38,10 @@ def decorate(dialog, width=600, *, reusable=False):
         QListWidget::item {{ padding:6px; border-radius:8px; color:{ink}; }}
         QListWidget::item:selected {{ background:{accent}; color:{on}; }}
         QPushButton {{ color:{ink}; background:{inset}; border:1px solid {edge};
-                       border-radius:14px; padding:6px 13px; min-height:18px; font-weight:550; }}
+                       border-radius:9px; padding:6px 13px; min-height:18px; font-weight:550; }}
+        QPushButton[dialogAction=true] {{ min-height:22px; font-size:14px; font-weight:600; }}
         QPushButton:hover {{ border-color:{accent}; }}
+        QPushButton:pressed {{ background:rgba(128,145,166,65); }}
         QPushButton#go, QPushButton:checked {{ background:{accent}; color:{on}; border-color:{accent}; }}
         QPushButton#record {{ background:#c73749; color:white; }}
         QPushButton:disabled, QPushButton#record:disabled, QPushButton#go:disabled {{
@@ -71,7 +73,7 @@ def close_button(window):
                          cursor=Qt.PointingHandCursor, clicked=window.close)
     button.setStyleSheet("QPushButton#dialogClose {border:1px solid rgba(128,145,166,125);"
                          "min-height:34px; max-height:34px;"
-                         "border-radius:18px; padding:0 14px; font-size:14px; font-weight:600;"
+                         "border-radius:9px; padding:0 14px; font-size:14px; font-weight:600;"
                          "background:rgba(128,145,166,25)}"
                          "QPushButton#dialogClose:hover {border-color:palette(highlight)}"
                          "QPushButton#dialogClose:pressed {background:rgba(128,145,166,65)}")
@@ -688,7 +690,7 @@ def changes(w):
     steps = past+[w.undo_base]+list(reversed(w.redo_stack))
     items.addItem(_("Начало истории"))
     groups = [(_("Темп"),(0,1,2,6)),(_("Паузы"),(3,4)),(_("Метки"),(5,)),
-              (_("Монтаж"),(7,8)),(_("Петля"),(9,11,12,13)),("Guitar Pro",(10,14))]
+              (_("Монтаж"),(7,8,15)),(_("Петля"),(9,11,12,13)),("Guitar Pro",(10,14))]
     for i, (a,b) in enumerate(zip(steps,steps[1:]),1):
         what = " · ".join(name for name,keys in groups if any(a[j]!=b[j] for j in keys))
         details = []

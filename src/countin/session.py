@@ -49,6 +49,12 @@ class Track:
     saved_loops: tuple[timeline.Loop, ...] = ()
     guitar_import: GuitarProImport | None = None
     legacy_guitar_import: bool = False  # older song files did not record marker ownership
+    fades: tuple[timeline.Fade, ...] = ()
+    hide_cuts: bool = False
+
+    @property
+    def fade_key(self):
+        return (self.cut_fade_ms, self.fades) if self.fades else self.cut_fade_ms
 
 
 COUNT_VOICE_DEFAULT = "hihat"

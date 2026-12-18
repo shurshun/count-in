@@ -183,9 +183,9 @@ QPushButton[seg="first"] { border-top-left-radius: 6px; border-bottom-left-radiu
 QPushButton[seg="last"] { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
 QPushButton[seg]:checked { background: @ACCENT@; color: @ACCENT_TEXT@; border-color: @ACCENT@; }
 QPushButton#primary { background: @ACCENT@; color: @ACCENT_TEXT@; border: none;
-                      border-radius: 9px; padding: 8px 26px; font-size: 15px; font-weight: 600; min-height: 22px; }
+                      border-radius: 9px; padding: 7px 20px; font-size: 14px; font-weight: 600; min-height: 22px; }
 QPushButton#primary:disabled { background: rgba(127,127,127,0.25); }
-QPushButton#tool { border: 1px solid @BORDER@; border-radius: 9px; padding: 8px 18px; font-size: 15px;
+QPushButton#tool { border: 1px solid @BORDER@; border-radius: 9px; padding: 6px 14px; font-size: 14px; font-weight:600;
                    background: @CARD@; min-height: 22px; }
 QFrame#editTools { background:@CARD@; border:1px solid @BORDER@; border-radius:11px; }
 QFrame#editGroup { background:rgba(64,133,245,.13); border-radius:19px; }
@@ -225,7 +225,9 @@ QFrame#console QPushButton[seg]:!checked { background:transparent; }
 QFrame#console QPushButton[seg]:!checked:enabled:hover { background:rgba(127,127,127,.14); }
 QFrame#console QPushButton#solo { border:1px solid @BORDER@; border-radius:14px; padding:0; }
 QFrame#console QPushButton#solo:checked { background:@ACCENT@; color:@ACCENT_TEXT@; }
-QPushButton#tool:disabled { color: gray; }
+QPushButton#tool:hover { border-color:@ACCENT@; }
+QPushButton#tool:pressed { background:rgba(128,145,166,65); }
+QPushButton#tool:disabled { color: @FIELD@; }
 QPushButton#headBtn { border: 1px solid @BORDER@; border-radius: 9px; background: rgba(127,127,127,0.10);
                       font-size: 14px; font-weight: 600; min-height: 28px; padding: 0 12px; }
 QPushButton#headBtn:hover { background: rgba(127,127,127,0.22); }
@@ -1733,36 +1735,185 @@ class TempoSpin(QDoubleSpinBox):
         super().focusInEvent(event)
         if event.reason() == Qt.MouseFocusReason:
             # The line edit places the cursor after the spin box receives focus.
-            QTimer.singleShot(0, self.selectAll)
+            QTimer.singleShot(0, self, self.selectAll)
+
+
+class PauseWave(QWidget):
+    """Show the section or pause grid over the original audio."""
+    def __init__(self, env, start, end):
+        super().__init__(objectName="well")
+        self.env = env[round(start*1000):round(end*1000)] if env is not None else None
+        self.start, self.end = start, end
+        self.marks = []
+        self.setFixedHeight(82)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        dark = is_dark(QApplication.instance())
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#121e2c" if dark else "#eaf1f9"))
+        p.drawRoundedRect(self.rect(), 9, 9)
+        w = self.width() - 24
+        if w <= 0 or self.end <= self.start:
+            return
+        p.setPen(QColor("#6589a7" if dark else "#87a9c7"))
+        p.drawLine(12, 41, 12+w, 41)
+        if self.env is not None and len(self.env):
+            idx = np.arange(w) * len(self.env) // w
+            peaks = np.maximum.reduceat(self.env, idx)
+            p.drawLines([QLineF(12+x, 41-h, 12+x, 41+h) for x, h in enumerate(32*peaks)])
+        accent = accent_color(QApplication.instance())
+        marks = self.marks
+        if len(marks) * 7 > w:
+            marks = [(sec, first) for sec, first in marks if first]
+            marks = marks[::max(1, math.ceil(len(marks) * 7 / w))]
+        for sec, first in marks:
+            x = 12 + w * (sec - self.start) / (self.end - self.start)
+            h = 31 if first else 18
+            p.setPen(QPen(ORANGE if first else accent, 3 if first else 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QLineF(x, 41-h, x, 41+h))
 
 
 class ZoneDialog(QDialog):
-    """Tempo and beats per bar of one pause; reset goes back to the detected bars."""
-
-    def __init__(self, parent, start: float, end: float, bpm: float, beats: int, count_in: bool = False):
+    def __init__(self, parent, start, end, bpm, beats, count_in=False, *, zone=None):
         super().__init__(parent)
         self.setWindowTitle(_("Пауза {a}–{b}", a=fmt_short(start), b=fmt_short(end)))
+        studio.decorate(self, 594, reusable=True)
         self.removed = self.reset = False
-        g = QGridLayout(self)
-        self.bpm = TempoSpin(minimum=30, maximum=320, decimals=1, value=bpm, suffix=" BPM")
-        self.beats = QSpinBox(minimum=1, maximum=12, value=beats)
-        g.addWidget(QLabel(_("Темп"), objectName="field"), 0, 0)
-        g.addWidget(self.bpm, 0, 1)
-        g.addWidget(QLabel(_("Долей в такте"), objectName="field"), 1, 0)
-        g.addWidget(self.beats, 1, 1)
-        self.count_in = QCheckBox(_("Отсчёт перед вступлением"), checked=count_in)
+        self.taps = []
+        self.original = bpm, beats
+        self.zone = zone
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 15, 18, 15)
+        v.setSpacing(13)
+        studio.row(v, QLabel(fmt_short(start)), None, QLabel(fmt_short(end-start), objectName="secondary"),
+                   None, QLabel(fmt_short(end)))
+        self.preview = PauseWave(getattr(getattr(parent, "wave", None), "env", None), start, end)
+        v.addWidget(self.preview)
+        self.bpm = TempoSpin(minimum=30, maximum=320, decimals=1, value=bpm, keyboardTracking=False,
+                             alignment=Qt.AlignCenter, accessibleName=_("Темп"))
+        self.bpm.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.bpm.setFixedSize(135, 48)
+        self.bpm.setStyleSheet("QDoubleSpinBox {font-size:30px; font-weight:600; border:0; "
+                               "border-radius:9px; padding:0; background:rgba(118,145,176,30)}")
+        self.half = QPushButton("÷2", clicked=lambda: self._scale(.5), toolTip=_("Уменьшить темп вдвое"))
+        self.double = QPushButton("×2", clicked=lambda: self._scale(2), toolTip=_("Удвоить темп"))
+        self.tap = QPushButton(_("Темп на слух"), clicked=self._tap, toolTip=_("Настучать темп пробелом"))
+        self.tap.setMinimumWidth(148)
+        self.tap.setStyleSheet("QPushButton {background:rgba(40,148,245,50)}"
+                               "QPushButton:pressed {background:rgba(40,148,245,110)}")
+        studio.row(v, self.half, self.bpm, QLabel("BPM", objectName="secondary"), self.double, None, self.tap)
+        self.pulse = QLabel(objectName="reading")
+        studio.row(v, QLabel(_("Долей в такте")), None, self.pulse)
+        self.beats = QButtonGroup(self)
+        self.more = QComboBox(accessibleName=_("Долей в такте"))
+        self.more.setMinimumHeight(36)
+        self.more.addItem(_("Ещё"), None)
+        for n in (1, 9, 10, 11, 12):
+            self.more.addItem(str(n), n)
+        choices = QHBoxLayout()
+        choices.setSpacing(6)
+        for n in range(2, 9):
+            btn = QPushButton(str(n), checkable=True)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self.beats.addButton(btn, n)
+            choices.addWidget(btn)
+        choices.addWidget(self.more)
+        v.addLayout(choices)
+        self.beats.idClicked.connect(self._meter)
+        self.more.activated.connect(lambda i: self._meter(self.more.itemData(i) or self.meter))
+        self.count_label = QLabel(_("Отсчёт перед вступлением"), wordWrap=True)
+        self.count_in = Switch(self.count_label.text(), count_in)
+        self.count_label.setBuddy(self.count_in)
         self.count_in.setToolTip(_("Конец паузы займёт отсчёт в темпе и размере следующего фрагмента."))
-        g.addWidget(self.count_in, 2, 0, 1, 2)
-        h = QHBoxLayout()
-        for text, slot in ((_("Убрать паузу"), self._remove), (_("Как в песне"), self._reset)):
-            b = QPushButton(text, objectName="tool", clicked=slot)
-            if slot == self._reset:
-                b.setToolTip(_("Убрать ручной темп и размер, чтобы пауза снова шла по долям песни"))
-            h.addWidget(b)
-        h.addStretch()
-        ok = QPushButton(_("Готово"), objectName="primary", clicked=self.accept, default=True)
-        add_buttons(h, self, ok)
-        g.addLayout(h, 3, 0, 1, 2)
+        studio.row(v, self.count_label, self.count_in).setStretch(0, 1)
+        remove = QPushButton(_("Убрать паузу"), clicked=self._remove)
+        remove.setStyleSheet("QPushButton {color:%s}" % ("#ff949c" if is_dark(QApplication.instance()) else "#ad2339"))
+        reset = QPushButton(_("Как в песне"), clicked=self._reset)
+        reset.setToolTip(_("Убрать ручной темп и размер, чтобы пауза снова шла по долям песни"))
+        ok = QPushButton(_("Готово"), objectName="go", default=True, clicked=self.accept)
+        studio.row(v, studio.close_button(self), remove, None, reset, ok)
+        self._meter(beats)
+        self.bpm.valueChanged.connect(self._refresh)
+        self.bpm.lineEdit().textEdited.connect(self._typing)
+        for control in self.findChildren(QWidget):
+            control.installEventFilter(self)
+            if isinstance(control, QPushButton):
+                control.setAutoDefault(False)
+                control.setProperty("dialogAction", True)
+        ok.setDefault(True)
+        self.bpm.setFocus()
+        self.bpm.selectAll()
+
+    def _typing(self, text):
+        self.taps.clear()
+        value, valid = self.bpm.locale().toDouble(text)
+        if valid and 30 <= value <= 320:
+            self._refresh(value)
+
+    def _meter(self, n):
+        self.meter = n
+        btn = self.beats.button(n)
+        if btn:
+            btn.setChecked(True)
+            self.more.setCurrentIndex(0)
+        else:
+            self.beats.setExclusive(False)
+            if self.beats.checkedButton():
+                self.beats.checkedButton().setChecked(False)
+            self.beats.setExclusive(True)
+            self.more.setCurrentIndex(self.more.findData(n))
+        self._refresh()
+
+    def _refresh(self, value=None):
+        value = self.bpm.value() if value is None else value
+        self.half.setEnabled(value >= 60)
+        self.double.setEnabled(value <= 160)
+        self.pulse.setText(" ".join(["<span style='color:#eb9418'>▮</span>"] + ["•"]*(self.meter-1)))
+        wave = self.preview
+        if self.zone is not None:
+            z = replace(self.zone)
+            if abs(value - self.original[0]) > .05:
+                z.bpm = value
+            if self.meter != self.original[1]:
+                z.beats = self.meter
+            wave.marks = [(t, i == 0 and bar.accent) for bar in zn.zone_bars(self.parent().current.bars, z)
+                          for i, t in enumerate(bar.beats)]
+        else:
+            wave.marks = [(t, i % self.meter == 0) for i, t in enumerate(np.arange(wave.start, wave.end, 60/value))]
+        wave.update()
+
+    def _scale(self, factor):
+        self.taps.clear()
+        self.bpm.setValue(self.bpm.value()*factor)
+
+    def _tap(self):
+        now = time.monotonic()
+        if self.taps and now - self.taps[-1] > 2.5:
+            self.taps.clear()
+        self.taps = (self.taps + [now])[-12:]
+        value = tempo.tapped_bpm(self.taps, 1.)
+        if value is not None:
+            self.bpm.setValue(value)
+        self.tap.setText(_("Темп на слух") + f" · {len(self.taps)}")
+        QTimer.singleShot(2600, self, self._tap_idle)
+
+    def _tap_idle(self):
+        if not self.taps or time.monotonic() - self.taps[-1] >= 2.5:
+            self.tap.setText(_("Темп на слух"))
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and e.key() == Qt.Key_Space:
+            if e.type() == QEvent.KeyPress and not e.isAutoRepeat():
+                self._tap()
+            e.accept()
+            return True
+        return super().eventFilter(obj, e)
+
+    def accept(self):
+        self.bpm.interpretText()
+        super().accept()
 
     def _remove(self):
         self.removed = True
@@ -2656,6 +2807,21 @@ def default_int(key, fallback, low, high):
     return value if low <= value <= high else fallback
 
 
+CACHE_LIMIT = "cache/stemsGiB"
+
+
+def configure_stem_cache():
+    from .core import stemcache
+    try:
+        gb = int(QSettings().value(CACHE_LIMIT, stemcache.DEFAULT_GIB))
+    except (TypeError, ValueError, OverflowError):
+        gb = stemcache.DEFAULT_GIB
+    if not 1 <= gb <= 1024:
+        gb = stemcache.DEFAULT_GIB
+    stemcache.LIMIT = gb * stemcache.GIB
+    return gb
+
+
 class PrefsDialog(CredentialDialog):
     """Application preferences."""
 
@@ -2735,6 +2901,10 @@ class PrefsDialog(CredentialDialog):
         self.cache_l = QLabel(_("считаю…"), objectName="field", minimumWidth=190)
         self.cache_b = QPushButton(_("Очистить"), objectName="small", clicked=self._clear_cache, enabled=False)
         row(g3, _("Занимает"), self.cache_l, self.cache_b)
+        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=configure_stem_cache(),
+                                    suffix=_(" ГБ"), keyboardTracking=False, accessibleName=_("Лимит кэша"))
+        self.cache_limit.valueChanged.connect(self._limit_changed)
+        row(g3, _("Лимит кэша"), self.cache_limit)
         g3.addWidget(QLabel(_("Песню, которую уже разделяли, программа открывает без нового разделения."),
                             objectName="field", wordWrap=True), g3.rowCount(), 0, 1, 2)
         self.pool = QThreadPool()
@@ -2963,6 +3133,10 @@ class PrefsDialog(CredentialDialog):
         label.setText(f"{size / 1e6:.1f} MB" if size else _("пусто"))
         button.setEnabled(size > 0)
 
+    def _limit_changed(self, value):
+        QSettings().setValue(CACHE_LIMIT, value)
+        configure_stem_cache()  # Eviction runs on the next cache write, never during an edit.
+
     def _count_cache(self):
         from .core import stemcache
 
@@ -3172,7 +3346,7 @@ class Window(QMainWindow):
                 self._play()
                 return True
         front = QApplication.activeWindow()
-        if (e.type() == QEvent.KeyPress and (e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_L, Qt.Key_M,
+        if (e.type() == QEvent.KeyPress and (e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_L, Qt.Key_M, Qt.Key_I, Qt.Key_O,
                                                          Qt.Key_N, Qt.Key_P, Qt.Key_PageUp, Qt.Key_PageDown)
                                              or Qt.Key_1 <= e.key() <= Qt.Key_9)
                 and not e.modifiers() and QApplication.activeModalWidget() is None
@@ -3181,7 +3355,9 @@ class Window(QMainWindow):
                 and not any(isinstance(x, (QLineEdit, QAbstractSpinBox, QSlider, QComboBox))
                             for x in (obj, QApplication.focusWidget()))):
             # Arrows walk the pauses, Home goes back to the count-in.
-            if e.key() == Qt.Key_L:
+            if e.key() in (Qt.Key_I, Qt.Key_O):
+                self._mark_boundary(int(e.key() == Qt.Key_O))
+            elif e.key() == Qt.Key_L:
                 self._transport_loop()
             elif e.key() == Qt.Key_M:
                 self._add_marker()
@@ -3235,6 +3411,11 @@ class Window(QMainWindow):
         edit.addAction(_("Повторить"), QKeySequence.Redo, lambda: self._undo(redo=True))
         edit.addAction(_("История правок"), lambda: studio.changes(self))
         edit.addSeparator()
+        edit.addAction(_("Начало выделения") + "\tI", lambda: self._mark_boundary(0))
+        edit.addAction(_("Конец выделения") + "\tO", lambda: self._mark_boundary(1))
+        self.fold_action = edit.addAction(_("Скрыть вырезы"))
+        self.fold_action.setCheckable(True)
+        self.fold_action.triggered.connect(self._fold_cuts)
         self.select_end_a = edit.addAction(_("Выделить до конца песни"), QKeySequence("Shift+End"), self._select_to_end)
         self.select_end_a.setEnabled(False)
         self.import_gp_a = edit.addAction(_("Импортировать темпотрек из Guitar Pro…"), self._import_guitar_pro)
@@ -4000,9 +4181,9 @@ class Window(QMainWindow):
 
     def _zoom(self, k: float):
         w = self.wave
-        mid = w.cursor_t if w.cursor_t is not None else (w.v0 + w.v1) / 2
-        half = min(max((w.v1 - w.v0) * k, 0.3), max(w.duration + 10, 10)) / 2
-        w.show_range(mid - half, mid + half)
+        mid = w._display(w.cursor_t) if w.cursor_t is not None else (w._display(w.v0) + w._display(w.v1)) / 2
+        half = min(max(w._display_span() * k, 0.3), max(w.duration + 10, 10)) / 2
+        w.show_range(w._source(mid - half), w._source(mid + half))
 
     def _zoom_fit(self):
         self.wave.show_range(self.wave.first_click() - 1.0, self.wave.duration + 1.0)
@@ -4147,6 +4328,12 @@ class Window(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "header"):
             compact = event.size().width() < 1340
+            self.selection_time.setVisible(event.size().width() >= 1660)
+            tight = event.size().width() < 1420
+            if tight != getattr(self, "_compact_edits", None):
+                self._compact_edits = tight
+                self.edit_tools.setStyleSheet(
+                    "QWidget#editTools QPushButton#tool {padding:5px 4px;}" if tight else "")
             if compact != getattr(self, "_compact_footer", False):
                 self._compact_footer = compact
                 self.mix_footer.setSpacing(3 if compact else 5)
@@ -4228,7 +4415,7 @@ class Window(QMainWindow):
         self._place_mixer()
 
     def _compact_studio(self):
-        compact = self.width() < 1510
+        compact = self.width() < 1660
         self.reset_tempo_map_b.setAccessibleName(_("Сбросить темпотрек"))
         self.reset_tempo_map_b.setText("↺" if compact else _("Сбросить темпотрек"))
         label = _("Назад") if self.mix_shortcut.isChecked() else _("Микшер")
@@ -4334,7 +4521,17 @@ class Window(QMainWindow):
             button.setProperty("glyph", kind)
             button.setIconSize(QSize(16, 16))
             button.setIcon(glyph(kind, self.palette().text().color(), 16))
-        for button in (self.selection_b, self.selection_actions, self.saved_loops_b, trainer):
+        self.in_button = QPushButton("I", objectName="tool", clicked=lambda: self._mark_boundary(0))
+        self.out_button = QPushButton("O", objectName="tool", clicked=lambda: self._mark_boundary(1))
+        self.fold_button = QPushButton("✂", objectName="tool", checkable=True, clicked=self._fold_cuts)
+        for button, title in ((self.in_button, _("Начало выделения")), (self.out_button, _("Конец выделения")),
+                              (self.fold_button, _("Скрыть вырезы"))):
+            button.setFixedWidth(26)
+            button.setStyleSheet("padding:0; border-radius:11px; font-weight:700;")
+            button.setAccessibleName(title)
+            button.setToolTip(title)
+        for button in (self.selection_b, self.in_button, self.out_button, self.selection_actions,
+                       self.fold_button, self.saved_loops_b, trainer):
             primary.addWidget(button)
         edit_tools.addWidget(group)
         annotations = QFrame(objectName="editGroup")
@@ -4639,6 +4836,8 @@ class Window(QMainWindow):
         self.wave.zonesEdited.connect(self._zones_edited)
         self.wave.zoneClicked.connect(self._edit_zone)
         self.wave.spanSelected.connect(self._span_selected)
+        self.wave.fadeChanged.connect(self._set_fade)
+        self.wave.seamRequested.connect(self._lane_menu)
         self.wave.loopResized.connect(self._resize_loop)
         self.wave.waveMenu.connect(self._wave_menu)
         self.wave.markerMenu.connect(self._marker_menu)
@@ -4694,7 +4893,7 @@ class Window(QMainWindow):
         v = QVBoxLayout(page)
         v.setContentsMargins(16, 3, 16, 5)
         v.setSpacing(8)
-        tools = QFrame(objectName="editTools")
+        tools = self.edit_tools = QFrame(objectName="editTools")
         edit_tools.setSpacing(5)
         edit_tools.setContentsMargins(6, 4, 6, 4)
         tools.setLayout(edit_tools)
@@ -5323,7 +5522,7 @@ class Window(QMainWindow):
                      for z in t.zones or [] if z.kept)
         return (t.bpm, t.bpm_manual, t.t0, kept,
                 tuple(t.dismissed_times), tuple(t.markers), tuple(t.sections), t.edits, t.cut_fade_ms, t.saved_loops,
-                t.guitar_import, *self._stored_loop(), t.legacy_guitar_import)
+                t.guitar_import, *self._stored_loop(), t.legacy_guitar_import, t.fades)
 
     def _snap_undo(self):
         if not (self.current and self.current.analysis):
@@ -5353,6 +5552,7 @@ class Window(QMainWindow):
         t.guitar_import = state[10]
         self.loop, self.loop_rate, self.loop_on = state[11:14]
         t.legacy_guitar_import = state[14]
+        t.fades = state[15]
         self.trainer_steps = self.player.laps = 0
         self.wave.markers = t.markers
         self.restoring = True  # the views below report changes that are this very step
@@ -5404,6 +5604,7 @@ class Window(QMainWindow):
             "loop_count": self.loop_count_a.isChecked(), "suppress_lead": self.suppress_lead.isChecked(),
             "saved_loops": [vars(loop) for loop in t.saved_loops],
             "cut_fade_ms": t.cut_fade_ms, "markers": [list(m) for m in t.markers],
+            "audio_fades": [vars(f) for f in t.fades], "hide_cuts": t.hide_cuts,
             "audio_edits": [vars(e) for e in t.edits], "selection": self.wave.sel,
         }
         if imported := t.guitar_import:
@@ -5511,6 +5712,8 @@ class Window(QMainWindow):
                     owned = tuple(mark for mark in t.markers if isinstance(marks, list) and list(mark) in marks)
                     t.guitar_import = GuitarProImport(tuple(sections), first, bool(imported.get("bpm_manual")), owned)
             t.edits = timeline.from_json(d.get("audio_edits"), t.duration)
+            t.fades = timeline.valid_fades(d.get("audio_fades"), t.duration, t.edits)
+            t.hide_cuts = d.get("hide_cuts") is True
             fade = d.get("cut_fade_ms")
             if isinstance(fade, (int, float)) and 0 <= fade <= 100:
                 t.cut_fade_ms = float(fade)
@@ -5915,42 +6118,58 @@ class Window(QMainWindow):
         popup = QDialog(self, Qt.Popup)
         popup.setAttribute(Qt.WA_DeleteOnClose)
         popup.setWindowTitle(_("Темп и размер"))
+        studio.decorate(popup, 672, reusable=True)
+        popup.setStyleSheet(popup.styleSheet() + """
+            QPushButton { padding:6px 11px; min-height:22px; font-size:14px; }
+            QPushButton[seg] { border-radius:9px; padding:6px 10px; }
+            QPushButton#tempoTap { background:rgba(40,148,245,50); }
+            QPushButton#tempoTap:pressed { background:rgba(40,148,245,100); }
+        """)
         layout = QVBoxLayout(popup)
-        layout.setContentsMargins(0, 0, 0, 0)
-        panel, grid = card(_("Темп и размер"))
-        panel.setMinimumWidth(280)
-        layout.addWidget(panel)
-        grid.addWidget(QLabel(f"{fmt_short(a)} – {fmt_short(b)}", objectName="field"), 0, 0, 1, 2)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(11)
+        scope = Segmented([(_("Участок"), False), (_("Вся песня"), True)], False, stretch=True, rounded=True)
+        scope.layout().setSpacing(4)
+        scope.setMaximumWidth(285)
+        bounds = QLabel(objectName="secondary")
+        studio.row(layout, scope, None, bounds)
+        preview = PauseWave(self.wave.env, a, b)
+        layout.addWidget(preview)
         bpm = TempoSpin(minimum=min(30., section.bpm), maximum=max(320., section.bpm), decimals=2,
-                             singleStep=.1, value=section.bpm)
-        bpm.setAccessibleName("BPM")
-        bpm.setStyleSheet("QDoubleSpinBox { font-size: 22px; font-weight: 650; }")
+                        singleStep=.1, value=section.bpm, alignment=Qt.AlignCenter, accessibleName="BPM")
+        bpm.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        bpm.setFixedSize(144, 46)
+        bpm.setStyleSheet("QDoubleSpinBox { font-size:29px; font-weight:650; border:0;"
+                          " border-radius:9px; padding:0; background:rgba(118,145,176,30) }")
         initial_bpm = bpm.value()
-        unit = QLabel("♩. BPM" if rd.meter_shape(section.meter)[1] == 3 else "BPM", objectName="field")
-        grid.addWidget(unit, 1, 0)
-        grid.addWidget(bpm, 1, 1)
-        meter = QComboBox()
-        meter.addItems(list(rd.METERS))
-        if section.meter not in rd.METERS:
-            meter.addItem(section.meter)
-        meter.setCurrentText(section.meter)
+        unit = QLabel(objectName="secondary")
+        half = QPushButton("÷2", toolTip=_("Уменьшить темп вдвое"), clicked=lambda: bpm.setValue(bpm.value()/2))
+        double = QPushButton("×2", toolTip=_("Удвоить темп"), clicked=lambda: bpm.setValue(bpm.value()*2))
+        meters = list(dict.fromkeys([*rd.METERS, section.meter]))
+        meter = Segmented([(m, m) for m in meters], section.meter, stretch=True)
+        meter.layout().setSpacing(5)
         meter.setAccessibleName(_("Размер участка"))
-        grid.addWidget(QLabel(_("Размер участка"), objectName="field"), 2, 0)
-        grid.addWidget(meter, 2, 1)
         meter_touched = False
-
-        def choose_meter(_index):
-            nonlocal meter_touched
-            meter_touched = True
-            unit.setText("♩. BPM" if rd.meter_shape(meter.currentText())[1] == 3 else "BPM")
-
-        meter.activated.connect(choose_meter)
 
         def tap():
             popup.reject()
-            QTimer.singleShot(0, lambda: self._tap_span(t, (a, b)) if t.sections is sections else None)
+            QTimer.singleShot(0, self, lambda: self._tap_span(t, (a, b))
+                              if self.current is t and t.sections is sections else None)
 
-        grid.addWidget(QPushButton(_("Настучать темп участка"), objectName="tool", clicked=tap), 3, 0, 1, 2)
+        tap_button = QPushButton(_("Темп на слух"), objectName="tempoTap", clicked=tap,
+                                 toolTip=_("Настучать темп участка"))
+        controls = studio.row(layout, half, bpm, unit, double, tap_button)
+        controls.setStretch(4, 1)
+        screen = QApplication.screenAt(position) or self.screen()
+        area = screen.availableGeometry()
+        if len(meters) > 3 or area.width() < 720:
+            layout.addWidget(meter)
+        else:
+            controls.addSpacing(8)
+            controls.addWidget(meter)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        restore = None
         if span is None and t.proposed:
             original = self._restored_section(t, i)
 
@@ -5960,29 +6179,74 @@ class Window(QMainWindow):
                     self.section_i = i
                     self._reset_tempo()
 
-            grid.addWidget(QPushButton(_("Сбросить участок"), objectName="tool", clicked=reset,
-                                       enabled=original != sections), 4, 0, 1, 2)
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-        add_buttons(buttons, popup,
-                    QPushButton(_("Готово"), objectName="primary", default=True, clicked=popup.accept))
-        grid.addLayout(buttons, 5, 0, 1, 2)
+            restore = QPushButton(_("Сбросить участок"), clicked=reset)
+            actions.addWidget(restore)
+        actions.addStretch()
+        ok = QPushButton(_("Готово"), objectName="go", clicked=popup.accept)
+        actions.addWidget(QPushButton(_("Отмена"), clicked=popup.reject))
+        actions.addWidget(ok)
+        for button in popup.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        ok.setDefault(True)
+
+        def proposed():
+            if scope.value():
+                return tempo.constant_tempo(sections, t.t0, bpm.value())
+            value = bpm.value() if bpm.value() != initial_bpm else None
+            signature = meter.value() if meter_touched else None
+            if value is None and signature is None:
+                return sections
+            return tempo.edit_span(sections, a, b, t.duration, bpm=value, meter=signature, grid=t.bars)
+
+        def redraw():
+            candidate = proposed()
+            bars = t.bars if candidate is sections else tempo.bars(candidate, t.analysis.beats, t.t0, t.duration)
+            preview.marks = [(at, j == 0 and bar.accent) for bar in bars
+                             if bar.end > a and bar.start < b for j, at in enumerate(bar.beats) if a <= at < b]
+            preview.update()
+
+        refresh = QTimer(popup, singleShot=True, interval=65, timeout=redraw)
+
+        def changed():
+            whole = scope.value()
+            half.setEnabled(bpm.value()/2 >= bpm.minimum())
+            double.setEnabled(bpm.value()*2 <= bpm.maximum())
+            signature = section.meter if whole else meter.value()
+            unit.setText("♩. BPM" if rd.meter_shape(signature)[1] == 3 else "BPM")
+            meter.setEnabled(not whole)
+            tap_button.setEnabled(not whole)
+            if restore:
+                restore.setEnabled(not whole and original != sections)
+            bounds.setText(_("Размеры сохранятся") if whole else f"{fmt_short(a)} – {fmt_short(b)}")
+            refresh.start()
+
+        def choose_meter(_value):
+            nonlocal meter_touched
+            meter_touched = True
+            changed()
+
+        scope.changed.connect(changed)
+        meter.changed.connect(choose_meter)
+        bpm.valueChanged.connect(changed)
+        changed()
+        refresh.stop()
+        redraw()
 
         def apply():
             if t is not self.current or sections is not t.sections:
                 return
             bpm.interpretText()
-            new_bpm = bpm.value() if bpm.value() != initial_bpm else None
-            new_meter = meter.currentText() if meter_touched else None
-            if new_bpm is not None or new_meter is not None:
-                self._set_map(tempo.edit_span(sections, a, b, t.duration, bpm=new_bpm, meter=new_meter, grid=t.bars))
+            candidate = proposed()
+            if candidate is not sections:
+                if scope.value():
+                    self._set_map(candidate, bpm_manual=True)
+                else:
+                    self._set_map(candidate)
 
         popup.accepted.connect(apply)
         popup.adjustSize()
-        screen = QApplication.screenAt(position) or self.screen()
-        area = screen.availableGeometry()
-        x = min(max(position.x(), area.left()), max(area.left(), area.right() - popup.width() + 1))
-        y = position.y() + 8
+        x = min(max(position.x() - popup.width()//2, area.left()), max(area.left(), area.right() - popup.width() + 1))
+        y = self.lane.mapToGlobal(QPoint(0, self.lane.height())).y() + 5 if self.lane.isVisible() else position.y() + 8
         if y + popup.height() > area.bottom():
             y = position.y() - self.lane.height() - popup.height()
         popup.move(x, max(area.top(), y))
@@ -6419,7 +6683,7 @@ class Window(QMainWindow):
         self.wave.overview.start = min(0., times[0]) if times else 0.
         self.wave.t0 = entry_beat(t, clock) if clock else t.t0
         self.wave.zones = t.zones or []
-        self.wave.edits = t.edits
+        self._sync_edits(t)
         self.wave.fill = self._filling()
         self.wave.fill_bars = self.fill_bars.value()
         self.wave.threshold_db = float(self.threshold.value())
@@ -6459,6 +6723,8 @@ class Window(QMainWindow):
         self.save_a.setEnabled(ready and not busy)
         self.reset_song_a.setEnabled(ready and not busy and bool(self.current.key))
         self.select_end_a.setEnabled(ready)
+        for button in (self.in_button, self.out_button):
+            button.setEnabled(ready and not busy)
         self.import_gp_a.setEnabled(ready and not busy)
         self.import_gp_b.setEnabled(self.import_gp_a.isEnabled())
         self._enable_tempo_reset()
@@ -6644,7 +6910,8 @@ class Window(QMainWindow):
         self.wave.play_t, self.wave.current_zone, self.wave.hover_edge = None, None, None
         self.wave.selection_scroll.stop()
         self.wave.drag = self.wave.selection_pointer = self.wave.loop_preview = None
-        self.wave.sel, self.wave.edits = None, ()
+        self.wave.sel = self.wave.pending = None
+        self._sync_edits(None)
         self._span_selected(False)
         self.loop, self.loop_on = None, False
         self.loop_count_a.setChecked(False)
@@ -6929,7 +7196,7 @@ class Window(QMainWindow):
         return (t is not None and task.track_source is t and cached is self.stem_cache and saved_settings == settings
                 and not (task.args[11] and self._needs_parts(self.settings()))
                 and track.sections is t.sections and track.t0 == t.t0 and track.edits == t.edits
-                and track.cut_fade_ms == t.cut_fade_ms and track.extra is t.extra and track.zones == t.zones)
+                and track.fade_key == t.fade_key and track.extra is t.extra and track.zones == t.zones)
 
     def _queue_preview(self, separate=False, *, full=False, cursor=None, continuation=False):
         t = self.current
@@ -7044,11 +7311,12 @@ class Window(QMainWindow):
 
     def _preview_ready(self, result):
         task = self.preview_task
-        if task is None or self.sender() is not task.signals:
+        if task is None or self.sender() is not task.signals or result[0] is not task.track_source:
             return
         self.preview_task = None
         _track, base, stems, sr, _source_start, new_cache, clipped, state = result
-        if not self._preview_matches(task, preview_settings(self._playback_settings())):
+        if (not self._preview_matches(task, preview_settings(self._playback_settings()))
+                or state.sound[4] != task.args[0].fade_key):
             self._queue_preview(full=not self.want_play and task.args[8] is None)
             return
         if new_cache:
@@ -7100,8 +7368,18 @@ class Window(QMainWindow):
             self.want_play = False
             self._clear_audio_wait()
             return
-        self._sync_gains()
         state = self.ready_preview
+        # A queued buffer can outlive an edit while waiting for the device.
+        if self.current is None or state is None:
+            self._clear_audio_wait()
+            self.want_play = False
+            return
+        if state.sound[4] != self.current.fade_key:
+            self.pending_buffer = None
+            self.resume_at, self.preroll, self.want_play = resume, preroll, True
+            self._queue_preview()
+            return
+        self._sync_gains()
         sample = 0 if resume is None else state.sample_at(resume, sr, len(base))
         if sample is None:
             if state.starter:
@@ -7878,7 +8156,7 @@ class Window(QMainWindow):
         state = self.ready_preview
         settings = self._playback_settings()
         track = self.current
-        if state.sound[3] != audible_edits(track, settings):
+        if state.sound[3:] != (audible_edits(track, settings), track.fade_key):
             self._restart_preview()
             return
         if self.click_job:
@@ -8239,6 +8517,37 @@ class Window(QMainWindow):
             self._refresh()
             self._swap_clicks()
 
+    def _mark_boundary(self, side):
+        if self.current and self.current.analysis and not self.job:
+            self.wave.mark_boundary(side, self._here() or 0.)
+
+    def _sync_edits(self, t):
+        self.wave.set_edits(t.edits if t else (), t.fades if t else (), bool(t and t.hide_cuts))
+        self.fold_button.setToolTip(_("Показать вырезы") if self.wave.fold else _("Скрыть вырезы"))
+        for control in (self.fold_action, self.fold_button):
+            control.setEnabled(bool(self.wave.cuts))
+            control.setChecked(bool(t and t.hide_cuts))
+
+    def _fold_cuts(self, hidden):
+        if t := self.current:
+            t.hide_cuts = hidden
+            self._sync_edits(t)
+            self.wave.update()
+            self._song_changed()
+
+    def _set_fade(self, fade):
+        t = self.current
+        if not t or self.job:
+            return
+        kept = tuple(f for f in t.fades if (f.edge, f.incoming) != (fade.edge, fade.incoming))
+        updated = timeline.valid_fades((*kept, fade), t.duration, t.edits)
+        if t.fades != updated:
+            self._snap_undo()
+            t.fades = updated
+            self._refresh()
+            self._snap_undo()
+            self._restart_preview()
+
     def _selection_mode(self, on: bool):
         self.wave.selection_mode = on
         self.wave.setCursor(Qt.CrossCursor if on else Qt.OpenHandCursor)
@@ -8250,6 +8559,7 @@ class Window(QMainWindow):
         self.wave.place_selection_bar()
         self.zoom_selection_a.setEnabled(span is not None)
         self.selection_time.setText(f"{fmt_short(span[0])} – {fmt_short(span[1])}" if span else "")
+        self.selection_actions.setToolTip(self.selection_time.text() or _("Изменить темп, скорость или границы выделенного участка."))
         self.wave.update()
         self._song_changed()
         if show_menu:
@@ -8475,15 +8785,25 @@ class Window(QMainWindow):
         if not t or self.job:
             return
         menu = QMenu()
-        edit = next((e for e in t.edits if e.start <= at <= e.end), None)
+        edit = next((e for e in (*self.wave.cuts, *t.edits) if e.start <= at <= e.end), None)
         if edit is None:
             return
+        reveal = audition = None
+        if edit.speed is None:
+            reveal = menu.addAction(_("Показать вырезы") if t.hide_cuts else _("Скрыть вырезы"))
+            audition = menu.addAction(_("Прослушать стык"))
         change = menu.addAction(_("Скорость участка…")) if edit.speed is not None else None
         reset = menu.addAction(_("Вернуть вырезанное") if edit.speed is None else _("Сбросить скорость участка"))
         chosen = menu.exec(pos)
         if t is not self.current or chosen is None:
             return
-        if chosen is reset:
+        if chosen is reveal:
+            self._fold_cuts(not t.hide_cuts)
+        elif chosen is audition:
+            clock = timeline.Timeline(t.duration, self.speed / 100, t.edits)
+            seam = clock.output_at(edit.start)
+            self._play_at(clock.source_at(max(0., seam - 1)), audition_end=clock.source_at(min(clock.length, seam + 1)))
+        elif chosen is reset:
             self._set_audio_edits(timeline.without_edit(t.edits, edit.start, edit.end, cutting=edit.speed is None))
         elif chosen is change:
             self._selection_speed((edit.start, edit.end))
@@ -8701,6 +9021,7 @@ class Window(QMainWindow):
             return
         self._snap_undo()
         t.edits = edits
+        t.fades = timeline.valid_fades(t.fades, t.duration, edits)
         if attack is not None:
             t.t0 = attack
             t.sections = [replace(t.sections[0], anchor=attack), *t.sections[1:]]
@@ -8739,10 +9060,10 @@ class Window(QMainWindow):
     def _edit_pause(self, z):
         t = self.current
         a, b, bpm, n = zn.describe(t.bars, z)
-        d = ZoneDialog(self, a, b, bpm, n, z.count_in)
+        d = ZoneDialog(self, a, b, bpm, n, z.count_in, zone=z)
         if self.fill_bars.value() is not None:
             d.count_in.setEnabled(False)
-            d.count_in.setText(_("Для отдельных отсчётов выберите «По каждой паузе»"))
+            d.count_label.setText(_("Для отдельных отсчётов выберите «По каждой паузе»"))
         result = run_dialog(d)
         if d.removed:
             return "remove"
@@ -8753,8 +9074,8 @@ class Window(QMainWindow):
             # Only what changed becomes an override; untouched fields keep following the song
             if abs(d.bpm.value() - bpm) > 0.05:
                 z.bpm = d.bpm.value()
-            if d.beats.value() != n:
-                z.beats = d.beats.value()
+            if d.meter != n:
+                z.beats = d.meter
             z.manual = True
         else:
             return "cancel"
@@ -8821,7 +9142,8 @@ class Window(QMainWindow):
         if (self.play_start is not None and audition_end is None and self.audition_end is None
                 and (not self.ready_preview.loop_span or self.ready_preview.loop_span == s.loop_span)
                 and not (self.ready_preview.prefix and s.loop_span and self.player.loop is None)
-                and self.ready_preview.sound[3] == audible_edits(self.current, s) and self._jump(start, preroll)):
+                and self.ready_preview.sound[3:] == (audible_edits(self.current, s), self.current.fade_key)
+                and self._jump(start, preroll)):
             if self.ready_preview.sound[:2] != (s.speed, s.semis):
                 self.resume_at, self.preroll, self.want_play = start, False, True
                 self._queue_preview()
@@ -8850,7 +9172,7 @@ class Window(QMainWindow):
             clicks = clicks_for(t, settings)
         except (OSError, ValueError, EOFError):  # the normal worker path reports a missing or invalid MIDI pattern
             return False
-        if state.sound != (settings.speed, settings.semis, clicks, audible_edits(t, settings), t.cut_fade_ms):
+        if state.sound != (settings.speed, settings.semis, clicks, audible_edits(t, settings), t.fade_key):
             return False
         sr = self.player.sr
         if start is not None:
@@ -9009,6 +9331,7 @@ class Window(QMainWindow):
 
     def closeEvent(self, e):
         self._close_studio()
+        self.library_index.cancel_batch()
         self.library_index.stop()
         self.controls.close()
         self._flush_song()
@@ -9142,6 +9465,7 @@ def main() -> int:
     app.setApplicationDisplayName(name)
     if App.dev_links:
         migrate_dev_settings()
+    configure_stem_cache()
     apply_icon(app)
     metrics.enable(pref_bool("performance/metrics", False))
 

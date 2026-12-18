@@ -219,9 +219,50 @@ class LibraryIndex(QObject):
 
     def __init__(self, window):
         super().__init__(window)
-        self.job = None
+        self.job = self.batch = None
+        self.batch_status = ""
         self.files = {}
         self.imported = set()
+
+    batch_changed = Signal()
+
+    def start_batch(self, paths):
+        from .separation import prepare_library
+        if self.batch or not paths:
+            return
+        job = self.batch = Job(prepare_library, paths, priority=4)
+        job.signals.progress.connect(self._batch_progress)
+        job.signals.done.connect(self._batch_done)
+        job.signals.failed.connect(self._batch_finish)
+        job.signals.cancelled.connect(self._batch_cancelled)
+        self._batch_progress(_("Проверяю кэш…"), 0, 0)
+        QThreadPool.globalInstance().start(job, -1)
+
+    def cancel_batch(self):
+        if self.batch:
+            self.batch.cancelled.set()
+            self.batch_changed.emit()
+
+    def _batch_progress(self, text, n, total):
+        self.batch_status = text + (f" · {n * 100 // total}%" if total else "")
+        self.batch_changed.emit()
+
+    def _batch_done(self, result):
+        ready, created, failed, evicted = result
+        status = _("В кэше: {n} · новых: {m}", n=ready, m=created)
+        if failed:
+            status += _(" · ошибок: {n}", n=len(failed)) + " — " + ", ".join(failed)
+        if evicted:
+            status += _(" · увеличьте лимит кэша")
+        self._batch_finish(status)
+
+    def _batch_cancelled(self):
+        self._batch_finish(_("Остановлено. Готовые дорожки сохранены."))
+
+    def _batch_finish(self, status):
+        self.batch = None
+        self.batch_status = status
+        self.batch_changed.emit()
 
     def start(self, *, foreground=False):
         db = studio.stored("library", {})
@@ -414,6 +455,12 @@ class LibraryDialog(QDialog):
         self.details.setFixedHeight(44)
         self.count = QLabel(objectName="secondary")
         studio.row(layout, self.details, None, self.count).setStretch(0, 1)
+        self.prepare = QPushButton(clicked=self._batch_click)
+        self.batch_label = QLabel(objectName="secondary", textFormat=Qt.PlainText)
+        self.batch_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        studio.row(layout, self.batch_label, self.prepare).setStretch(0, 1)
+        window.library_index.batch_changed.connect(self._batch_state)
+        self._batch_state()
         self.star = QPushButton("★", toolTip=_("Избранное"))
         self.study = QPushButton(_("Разучиваю"))
         self.done_b = QPushButton(_("Выучено"))
@@ -449,9 +496,29 @@ class LibraryDialog(QDialog):
         if index.start(foreground=True) and index.files:
             self.updated(None)
 
+    def _batch_click(self):
+        from .gui import ensure_assets
+        index = self.owner.library_index
+        if index.batch:
+            index.cancel_batch()
+            return
+        paths = tuple(Path(p) for p, meta in self.files.items() if not meta.get("missing"))
+        if paths and ensure_assets(self, "separator"):
+            index.start_batch(paths)
+
+    def _batch_state(self):
+        index = self.owner.library_index
+        job = index.batch
+        self.prepare.setText(_("Остановить") if job else _("Разделить все локально"))
+        self.prepare.setEnabled(not job.cancelled.is_set() if job else
+                                any(not meta.get("missing") for meta in self.files.values()))
+        self.batch_label.setText(index.batch_status)
+        self.batch_label.setToolTip(index.batch_status)
+
     def updated(self, changed):
         index = self.owner.library_index
         self.files, self.imported = index.files, index.imported
+        self._batch_state()
         if changed is None:
             self.icons.clear()
         else:

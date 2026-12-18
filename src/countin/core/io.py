@@ -1,6 +1,7 @@
 """Audio I/O through ffmpeg. All paths go as argv lists, so spaces and Cyrillic are safe on every OS."""
 
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -74,6 +75,7 @@ class AudioInfo:
     tags: dict[str, str] = field(default_factory=dict)  # lowercase keys: artist, album, date, ...
     cover_stream: int | None = None
     source_channels: int | None = None
+    unsized_covers: tuple[int, ...] = ()
 
     @property
     def lossless(self) -> bool:
@@ -87,7 +89,7 @@ class AudioInfo:
 
 def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
     out = _run([tool("ffprobe"), "-v", "error",
-                "-show_entries", "stream=index,codec_type,codec_name,sample_rate,channels,bits_per_raw_sample,sample_fmt,bit_rate"
+                "-show_entries", "stream=index,codec_type,codec_name,width,height,sample_rate,channels,bits_per_raw_sample,sample_fmt,bit_rate"
                 ":stream_disposition=attached_pic"
                 ":format=bit_rate,duration:format_tags:stream_tags",
                 "-of", "json", str(Path(path).absolute())], check_cancel=check_cancel)
@@ -97,8 +99,10 @@ def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
     if s is None:
         raise RuntimeError(_("В файле нет аудиодорожки."))
     f = data.get("format", {})
-    cover = next((st["index"] for st in streams if st.get("disposition", {}).get("attached_pic")
-                  and st.get("codec_name") in ("mjpeg", "png", "webp")), None)
+    pictures = [st for st in streams if st.get("disposition", {}).get("attached_pic")]
+    unsized = tuple(st["index"] for st in pictures if not st.get("width") or not st.get("height"))
+    # Qt may still display a picture that this FFmpeg build cannot probe.
+    cover = next((st["index"] for st in pictures if st.get("codec_name") in ("mjpeg", "png", "webp")), None)
 
     # FLAC and Ogg keep tags on the stream, mp3 and m4a on the container; keys vary in case.
     tags = {k.lower(): v for k, v in {**s.get("tags", {}), **f.get("tags", {})}.items()}
@@ -115,6 +119,7 @@ def probe(path: str | Path, *, check_cancel=None) -> AudioInfo:
         duration=float(f.get("duration") or 0),
         tags=tags,
         cover_stream=cover,
+        unsized_covers=unsized,
     )
 
 
@@ -214,7 +219,12 @@ def encode(pcm, info: AudioInfo, out: str | Path, tags_from: str | Path | None =
 
         # Cover art only: V matches real video, which the audio muxers reject. WAV has no cover stream.
         if fmt != "wav":
-            args += ["-map", "1:v?", "-map", "-1:V?", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            args += ["-map", "1:v?", "-map", "-1:V?"]
+            # Exclude only unreadable pictures before consuming a one-shot render stream.
+            for index in info.unsized_covers:
+                logging.getLogger(__name__).warning("Skipping cover stream %d without dimensions", index)
+                args += ["-map", f"-1:{index}?"]
+            args += ["-c:v", "copy", "-disposition:v", "attached_pic"]
 
     # An absolute path cannot start with "-" and pass for an option.
     target = export_rate(fmt, info.sr, rate)

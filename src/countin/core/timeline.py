@@ -53,6 +53,71 @@ def from_json(rows, duration: float) -> tuple[Edit, ...]:
     return edits if Timeline(duration, 1.0, edits).length >= .02 else ()
 
 
+@dataclass(frozen=True)
+class Fade:
+    edge: float
+    length: float
+    incoming: bool
+    seam: bool = False
+
+    @property
+    def tip(self):
+        return self.edge + (self.length if self.incoming else -self.length)
+
+
+def cuts(edits):
+    result = []
+    for e in edits:
+        if e.speed is None:
+            if result and e.start <= result[-1].end:
+                e = Edit(result.pop().start, e.end)
+            result.append(e)
+    return tuple(result)
+
+
+def valid_fades(rows, duration, edits):
+    edges = {(at, incoming) for cut in cuts(edits)
+             for at, incoming in ((cut.start, False), (cut.end, True))}
+    result = {}
+    for row in rows if isinstance(rows, (tuple, list)) else ():
+        try:
+            f = row if isinstance(row, Fade) else Fade(**row)
+            if (isinstance(f.incoming, bool) and isinstance(f.seam, bool)
+                    and 0 <= f.edge <= duration and f.length > 0 and -1e-8 <= f.tip <= duration + 1e-8
+                    and (not f.seam or (f.edge, f.incoming) in edges)):
+                result[f.edge, f.incoming] = f
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return tuple(result.values())
+
+
+def faded(samples, sr, offset, fades):
+    """Source-time envelope, also for partial renders. Never overwrite cached PCM."""
+    out = samples
+    for fade in fades:
+        a, b = sorted((round(fade.edge * sr), round(fade.tip * sr)))
+        lo, hi = max(a, offset), min(b, offset + len(samples))
+        if lo >= hi:
+            continue
+        if out is samples:
+            out = samples.copy()
+        for left in range(lo, hi, 65536):
+            right = min(left + 65536, hi)
+            phase = np.arange(left - a, right - a, dtype=np.float64) / max(1, b - a - 1)
+            if not fade.incoming:
+                phase = 1 - phase
+            gain = (phase * phase * (3 - 2 * phase)).astype(np.float32)
+            out[left-offset:right-offset] *= gain[:, None] if out.ndim == 2 else gain
+    return out
+
+
+def fade_tracks(mix, parts, sr, offset, fades):
+    if not fades:
+        return mix, parts
+    return faded(mix, sr, offset, fades), parts and {
+        name: faded(stem, sr, offset, fades) for name, stem in parts.items()}
+
+
 class Timeline:
     def __init__(self, duration: float, speed: float, edits: tuple[Edit, ...], fade_ms: float = 5.0):
         self.duration = duration

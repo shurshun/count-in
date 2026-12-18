@@ -1990,7 +1990,7 @@ def test_tempo_popup_commands(wave_window, monkeypatch):
     w = wave_window
     spans = []
     monkeypatch.setattr(w, "_tap_span", lambda t, span: spans.append(span))
-    for command in ("Готово", "Настучать темп участка"):
+    for command in ("Готово", "Темп на слух"):
         w._edit_tempo_section(0, QPoint(30, 30), (2., 6.))
         popup = QApplication.activePopupWidget()
         if command == "Готово":

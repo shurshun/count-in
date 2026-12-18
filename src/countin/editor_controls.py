@@ -21,7 +21,7 @@ class EditLane(QWidget):
         self.hide()
 
     def sync(self):
-        self.setVisible(bool(self.wave.edits))
+        self.setVisible(any(e.speed is not None or not self.wave.fold for e in self.wave.edits))
         self.update()
 
     def paintEvent(self, event):

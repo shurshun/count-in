@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from .core.tone import MIX, apply_curve, mix_eq
 from tempfile import TemporaryDirectory
-from .core import io, render as rd, tempo, zones as zn
+from .core import io, render as rd, tempo, timeline, zones as zn
 from .i18n import _
 from .jobs import Job
 from .loop_audio import (
@@ -160,12 +160,14 @@ def _file_mix(t, s, mix, parts, sr, clock, start, end, span, cached, memo, check
             clicks = [replace(c,time=c.time-cut/sr/s.speed) for c in clicks]
             start += cut/sr
             memo = None
-    key = audio_key(mix, cached, t.extra, sr, 0, len(mix), s, t.edits, t.cut_fade_ms)
+    key = audio_key(mix, cached, t.extra, sr, 0, len(mix), s, t.edits, t.fade_key)
     if memo and not span and not s.suppress_lead and memo[0] == key:
         mix, parts = memo[1:3]
-    elif clock or s.speed != 1 or s.semis:
-        mix, parts = stretch_preview(mix, dict(sorted(parts.items())), clock, sr, start, end,
-                                     s.speed, s.semis, check, urgent=True, stream_at=0.)
+    else:
+        mix, parts = timeline.fade_tracks(mix, parts, sr, round(start * sr), t.fades)
+        if clock or s.speed != 1 or s.semis:
+            mix, parts = stretch_preview(mix, dict(sorted(parts.items())), clock, sr, start, end,
+                                         s.speed, s.semis, check, urgent=True, stream_at=0.)
     if s.pre_roll == "trim" and not span and clock:
         cut = min(int(rd.leading_silence(mix, sr)*sr), int(edited_downbeat(t, clock)*sr))
         if cut > 0:
@@ -212,6 +214,7 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
             mix = backing_mix(mix, part, s.levels, s.pans)
         if t.extra is not None and len(t.extra) == len(pcm):
             mix = mix + t.extra[i:j]
+        mix = timeline.faded(mix, sr, i, t.fades)
         if curve := s.eq.get(MIX):
             mix = apply_curve(mix, sr, curve, job.check_cancel)
         job.report(_("{name}: запись", name=t.path.name))
@@ -301,6 +304,7 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     g = daw.grid(song_grid_beats(t), t.bars, t.zones if s.fill else None, t.t0, 60.0 / t.bpm, s.meter,
                  earliest)
     folder = destination or multitrack_dir(t.path, s, info)
+    pcm, st = timeline.fade_tracks(pcm, st, info.sr, 0, t.fades)
     if s.eq:
         pcm, st = mix_eq(pcm, st, info.sr, s.eq, job.check_cancel)
     backing = backing_mix(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
