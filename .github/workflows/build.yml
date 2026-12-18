@@ -230,6 +230,13 @@ jobs:
           echo "version=$(uv version --short)" >> "$GITHUB_OUTPUT"
 
       - run: uv sync --locked
+      # The library button opens the model installer if the separator is missing.
+      - uses: actions/cache/restore@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('packaging/fetch_models.sh') }}
+      - run: packaging/fetch_models.sh
+
       - name: Build and test the Rust audio engine and NumPy fallback
         run: |
           uv run python packaging/build_dsp.py
@@ -239,12 +246,6 @@ jobs:
         if: always()
         run: |
           if [ -f buttons.md ]; then cat buttons.md >> "$GITHUB_STEP_SUMMARY"; fi
-
-      - uses: actions/cache/restore@v6
-        with:
-          path: models
-          key: models-${{ hashFiles('packaging/fetch_models.sh') }}
-      - run: packaging/fetch_models.sh
 
       # The Core ML model the smoke test exports on a miss (about a minute). The key covers everything that shapes
       # the export, so a change to it exports again inside the bundle.

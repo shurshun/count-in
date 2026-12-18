@@ -4,7 +4,7 @@ import time
 import numpy as np
 import pytest
 import soundfile as sf
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtTest import QTest
 
 from countin import gui, library, separation
@@ -72,8 +72,25 @@ def test_library_click_skips_ready_and_resumes(wave_window, tmp_path, monkeypatc
             break
         QTest.qWait(20)
     assert d.prepare.isEnabled()
-    QTest.mouseClick(d.prepare, Qt.LeftButton)
     index = wave_window.library_index
+    dismissed = []
+
+    def decline_download():
+        dialog = d.findChild(gui.AssetsDialog)
+        if dialog is not None:
+            QTest.mouseClick(dialog.later_b, Qt.LeftButton)
+            dismissed.append(True)
+
+    # A clean checkout must not block on the modal model installer or start a download.
+    with monkeypatch.context() as empty:
+        empty.setattr(gui.assets, "search_dirs", lambda: [tmp_path / "empty"])
+        QTimer.singleShot(0, d, decline_download)
+        QTest.mouseClick(d.prepare, Qt.LeftButton)
+        assert dismissed and index.batch is None
+    if gui.assets.missing("separator"):
+        index.start_batch([path])
+    else:
+        QTest.mouseClick(d.prepare, Qt.LeftButton)
     assert index.batch
     for _ in range(200):
         if index.batch is None:
