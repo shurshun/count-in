@@ -45,9 +45,9 @@ async function check() {
     for (const n of names) await bucket.put("shared/v1/objects/" + hash(n), n);
     await bucket.put("shared/v1/catalog.json", JSON.stringify({[id]:entry}));
     const now = Math.floor(Date.now()/1000);
-    function get(part="", quality=0, signer=other, time=now, proofKey=verifier) {
-      const proof = mac(proofKey, [hash(signer), id, quality, time, part || "lookup"].join("/"));
-      const body = JSON.stringify({id, quality, time, proof});
+    function get(part="", quality=0, signer=other, time=now, proofKey=verifier, sourceId=id) {
+      const proof = mac(proofKey, [hash(signer), sourceId, quality, time, part || "lookup"].join("/"));
+      const body = JSON.stringify({id:sourceId, quality, time, proof});
       return mf.dispatchFetch("http://localhost/v1/shared" + (part ? "/" + part : ""),
         { method:"POST", body, headers:{...headers, authorization:"Bearer "+other, "content-length": String(body.length)} });
     }
@@ -73,6 +73,48 @@ async function check() {
     }
     assert.equal(await (await get("bass",8)).text(), "bass8");
     assert.equal(await (await get("bass",2)).text(), "bass");
+    // Complete a previously unknown song through the authenticated upload and GPU callback.
+    const newId = "3".repeat(32), source = "new audio";
+    const audioKey = hash("count-in:audio:v2/" + newId + "/" + hash(source));
+    const audioId = hash(audioKey);
+    function listen(quality=0, part="", proofKey=audioKey) {
+      return get(part,quality,other,now,proofKey,audioId);
+    }
+    assert.deepEqual(await (await listen()).json(), {hit:false});
+    async function complete(quality, incomplete=false) {
+      const payload = JSON.stringify({duration_s:20, hash:newId, overlap:quality});
+      const made = await mf.dispatchFetch(jobs, {method:"POST",headers,body:payload});
+      assert.equal(made.status, 201);
+      const item = await made.json();
+      const uploaded = await mf.dispatchFetch("http://localhost"+item.upload, {method:"PUT",body:source,
+        headers:{...headers,"X-Countin-Source":newId,"content-length":String(source.length)}});
+      assert.equal(uploaded.status, 200);
+      const h = newId+"-o"+quality;
+      for (const n of incomplete ? names.slice(0,4) : names)
+        await bucket.put("stems/"+digest+"/"+h+"/"+n+".flac", n+quality);
+      await db.prepare("UPDATE jobs SET status='running',runpod_id='new' WHERE id=?").bind(item.id).run();
+      const path="/w/"+item.id+"/complete", exp=now+120;
+      const sig=mac(signing, ["POST",path,exp].join("\n"));
+      const res=await mf.dispatchFetch("http://localhost"+path+"?exp="+exp+"&sig="+sig,
+        {method:"POST",headers,body:JSON.stringify({id:"new",status:"COMPLETED"})});
+      assert.equal(res.status, 200);
+    }
+    await complete(2);
+    assert.equal((await (await listen()).json()).quality, 2);
+    assert.deepEqual(await (await listen(8)).json(), {hit:false});
+    assert.deepEqual(await (await listen(2,"guitar",audioId)).json(), {hit:false});
+    const forged = hash("count-in:audio:v2/" + newId + "/" + hash("other audio"));
+    assert.deepEqual(await (await get("",0,other,now,forged,hash(forged))).json(), {hit:false});
+    await complete(4, true);
+    assert.deepEqual(await (await listen(4)).json(), {hit:false});
+    await complete(8);
+    assert.equal((await (await listen()).json()).quality, 8);
+    for (const n of names) {
+      assert.equal(await (await listen(8,n)).text(), n+"8");
+      assert.equal(await (await listen(2,n)).text(), n+"2");
+    }
+    assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE token_hash=?")
+      .bind(hash(other)).first("n"), 0);
     await db.prepare("UPDATE tokens SET revoked_at=unixepoch() WHERE hash=?").bind(hash(other)).run();
     assert.equal((await get()).status, 401);
   } finally {

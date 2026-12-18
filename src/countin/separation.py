@@ -90,24 +90,11 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             track_title = " — ".join(filter(None, (artist, title))) if title else song.name
             quality = cloud_overlap()
             local_key = (stem_keys or {}).get(2) or stemcache.key(song, 2)
-            shared = cloud.shared_parts(song, local_key, quality, sr, pcm.shape, job.report,
-                                        job.cancelled.is_set, cache_flac)
-            if shared is not None:
-                parts, chosen = shared
-                # The GPU input is normalized to fit PCM16, local 2x seeds are not.
-                if chosen > 2 and pcm.size:
-                    peak = max(float(pcm.max()), -float(pcm.min()))
-                    if peak > 1.0:
-                        for part in parts.values():
-                            part *= peak
-                        if cache_flac is not None:
-                            cache_flac.clear()
-                return parts, chosen, False
             overlap = quality or 8
             key = (stem_keys or {}).get(overlap) or stemcache.key(song, overlap)
-            st = cloud.separate(pcm, sr, key, job.report, job.cancelled.is_set, overlap,
-                                track_title=track_title, cache_flac=cache_flac,
-                                local_work=job.local_work if job.stage is None else None)
+            st, overlap = cloud.separate_song(
+                song, local_key, key, pcm, sr, quality, job.report, job.cancelled.is_set,
+                cache_flac, track_title=track_title, local_work=job.local_work if job.stage is None else None)
             worker.separator().last = (time.monotonic() - began, _("в облаке"))
             return st, overlap, False
         except cloud.Cancelled:

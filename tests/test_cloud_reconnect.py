@@ -67,6 +67,72 @@ def test_shared_stems_use_only_cache_routes_and_validate_all_five(monkeypatch, t
         assert all(np.array_equal(v, pcm) for v in parts.values())
 
 
+@pytest.mark.parametrize("peak", [0.5, 1.5])
+def test_new_song_second_key_checks_audio_and_never_creates_job(tmp_path, monkeypatch, peak):
+    import hashlib
+    import hmac
+    from pathlib import Path
+
+    song = tmp_path / "new.wav"
+    pcm = np.linspace(-peak, peak, 512, dtype=np.float32).reshape(-1, 2)
+    sf.write(song, pcm, 44100, subtype="FLOAT")
+    source = stemcache.key(song, 2)
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "cache")
+    names = ["guitar", "vocals", "drums", "piano", "bass"]
+    requests = []
+    inputs = []
+    files = {}
+    sha = lambda data: hashlib.sha256(data).hexdigest()
+
+    def transport(req, timeout):
+        path = req.selector
+        requests.append(path)
+        owner = req.get_header("Authorization") == "Bearer first"
+        if path.startswith("/v1/shared"):
+            body = json.loads(req.data)
+            if len(body["id"]) == 32 or not files:
+                return response(b'{"hit":false}', "application/json")
+            assert not owner
+            verifier = sha(f"count-in:audio:v2/{source}/{sha(inputs[0])}".encode())
+            assert body["id"] == sha(verifier.encode())
+            name = Path(path).name if path != "/v1/shared" else "lookup"
+            msg = f"{sha(b'second')}/{body['id']}/{body['quality']}/{body['time']}/{name}"
+            assert body["proof"] == hmac.digest(verifier.encode(), msg.encode(), "sha256").hex()
+            if name == "lookup":
+                assert body["quality"] == 0
+                return response(json.dumps(dict(hit=True, quality=2,
+                    parts={n: sha(files[n]) for n in names})).encode(), "application/json")
+            assert body["quality"] == 2
+            return response(files[name], "audio/flac")
+        assert owner
+        if path == "/v1/jobs":
+            data = dict(id="job", status="uploading", upload="/v1/jobs/job/input")
+        elif path.endswith("/input"):
+            assert req.get_header("X-countin-source") == source
+            inputs.append(b"".join(req.data))
+            files.update(dict.fromkeys(names, inputs[0]))
+            data = dict(ok=True)
+        elif path.endswith("/start"):
+            data = dict(status="done", stems={n: "/stems/" + n for n in names})
+        else:
+            return response(files[Path(path).name], "audio/flac")
+        return response(json.dumps(data).encode(), "application/json")
+
+    monkeypatch.setattr(cloud, "_open", transport)
+    args = (song, source, source, pcm, 44100)
+    first, q = cloud.separate_song(*args, 2, lambda *_: None, lambda: False, {}, token="first")
+    assert q == 2 and requests.count("/v1/jobs") == len(inputs) == 1
+    requests.clear()
+    cache = {}
+    second, q = cloud.separate_song(*args, 0, lambda *_: None, lambda: False, cache, token="second")
+    assert q == 2 and set(first) == set(second) == set(names)
+    assert len(requests) == 7 and all(p.startswith("/v1/shared") for p in requests)
+    assert cache == ({} if peak > 1 else files)
+    for n in names:
+        np.testing.assert_array_equal(first[n], second[n])
+        np.testing.assert_allclose(second[n], pcm, atol=5e-5)
+
+
 def test_reopening_a_song_resumes_an_already_queued_cloud_job(monkeypatch, tmp_path):
     from countin.core import stemcache
     monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "stems")
