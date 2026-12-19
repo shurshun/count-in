@@ -72,7 +72,7 @@ log = logging.getLogger("countin")
 
 AUDIO_EXT = {".mp3", ".flac", ".m4a", ".wav", ".aif", ".aiff", ".ogg"}
 SPECULATIVE_DELAY_MS = 1200
-SPEED_PRESETS = (75, 85, 90, 95, 100)
+SPEED_PRESETS = (75, 80, 85, 90, 95, 100)
 MUTE = -41  # level slider bottom means "remove"
 # Parts the backing-track card can turn down: (stem name in the model, label, icon, mute tooltip)
 # Why each job runs, shown under its progress title
@@ -4537,6 +4537,7 @@ class Window(QMainWindow):
                 self.studio_console.layout().insertWidget(0, self.take_panel, 5)
             self.take_panel.set_mode(mode)
         elif self.take_panel is not None:
+            self.take_panel.cancel_warmup()
             self.take_panel.cancel_prepare()
             if self.take_panel.busy():
                 self.take_panel.finish()
@@ -5415,6 +5416,10 @@ class Window(QMainWindow):
     def _remember(self, path: Path):
         """Most recent first, eight at most; files that are gone drop out."""
         st = QSettings()
+        hidden = studio.stored("library_removed", [])
+        if str(path) in hidden:
+            hidden.remove(str(path))
+            studio.save("library_removed", hidden)
         old = [p for p in st.value(RECENT_KEY, []) or [] if isinstance(p, str)]
         st.setValue(RECENT_KEY, [str(path)] + [p for p in old if p != str(path)][:7])
         self._show_recent()
@@ -5611,6 +5616,8 @@ class Window(QMainWindow):
         if self.current and self.current.analysis and not self.restoring:
             self.song_timer.start()
             self.undo_timer.start()
+            if self.take_panel is not None and self._take_mode == "record":
+                self.take_panel.warm_record()
 
     def _edit_state(self) -> tuple:
         """What undo brings back: tempo, the "1", the pauses the user made or edited, removed pauses, markers."""
@@ -7299,9 +7306,13 @@ class Window(QMainWindow):
         t = self.current
         if self.job or self.restoring or not (t and t.analysis and self.pcm is not None):
             return
+        playing = self.play_start is not None
+        if self._take_mode == "record" and self.take_panel is not None and not (playing or self.want_play):
+            # Only one idle render. An original-only preview would evict the stems Record needs.
+            self.take_panel.warm_record()
+            return
         settings = self._playback_settings()
         needs_parts = self._needs_parts(settings)
-        playing = self.play_start is not None
         if self.conserve_resources and not continuation:
             if playing:
                 if not self.want_play and cursor is None:

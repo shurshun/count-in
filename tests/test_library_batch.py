@@ -334,3 +334,58 @@ def test_album_art_while_creating_menus(qt_app, tmp_path, monkeypatch):
             assert (image.width(), image.height()) == (512, 256)
     image_bytes = b"bad cover"
     assert gui._album_art(track, lambda: None) is None
+
+
+def test_library_remove_checks_and_resize(wave_window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    w = wave_window
+    monkeypatch.setattr(songs, "imports_dir", lambda: tmp_path)
+    files = [tmp_path / f"{name}.wav" for name in "abc"]
+    for n, path in enumerate(files):
+        sf.write(path, np.zeros(5000+n), 44100)
+        w._remember(path)
+    duplicate = tmp_path / "copy.wav"
+    duplicate.write_bytes(files[0].read_bytes())
+    d = library.LibraryDialog(w)
+    d.show()
+
+    def scanned(count):
+        for _ in range(150):
+            wait_worker()
+            if d.grid.count() == count and not w.library_index.job:
+                break
+        assert d.grid.count() == count
+
+    scanned(3)
+    d.cover_size.setValue(150)
+    assert QSettings().value("library/coverSize", type=int) == 150
+    assert d.grid.gridSize().width() == 243
+
+    def toggle(row):
+        rect = d.grid.visualItemRect(d.grid.item(row))
+        QTest.mouseClick(d.grid.viewport(), Qt.LeftButton, pos=d.grid.check_rect(rect).center())
+
+    d.grid.clearSelection()
+    toggle(0)
+    toggle(1)
+    assert len(d.paths()) == 2
+    toggle(0)
+    assert len(d.paths()) == 1
+    toggle(0)
+    removed = set(d.paths())
+    for answer in (QMessageBox.Cancel, QMessageBox.Yes):
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: answer)
+        QTest.mouseClick(d.remove, Qt.LeftButton)
+        if answer == QMessageBox.Cancel:
+            assert set(d.paths()) == removed and d.grid.count() == 3
+    scanned(1)
+    assert not removed.intersection(QSettings().value("recent/files", []))
+    assert all(p.is_file() for p in [*files, duplicate])
+    d.close()
+    w._remember(next(p for p in files if str(p) in removed))
+    d = library.LibraryDialog(w)
+    d.show()
+    scanned(2)
+    assert d.cover_size.value() == 150
+    d.close()
