@@ -23,7 +23,7 @@ from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QFontDataba
 from PySide6.QtWidgets import (
     QAbstractButton, QToolButton, QStyle, QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMenu, QPlainTextEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QRadioButton, QScrollArea,
-    QGraphicsDropShadowEffect, QSlider, QSpinBox, QSplitter, QStackedWidget, QStatusBar, QWidgetAction, QTextBrowser, QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QSlider, QSpinBox, QSplitter, QStackedWidget, QWidgetAction, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .export import (
@@ -108,8 +108,13 @@ BUSY_WHY = {
 
 STYLE = """
 QMainWindow, QStackedWidget > QWidget, #header { background: @WINDOW@; }
-QStatusBar { background: @SIDEBAR@; border-top: 1px solid @BORDER@; }
-QStatusBar QLabel { padding: 0 8px; }
+QFrame#footer { background: @SIDEBAR@; border: 1px solid @BORDER@; border-radius: 11px; }
+QFrame#footer QStackedWidget > QWidget, QFrame#footer QLabel { background: transparent; color: @FIELD@; }
+QFrame#footer QLabel#version { background: @CARD@; border-radius: 7px; padding: 3px 8px; font-weight: 600; }
+QFrame#footer QPushButton#small, QFrame#footer QPushButton#cancelBacking {
+    color: @INK@; border: 1px solid @BORDER@; border-radius: 8px; padding: 3px 10px; background: @CARD@;
+}
+QFrame#footer QPushButton#small:hover, QFrame#footer QPushButton#cancelBacking:hover { background: @HOVER@; }
 /* Use the list delegate on macOS too. The native menu delegate ignores the popup text color. */
 QComboBox { combobox-popup:0; background:@CARD@; color:@INK@; border:1px solid @BORDER@;
             border-radius:7px; padding:3px 30px 3px 9px; }
@@ -288,7 +293,6 @@ QFrame#console QLabel:disabled, QFrame#console QPushButton:disabled,
 QFrame#console QCheckBox:disabled, QFrame#console QComboBox:disabled { color:rgba(127,127,127,.8); }
 QFrame#console QSlider::sub-page:horizontal:disabled { background:rgba(127,127,127,.42); }
 QFrame#console QSlider::handle:horizontal:disabled { background:rgba(127,127,127,.85); }
-QStatusBar, QStatusBar QLabel { color: @FIELD@; }
 QFrame#busyCard { background: @SEP_CARD@; border: 1px solid @BORDER@; border-radius: 20px; }
 #busyTitle { font-size: 24px; font-weight: 700; }
 #busyWhy { font-size: 14px; color: @FIELD@; }
@@ -933,6 +937,52 @@ class ClickLabel(QLabel):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
             self.clicked.emit()
+
+
+class StatusText(QLabel):
+    """Keep the full message available to the transport even when only one line fits."""
+
+    def __init__(self, *, icon=True):
+        super().__init__(textFormat=Qt.PlainText)
+        self.icon = icon
+        self.setSizePolicy(QSizePolicy.Ignored if icon else QSizePolicy.Preferred,
+                           QSizePolicy.Ignored if icon else QSizePolicy.Preferred)
+        self.setMinimumWidth(1)
+        self.error = False
+
+    def setText(self, text, *, error=False):
+        self.error = error
+        super().setText(text)
+        self.setToolTip(text)
+        self.update()
+
+    def clear(self):
+        self.setText("")
+
+    def _draw_icon(self, p):
+        p.setRenderHint(QPainter.Antialiasing)
+        dark = is_dark(QApplication.instance())
+        warning = QColor("#ff928e" if dark else "#af2932")
+        p.setPen(QPen(warning if self.error else QColor("#72bcff" if dark else "#0769cf"), 1.4))
+        cy = self.height() / 2
+        p.drawEllipse(QPointF(8, cy), 6.5, 6.5)
+        p.drawLine(QLineF(8, cy-3, 8, cy+1) if self.error else QLineF(8, cy-1, 8, cy+3))
+        p.drawPoint(QPointF(8, cy+3 if self.error else cy-3))
+        p.setPen(warning if self.error else self.palette().windowText().color())
+
+    def paintEvent(self, event):
+        text = self.text().strip()
+        if not text:
+            return
+        p = QPainter(self)
+        p.setPen(self.palette().windowText().color())
+        area = self.rect()
+        if self.icon:
+            self._draw_icon(p)
+            area.adjust(24, 0, 0, 0)
+        line, more, _rest = text.partition("\n")
+        message = self.fontMetrics().elidedText(line.rstrip() + ("…" if more else ""), Qt.ElideRight, area.width())
+        p.drawText(area, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, message)
 
 
 class LeadStatus(ClickLabel):
@@ -4404,6 +4454,8 @@ class Window(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "reveal_b"):
+            self.reveal_b.setText(self.reveal_b.accessibleName() if event.size().width() >= 1120 else "")
         if hasattr(self, "header"):
             compact = event.size().width() < 1340
             self.selection_time.setVisible(event.size().width() >= 1660)
@@ -5080,25 +5132,31 @@ class Window(QMainWindow):
                 label = _("Подготовка")
             else:
                 label = ""
-        text = self.activity.fontMetrics().elidedText(label, Qt.ElideRight, 190) if label else ""
-        if text != self.activity.text():
-            self.activity.setText(text)
+        if label != self.activity.text():
+            self.activity.setText(label)
+            self.activity.setVisible(bool(label) and self.status_stack.currentIndex() == 0)
 
     def _build_status(self):
-        sb = QStatusBar()
-        sb.setSizeGripEnabled(False)
-        self.setStatusBar(sb)
-        self.status = QLabel()
-        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.activity = QLabel(objectName="field")
-        sb.addPermanentWidget(self.activity)
+        inset = QHBoxLayout()
+        inset.setContentsMargins(16, 0, 16, 4)
+        self.centralWidget().layout().addLayout(inset)
+        footer = QFrame(objectName="footer")
+        inset.addWidget(footer)
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(12, 4, 6, 4)
+        row.setSpacing(10)
+        self.status = StatusText()
+        self.activity = StatusText(icon=False)
+        self.activity.setMaximumWidth(190)
+        self.activity.hide()
         self.activity_timer = QTimer(self, interval=450, timeout=self._activity)
         self.activity_timer.start()
-        self.reveal_b = QPushButton(_("Показать в Finder") if sys.platform == "darwin" else _("Показать в папке"),
-                                    objectName="small", clicked=self._reveal)
+        self.reveal_b = QPushButton(objectName="small", clicked=self._reveal)
+        self.reveal_b.setAccessibleName(_("Показать в Finder") if sys.platform == "darwin" else _("Показать в папке"))
+        self.reveal_b.setIcon(glyph("folder", QColor("#428ee8"), 16))
         self.reveal_b.setFocusPolicy(Qt.TabFocus)
         self.reveal_b.setToolTip(_("Показать сохранённый файл"))
-        self.version_l = QLabel(f"v{update.current_version()}")
+        self.version_l = QLabel(f"v{update.current_version()}", objectName="version", alignment=Qt.AlignCenter)
         self.version_l.setToolTip(_("Версия приложения"))
 
         self.update_b = QPushButton(objectName="update", clicked=self._update_action)
@@ -5108,16 +5166,13 @@ class Window(QMainWindow):
         progress_layout = QHBoxLayout(progress_row)
         progress_layout.setContentsMargins(0, 0, 0, 0)
         progress_layout.setSpacing(10)
-        self.backing_caption = QLabel()
+        self.backing_caption = StatusText(icon=False)
         pulse = QProgressBar(minimum=0, maximum=0, textVisible=False)
-        pulse.setFixedSize(92, 4)
+        pulse.setFixedSize(48, 4)
         pulse.setStyleSheet("QProgressBar {border:0; border-radius:2px; background:rgba(120,145,165,60)}"
                             "QProgressBar::chunk {background:#22adff; border-radius:2px}")
         cancel = QPushButton(_("Отмена"), objectName="cancelBacking")
-        cancel.setFixedHeight(22)
         cancel.setCursor(Qt.PointingHandCursor)
-        cancel.setStyleSheet("QPushButton {padding:0 10px; border-radius:11px; border:1px solid rgba(120,145,165,120)}"
-                             "QPushButton:hover {background:rgba(120,145,165,50)}")
         for control_widget in (pulse, self.backing_caption, cancel):
             progress_layout.addWidget(control_widget)
         cancel.clicked.connect(lambda: self.take_panel and self.take_panel.cancel_prepare())
@@ -5126,20 +5181,31 @@ class Window(QMainWindow):
         self.status_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_stack.addWidget(self.status)
         self.status_stack.addWidget(progress_row)
-        sb.addWidget(self.status_stack, 1)
-        sb.addPermanentWidget(self.reveal_b)
-
-        # Badge and version share one widget, so the status bar's item spacing stays out from between them.
-        ver = QWidget()
-        h = QHBoxLayout(ver)
-        h.setContentsMargins(0, 0, 8, 0)
-        h.setSpacing(8)
-        for x in (self.update_b, self.version_l):
-            x.setAttribute(Qt.WA_LayoutUsesWidgetRect)  # macOS style otherwise pads them unevenly
-            h.addWidget(x)
-        sb.addPermanentWidget(ver)
+        self.status_stack.currentChanged.connect(
+            lambda index: self.activity.setVisible(index == 0 and bool(self.activity.text())))
+        self.status_stack.setMinimumWidth(pulse.width() + cancel.sizeHint().width() + 60)
+        self.output_notice = StatusText()
+        self.output_notice.hide()
+        self.notice_timer = QTimer(self, singleShot=True, interval=7000, timeout=self._clear_output_notice)
+        row.addWidget(self.output_notice, 1)
+        row.addWidget(self.status_stack, 1)
+        for x in (self.activity, self.reveal_b, self.update_b, self.version_l):
+            x.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+            row.addWidget(x, 0, Qt.AlignVCenter)
+        footer.setFixedHeight(max(36, self.fontMetrics().height() + 18))
         self.reveal_b.hide()
         self._show_version()
+
+    def _show_output_notice(self, text):
+        self.output_notice.setText(text)
+        self.status_stack.hide()
+        self.output_notice.show()
+        self.notice_timer.start()
+
+    def _clear_output_notice(self):
+        self.notice_timer.stop()
+        self.output_notice.hide()
+        self.status_stack.show()
 
     def _show_version(self):
         """The badge shows once an update is ready to install, or when it can only be downloaded by hand."""
@@ -5338,7 +5404,7 @@ class Window(QMainWindow):
         self._update_menu(_("Проверить обновления…"))
         if isinstance(release, Exception):
             if manual:
-                self.status.setText(_("Не удалось проверить обновления: {e}", e=release))
+                self.status.setText(_("Не удалось проверить обновления: {e}", e=release), error=True)
         elif not release:
             if manual:
                 self.status.setText(_("Установлена последняя версия, v{version}", version=update.current_version()))
@@ -5388,7 +5454,7 @@ class Window(QMainWindow):
         self.release = release
         if isinstance(result, Exception):
             self._update_menu(_("Проверить обновления…"))
-            self.status.setText(_("Не удалось загрузить обновление: {e}", e=result))
+            self.status.setText(_("Не удалось загрузить обновление: {e}", e=result), error=True)
 
             # The badge falls back to the download page.
             self.release.sha256 = ""
@@ -6773,7 +6839,7 @@ class Window(QMainWindow):
                 self.wave.clicks = clicks
         except Exception as e:  # unreadable or empty MIDI pattern
             self.wave.clicks = []
-            self.status.setText(str(e))
+            self.status.setText(str(e), error=True)
         # The overview always reserves the count-in, even while it is silent.
         # Keep display-only hits out of the waveform's audible click list.
         preview = self.wave.clicks
@@ -6951,7 +7017,7 @@ class Window(QMainWindow):
         self._finish()
         self.resume_at = None
         self.audition_end = None
-        self.status.setText(msg)
+        self.status.setText(msg, error=True)
         QMessageBox.warning(self, "Count-In", msg)
 
     def _cancelled(self):
@@ -7427,7 +7493,7 @@ class Window(QMainWindow):
             if self.ready_preview is not None and task.args[1].training:
                 self.trainer_steps = self.ready_preview.training[2] if self.ready_preview.training else 0
                 self._refresh()
-            self.status.setText(msg)
+            self.status.setText(msg, error=True)
         self._prepare_lead()
 
     def _preview_ready(self, result):
@@ -7526,13 +7592,13 @@ class Window(QMainWindow):
             self.player.play(base, stems, sr, start=sample, source_clock=state)
         except Exception as e:  # no output device, unsupported channel count
             log.exception("audio output failed")
-            self.status.setText(_("Не удалось воспроизвести: {e}", e=e))
+            self.status.setText(_("Не удалось воспроизвести: {e}", e=e), error=True)
             self.ready_preview = None
             self._release_audio()
             self._end_routine()
             return
         if self.player.output_notice:
-            self.statusBar().showMessage(self.player.output_notice, 7000)
+            self._show_output_notice(self.player.output_notice)
         self.play_start = state.source_at(0.0)
         self.started_at = time.monotonic()
         self.started_rate = round((self.loop_rate or self.speed/100)*100)
@@ -7635,7 +7701,7 @@ class Window(QMainWindow):
             kind = self.practice_task.args[0]
             self.practice_task = None
             self.practice_data[kind] = None
-            self.status.setText(_("Анализ для репетиции") + " · " + error)
+            self.status.setText(_("Анализ для репетиции") + " · " + error, error=True)
             self._practice_next()
 
     def _practice_ready(self, result):
@@ -7841,7 +7907,7 @@ class Window(QMainWindow):
     def _tick(self):
         if self.player.disconnected:
             self._stop()
-            self.status.setText(_("Аудиопоток остановлен. Проверьте интерфейс."))
+            self.status.setText(_("Аудиопоток остановлен. Проверьте интерфейс."), error=True)
             return
         if self.isMinimized():
             metrics.last = None
@@ -7940,8 +8006,7 @@ class Window(QMainWindow):
             if not self.routine_advancing:
                 self._end_routine()
             return
-        if self.player.output_notice and self.statusBar().currentMessage() == self.player.output_notice:
-            self.statusBar().clearMessage()
+        self._clear_output_notice()
         self.player.stop()
         self._release_audio()
         self.play_start = None
@@ -8258,7 +8323,7 @@ class Window(QMainWindow):
         if self.lead_job is not None and self.sender() is self.lead_job.signals:
             self.lead_job = None
             if self.suppress_lead.isChecked():
-                self.status.setText(error)
+                self.status.setText(error, error=True)
 
     def _click_all_toggled(self, _on: bool):
         self._refresh()
@@ -8302,7 +8367,7 @@ class Window(QMainWindow):
         def failed(error):
             if self.click_job is click_job:
                 self.click_job = None
-                self.status.setText(error)
+                self.status.setText(error, error=True)
 
         click_job.signals.done.connect(ready)
         click_job.signals.failed.connect(failed)
@@ -8454,7 +8519,7 @@ class Window(QMainWindow):
             self.hide_busy()
         if self.want_play and self._needs_parts(self._playback_settings()):
             self._stop()
-        self.status.setText(msg)
+        self.status.setText(msg, error=True)
         self._queue_preview()
 
     def _wait_for_stems(self, fn, needed: bool = True) -> bool:
@@ -8550,7 +8615,7 @@ class Window(QMainWindow):
     def _mix_failed(self, error):
         if self.mix_task and self.sender() is self.mix_task.signals:
             self.mix_task = self.mix_pending = None
-            self.status.setText(error)
+            self.status.setText(error, error=True)
 
     def _mixed(self, result):
         seq, frames, env, found, used, quiet = result
@@ -9314,7 +9379,7 @@ class Window(QMainWindow):
             if not 0 <= a < b <= len(base):
                 return False
         if warning := clip_note(state.clipped):
-            self.status.setText(warning)
+            self.status.setText(warning, error=True)
         self._start_buffer(base, stems, sr, start, preroll)
         return True
 
