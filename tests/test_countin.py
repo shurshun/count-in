@@ -549,7 +549,12 @@ def test_dev_update_uses_the_newest_platform_archive_and_verifies_it(tmp_path):
     ]}
     installer = name.removesuffix(".zip") + (".exe" if sys.platform == "win32" else ".dmg")
     assert not update.newer_dev_release(release, "0.11.1.dev131").installer
-    release["assets"].append({"name": installer, "state": "uploaded", "browser_download_url": page + installer})
+    candidate = {"name": installer, "state": "starter", "browser_download_url": page + installer}
+    release["assets"].append(candidate)
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate.update(state="uploaded", browser_download_url=page + installer.replace("dev132", "dev131"))
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate["browser_download_url"] = page + installer
     found = update.newer_dev_release(release, "0.11.1.dev131")
     assert found.installer == page + installer
     assert update.newer_dev_release(release, "0.11.1.dev131+local.164").version == found.version
