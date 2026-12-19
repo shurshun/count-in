@@ -15,7 +15,10 @@
     document.title = r.dataset["title" + r.lang];
   } catch {}
   // This page view is the download click Web Analytics counts; then the browser fetches the file and stays here
-  addEventListener("load", () => setTimeout(() => location.assign("{{url}}"), 300));
+  addEventListener("load", async () => {
+    await Promise.race([releaseInfo, new Promise(resolve => setTimeout(resolve, 1500))]);
+    location.assign(document.querySelector("a[download]").href);
+  });
 </script>
 <meta http-equiv="refresh" content="3; url={{url}}">
 <meta name="theme-color" content="#fbfbfd">
@@ -37,8 +40,8 @@
   <div class="check"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <h1><span lang="en">Thanks for downloading<br>Count-In for {{os_short}}</span><span lang="ru">Спасибо, что скачали<br>Count-In для {{os_short}}</span></h1>
   <p class="again">
-    <span lang="en">Download didn’t start? <a href="{{url}}">Click here</a>.</span>
-    <span lang="ru">Загрузка не началась? <a href="{{url}}">Нажмите сюда</a>.</span>
+    <span lang="en">Download didn’t start? <a download href="{{url}}">Click here</a>.</span>
+    <span lang="ru">Загрузка не началась? <a download href="{{url}}">Нажмите сюда</a>.</span>
   </p>
   <p class="req"><span id="ver"></span>{{req}}</p>
 </div>
@@ -65,8 +68,14 @@
 
 <script>
   // Version and size of the latest release; without them the line shows only the requirements
-  fetch("https://api.github.com/repos/shurshun/count-in/releases/latest").then(r => r.json()).then(r => {
-    const a = r.assets.find(a => a.name === "{{asset}}");
+  const releaseInfo = fetch("https://api.github.com/repos/shurshun/count-in/releases/latest").then(r => r.json()).then(r => {
+    // During publication the latest stable release may still be ZIP-only.
+    const installer = r.assets.find(a => a.name === "{{asset}}");
+    const zip = "{{asset}}".replace(/\.(exe|dmg)$/, ".zip");
+    const a = installer || r.assets.find(a => a.name === zip);
+    if (a && !installer) document.querySelectorAll("a[download]").forEach(link => {
+      link.href = "{{url}}".replace(/\.(exe|dmg)$/, ".zip");
+    });
     if (a) document.getElementById("ver").textContent = r.tag_name + " · " + Math.round(a.size / 1048576) + (document.documentElement.lang === "ru" ? " МБ · " : " MB · ");
   }).catch(() => {});
 </script>

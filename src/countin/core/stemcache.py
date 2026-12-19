@@ -41,16 +41,37 @@ def folder() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "count-in" / "stems"
 
 
+def _stem_digest(overlap: int):
+    from . import assets, stems
+
+    # Explicit overlap IDs are also sent to the shared cache. Keep them platform-independent.
+    name = stems.MODEL
+    if assets.SEPARATOR_REVISION != assets.LEGACY_SEPARATOR:
+        name += "@" + assets.SEPARATOR_REVISION
+    return hashlib.sha256(f"{name}/{overlap}".encode())
+
+
+PRECISION = "fp32"
+
+
+def local_key(original: str, precision=None) -> str:
+    # Quarantine legacy entries which can be local FP16 or shared cloud results.
+    if sys.platform == "darwin":
+        return hashlib.sha256(f"local-{precision or PRECISION}/{original}".encode()).hexdigest()[:32]
+    return original
+
+
 def key(song: Path, overlap: int | None = None) -> str:
     """The song file's content and the separation settings: a re-encoded or edited file gets new stems.
     overlap defaults to the local one; cloud stems pass theirs."""
     from . import stems
 
-    h = hashlib.sha256(f"{stems.MODEL}/{overlap or stems.OVERLAP}".encode())
+    h = _stem_digest(overlap or stems.OVERLAP)
     with open(song, "rb") as f:
         while chunk := f.read(1 << 20):
             h.update(chunk)
-    return h.hexdigest()[:32]
+    result = h.hexdigest()[:32]
+    return local_key(result) if overlap is None else result
 
 
 def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
@@ -58,7 +79,7 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
     from . import cloud, stems
 
     digest = hashlib.sha256()
-    stem_digests = {n: hashlib.sha256(f"{stems.MODEL}/{n}".encode()) for n in {*cloud.OVERLAPS, stems.OVERLAP}}
+    stem_digests = {n: _stem_digest(n) for n in {*cloud.OVERLAPS, stems.OVERLAP}}
     with song.open("rb") as f:
         while chunk := f.read(1 << 20):
             check_cancel()
@@ -66,16 +87,17 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
             for h in stem_digests.values():
                 h.update(chunk)
     keys = {n: h.hexdigest()[:32] for n, h in stem_digests.items()}
-    return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
+    return digest.hexdigest()[:32], {None: local_key(keys[stems.OVERLAP]), **keys}
 
 
 class DrumReader:
-    """Per-analysis reader. Decode at most one 96 MiB page in parallel, never on the audio thread."""
+    """Decode one page within the current memory budget, never on the audio thread."""
 
     def __init__(self, keys, sr, length, check_cancel):
         self.sr, self.length, self.check = sr, length, check_cancel
         self.path = self.revision = self.page = None
         self.failed = False
+        self.features = {}
         for key in dict.fromkeys(keys.values()):
             path = folder() / key / "drums.flac"
             if not path.is_file():
@@ -86,7 +108,14 @@ class DrumReader:
                     stat = path.stat()
                     self.revision = [key, stat.st_size, stat.st_mtime_ns]
                     self.path = path
-                    self.capacity = (96 << 20) // (4 * info.channels)
+                    # Keep 16-bit stems in their lossless integer representation.
+                    # Widen only the requested excerpt, never a whole long song.
+                    self.dtype = np.int16 if info.subtype == "PCM_16" else np.float32
+                    self.channels = info.channels
+                    from . import render
+                    self.workers, budget = render._dsp_budget(False, False)
+                    limit = min(128 << 20, budget // 3)
+                    self.capacity = max(8 * sr, limit // (np.dtype(self.dtype).itemsize * info.channels))
                     # When the whole song won't fit, distant seam checks can
                     # otherwise evict and re-decode several minutes at a time.
                     if length > self.capacity:
@@ -95,13 +124,20 @@ class DrumReader:
             except (OSError, RuntimeError):
                 self.failed = True
 
-    def _read(self, a, b):
-        samples, sr = sf.read(self.path, start=a, stop=b, dtype="float32", always_2d=True)
+    def _read(self, a, b, out):
+        self.check()
+        samples, sr = sf.read(self.path, start=a, stop=b, out=out, always_2d=True)
         if sr != self.sr or len(samples) != b - a:
             raise ValueError("Drum cache changed")
-        return samples
+        self.check()
 
     def __call__(self, start, end):
+        result = self.pcm_page(start, end)
+        if result is not None and result[0].dtype == np.int16:
+            return np.multiply(result[0], 1 / 32768, dtype=np.float32), self.sr
+        return result
+
+    def pcm_page(self, start, end):
         self.check()
         if self.path is None:
             return None
@@ -115,16 +151,18 @@ class DrumReader:
                 self.page = None
                 self.left = max(0, min(first, self.length - self.capacity))
                 self.right = min(self.left + self.capacity, self.length)
-                if last > self.right:
-                    return self._read(first, last), self.sr
-                n = min(4, os.cpu_count() or 1, max(1, (self.right - self.left) // (4 * self.sr)))
+                page = np.empty((self.right - self.left, self.channels), self.dtype)
+                n = min(4, self.workers, max(1, (self.right - self.left) // (4 * self.sr)))
                 edges = np.linspace(self.left, self.right, n + 1, dtype=int).tolist()
                 with ThreadPoolExecutor(max_workers=n) as pool:
-                    chunks = pool.map(self._read, edges[:-1], edges[1:])
-                    self.page = list(zip(edges, edges[1:], chunks))
+                    tasks = [pool.submit(self._read, a, b, page[a-self.left:b-self.left])
+                             for a, b in zip(edges, edges[1:])]
+                    for task in tasks:
+                        task.result()
+                self.page = page
                 self.check()
-            parts = [x[max(0, first-a):min(last, b)-a] for a, b, x in self.page if a < last and first < b]
-            return (parts[0] if len(parts) == 1 else np.concatenate(parts)), self.sr
+            samples = self.page[first-self.left:last-self.left]
+            return samples, self.sr
         except (OSError, RuntimeError, ValueError):
             self.path = None
             self.failed = True
@@ -219,7 +257,7 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
 
 @_exclusive
 def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, bytes] | None = None,
-         check_cancel=None) -> None:
+         check_cancel=None, allow_eviction=True) -> None:
     """Writes the stems into a temporary folder and renames it, so a half-written entry never loads."""
     d = folder() / k
     part = d.with_name(d.name + ".part")
@@ -238,6 +276,13 @@ def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, byte
                         if check_cancel:
                             check_cancel()
                         stream.write(np.clip(y[start:start + 262144], -1.0, 1.0))
+        if check_cancel:
+            check_cancel()
+        if not allow_eviction:
+            # size() includes the staged folder. Keep every previously downloaded song.
+            previous = sum(p.stat().st_size for p in d.glob("*"))
+            if size()[0] - previous > LIMIT:
+                raise BufferError("stem cache full")
         shutil.rmtree(d, ignore_errors=True)
         part.rename(d)
     finally:

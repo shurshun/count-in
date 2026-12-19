@@ -53,6 +53,9 @@
     <p class="lead">Every release, newest first. The app updates itself.</p>
   </div>
   <ul class="toc">
+    <li><a href="#v0-12-14-dev176">0.12.14.dev176</a></li>
+    <li><a href="#v0-12-13">0.12.13</a></li>
+    <li><a href="#v0-12-13-dev175">0.12.13.dev175</a></li>
     <li><a href="#v0-12-12">0.12.12</a></li>
     <li><a href="#v0-12-12-dev171">0.12.12.dev171</a></li>
     <li><a href="#v0-12-12-dev170">0.12.12.dev170</a></li>
@@ -89,11 +92,44 @@
     <li><a href="#v0-1-0">0.1.0</a></li>
   </ul>
   <div class="releases">
-    <section class="card release latest" id="v0-12-12">
+    <section class="card release latest" id="v0-12-14-dev176">
+      <header>
+        <h2>0.12.14.dev176</h2>
+        <time datetime="2026-12-19">December 19, 2026</time>
+        <span class="tag">Latest</span>
+      </header>
+      <ul>
+        <li><b>Library in Dev.</b> With cloud separation enabled, check the entire library for available stems and download them in one go. This does not start separation or spend credits.</li>
+      </ul>
+    </section>
+    <section class="card release" id="v0-12-13">
+      <header>
+        <h2>0.12.13</h2>
+        <time datetime="2026-12-19">December 19, 2026</time>
+      </header>
+      <ul>
+        <li><b>Installation.</b> Run Setup on Windows or drag Count-In to Applications from the DMG on Mac. Existing installations still update automatically.</li>
+        <li><b>Library.</b> Check which songs have stems on disk before starting local separation. Stable processes songs locally, even when Dev has a saved cloud key.</li>
+        <li><b>Updates.</b> A button in the status bar shows when an update is ready. Related menu commands are grouped on Windows.</li>
+        <li><b>Analysis.</b> A second model checks uncertain downbeats. More audio processing runs in Rust. On Mac you can choose FP32 or FP16 for local separation.</li>
+        <li><b>Fixes.</b> Fixed a freeze when opening a menu while album artwork was loading.</li>
+      </ul>
+    </section>
+    <section class="card release" id="v0-12-13-dev175">
+      <header>
+        <h2>0.12.13.dev175</h2>
+        <time datetime="2026-12-19">December 19, 2026</time>
+      </header>
+      <ul>
+        <li><b>Local separation on Mac.</b> Choose Precise (FP32, the default) or Fast (FP16) in Settings → Separation and cache. The next job uses your choice. Each mode keeps its own stems within the same cache limit.</li>
+        <li><b>First beat.</b> When the first downbeat is uncertain, a second model checks the intro and can suggest another starting point.</li>
+        <li><b>Faster analysis.</b> Rust now handles more of the work when finding the key, chords and lead guitar.</li>
+      </ul>
+    </section>
+    <section class="card release" id="v0-12-12">
       <header>
         <h2>0.12.12</h2>
         <time datetime="2026-12-19">December 19, 2026</time>
-        <span class="tag">Latest</span>
       </header>
       <ul>
         <li><b>Playback.</b> Start on any count-in beat, switch speed sooner and try 95%. The beat grid follows fills more closely. Trim the intro and the count-in follows the first attack.</li>

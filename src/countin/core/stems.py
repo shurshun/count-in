@@ -67,7 +67,7 @@ def _chunk_starts(n: int, chunk: int, step: int) -> list[int]:
 
 
 def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | None = None, *,
-             destination: np.ndarray | None = None) -> dict[str, np.ndarray]:
+             destination: np.ndarray | None = None, precision="fp32") -> dict[str, np.ndarray]:
     """Stems (all, or the ones named in only), sample-aligned with pcm and of its shape.
 
     progress(done, total) gets called per chunk.
@@ -102,13 +102,11 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
 
     from . import accel
 
-    ml = accel.load()
+    ml = accel.load(precision)
     device = _device()
 
-    # Half precision on Apple GPUs: about 20% faster per chunk, stems within -67 dB of full precision.
-    dtype = torch.float16 if device == "mps" else torch.float32
     if ml is None:
-        model.to(device, dtype)
+        model.to(device, torch.float32)
     with torch.no_grad():
         for i, s in enumerate(starts):
             part = mix[None, :, s : s + chunk]
@@ -121,13 +119,13 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
                     # A GPU that fails mid-song (out of memory, driver reset) hands the rest to torch
                     log.exception("%s failed, carrying on with torch", ml.name)
                     ml = None
-                    model.to(device, dtype)
+                    model.to(device, torch.float32)
             if y is None:
                 try:
-                    y = model(part.to(device, dtype))[0].float().cpu()
+                    y = model(part.to(device, torch.float32))[0].float().cpu()
                 except NotImplementedError:
-                    device, dtype = "cpu", torch.float32  # an op MPS lacks on this macOS
-                    model.to(device, dtype)
+                    device = "cpu"  # an op MPS lacks on this macOS
+                    model.to(device, torch.float32)
                     y = model(part)[0]
             w = window[: y.shape[-1]]
             out[..., s : s + y.shape[-1]] += y[keep] * w
@@ -135,7 +133,7 @@ def separate(pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] | No
             if progress:
                 progress(i + 1, len(starts))
     out /= weight.clamp(min=1e-10)
-    name = ml.name if ml is not None else f"torch {device}" + (" fp16" if dtype == torch.float16 else "")
+    name = ml.name if ml is not None else f"torch {device} FP32"
     last = (time.monotonic() - began, name)
     log.info("separated %.1f s of audio in %.1f s with %s", n / MODEL_SR, last[0], name)
 

@@ -215,11 +215,72 @@ def place(xs: list[np.ndarray], sr: int, g: Grid, speed: float = 1.0, semis: flo
     return [np.concatenate([np.zeros((round(-g.start / speed * sr), x.shape[1]), dtype=np.float32), x]) for x in out]
 
 
-def write_wav(path: Path, x: np.ndarray, sr: int) -> None:
+def write_wav(path: Path, x, sr: int, *, output_rate=0, pad=0, skip=0, check=None) -> None:
     """32-bit float: stems of a loud master peak above full scale, and an integer WAV would clip them."""
     import soundfile as sf
 
-    sf.write(str(path), x, sr, subtype="FLOAT")
+    from . import render as rd
+    import soxr
+
+    rate = output_rate or sr
+    channels = x.shape[1]
+    converter = soxr.ResampleStream(sr, rate, channels) if rate != sr else None
+    frames = pad + max(0, len(x) - skip)
+    with sf.SoundFile(str(path), "w", rate, channels, subtype="FLOAT") as out:
+        for start in range(0, frames, 65536):
+            if check:
+                check()
+            end = min(start + 65536, frames)
+            lo, hi = skip + max(0, start - pad), skip + max(0, end - pad)
+            if hi > lo and isinstance(x, rd.StreamTrack):
+                rd._wait_stretch(x.batch, hi, check)
+            if end <= pad:
+                block = np.zeros((end-start, channels), np.float32)
+            else:
+                block = x[lo:hi]
+                if start < pad:
+                    block = np.pad(block, ((pad-start, 0), (0, 0)))
+            if converter:
+                block = converter.resample_chunk(block, last=end == frames)
+            out.write(block)
+
+
+def write_parts(stage, tracks, sr, g, speed, semis, clock, output_rate, job):
+    """Bound simultaneous stretch lanes and write published pages directly."""
+    from . import render as rd
+    from ..i18n import _
+    workers, budget = rd._dsp_budget(rd._limited_dsp.get(), False)
+    offset = round((clock.output_at(g.start) if clock else min(0., g.start) / speed) * sr)
+    start = 0 if clock else max(0, round(g.start * sr))
+    names = list(tracks)
+    source = tracks[names[0]][start:]
+    regions = (list(clock.stretch_regions(sr, 0., clock.duration)) if clock else
+               [(0, len(source), speed, round(len(source) / speed), 0, 0)])
+    frames = sum(r[3] for r in regions)
+    footprint = max(1, source.nbytes + frames * source.shape[1] * 4)
+    width = max(1, min(workers, budget // footprint))
+    check = getattr(job, "check_cancel", None)
+    for first in range(0, len(names), width):
+        if check:
+            check()
+        group = names[first:first+width]
+        xs = [tracks[name][start:] for name in group]
+        if not clock and speed == 1 and not semis:
+            output = xs
+        elif (frames and footprint <= budget and rd._native_tracks(xs, sr)
+              and all(0 <= a <= b <= len(xs[0]) for a, b, *_ in regions)):
+            batch = rd.tone.native.Stretch(xs, sr, semis, regions, workers)
+            output = [rd.StreamTrack(batch, i, frames, source.shape[1]) for i in range(len(xs))]
+            del batch
+        elif clock:
+            output = clock.audio(xs, sr, 0., clock.duration, semis, check_cancel=check)
+        else:
+            output = stretch_many(xs, sr, speed, semis, check_cancel=check)
+        for i, name in enumerate(group):
+            job.report(_("{name}: запись", name=f"{name}.wav"))
+            write_wav(stage / f"{name}.wav", output[i], sr, output_rate=output_rate,
+                      pad=max(0, -offset), skip=max(0, offset), check=check)
+        del output
 
 
 @contextmanager

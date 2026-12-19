@@ -27,6 +27,7 @@ class Release:
     version: str
     url: str  # the asset for this platform, or the release page
     sha256: str = ""  # the asset's digest from the API; empty means no self-update
+    installer: str = ""  # optional manual download for exactly this build
 
 
 def current_version() -> str:
@@ -62,16 +63,20 @@ def newer_release(data: dict, current: str) -> Release | None:
         return None
     page = f"https://github.com/{REPO}/releases/latest"
     asset = next((a for a in data.get("assets", []) if a.get("name", "").endswith(asset_suffix())), {})
-    return _asset_release(tag.lstrip("vV"), asset, page)
+    return _asset_release(tag.lstrip("vV"), asset, page, data)
 
 
-def _asset_release(v: str, asset: dict, page: str) -> Release:
+def _asset_release(v: str, asset: dict, page: str, data: dict) -> Release:
     url = asset.get("browser_download_url", "")
     # Only links into this repository get opened or downloaded.
     if not url.startswith(f"https://github.com/{REPO}/"):
         return Release(v, page)
     digest = asset.get("digest") or ""
-    return Release(v, url, digest.removeprefix("sha256:") if digest.startswith("sha256:") else "")
+    filename = asset["name"].removesuffix(".zip") + (".exe" if sys.platform == "win32" else ".dmg")
+    expected = url.rpartition("/")[0] + "/" + filename
+    installer = next((expected for a in data.get("assets", []) if a.get("state") == "uploaded"
+                      and a.get("name") == filename and a.get("browser_download_url") == expected), "")
+    return Release(v, url, digest.removeprefix("sha256:") if digest.startswith("sha256:") else "", installer)
 
 
 def default_channel() -> str:
@@ -95,7 +100,7 @@ def newer_dev_release(data: dict, current: str) -> Release | None:
     latest = max(assets, key=order)
     if order(latest) <= order(current):
         return None
-    return _asset_release(latest, assets[latest], f"https://github.com/{REPO}/releases/tag/{DEV_RELEASE_TAG}")
+    return _asset_release(latest, assets[latest], f"https://github.com/{REPO}/releases/tag/{DEV_RELEASE_TAG}", data)
 
 
 def check(channel: str | None = None) -> Release | None:

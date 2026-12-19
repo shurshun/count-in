@@ -6,6 +6,7 @@ use numpy::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex64 as C};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
+mod analysis;
 mod device;
 mod mixer;
 mod rhythm;
@@ -382,5 +383,6 @@ fn _countin_dsp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(stretch::stem_sum, m)?)?;
     rhythm::register(m)?;
     spectral::register(m)?;
+    analysis::register(m)?;
     mixer::register(m)
 }

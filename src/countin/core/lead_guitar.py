@@ -71,6 +71,10 @@ def _read_or_estimate(directory, guitar, sr, check_cancel):
 
 def estimate_lead(guitar: np.ndarray, sr: int, check_cancel) -> np.ndarray:
     """Return a sample-aligned estimate using bounded, overlapping FFT batches."""
+    from . import tone
+
+    if hasattr(tone.native, "lead_estimate") and guitar.dtype == np.float32 and guitar.shape[1] == 2:
+        return tone.native.lead_estimate(guitar, sr, check_cancel)
     size = 2048
     hop = size // 4
     window = np.hanning(size).astype(np.float32)

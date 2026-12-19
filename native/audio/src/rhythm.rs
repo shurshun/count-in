@@ -243,6 +243,29 @@ fn attacks<'p>(
     lag: usize,
     scale: f64,
 ) -> PyResult<Bound<'p, PyArray1<f64>>> {
+    attack_envelope(py, audio, hop, lag, scale, 1.)
+}
+
+#[pyfunction]
+fn attacks_i16<'p>(
+    py: Python<'p>,
+    audio: PyReadonlyArray2<'_, i16>,
+    hop: usize,
+    lag: usize,
+    scale: f64,
+) -> PyResult<Bound<'p, PyArray1<f64>>> {
+    // Scale once per block. PCM16 values are exact powers-of-two fractions.
+    attack_envelope(py, audio, hop, lag, scale, 1. / (32768. * 32768.))
+}
+
+fn attack_envelope<'p, T: numpy::Element + Copy + Sync + Into<f64>>(
+    py: Python<'p>,
+    audio: PyReadonlyArray2<'_, T>,
+    hop: usize,
+    lag: usize,
+    scale: f64,
+    normalization: f64,
+) -> PyResult<Bound<'p, PyArray1<f64>>> {
     let width = hop
         .checked_mul(audio.as_array().ncols())
         .filter(|&n| n > 0)
@@ -257,13 +280,13 @@ fn attacks<'p>(
                 let (chunks, tail) = frame.as_chunks::<8>();
                 for chunk in chunks {
                     for i in 0..8 {
-                        sums[i] += (chunk[i] as f64).powi(2);
+                        sums[i] += chunk[i].into().powi(2);
                     }
                 }
                 for (sum, &v) in sums.iter_mut().zip(tail) {
-                    *sum += (v as f64).powi(2);
+                    *sum += v.into().powi(2);
                 }
-                let mean = sums.iter().sum::<f64>() / width as f64;
+                let mean = sums.iter().sum::<f64>() * normalization / width as f64;
                 if scale == 0. {
                     (1e-8 + mean).ln()
                 } else {
@@ -626,5 +649,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quiet, m)?)?;
     m.add_function(wrap_pyfunction!(levels, m)?)?;
     m.add_function(wrap_pyfunction!(attacks, m)?)?;
+    m.add_function(wrap_pyfunction!(attacks_i16, m)?)?;
     m.add_function(wrap_pyfunction!(timeline, m)?)
 }

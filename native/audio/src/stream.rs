@@ -76,62 +76,82 @@ impl Storage {
 // A short, phase-indexed windowed sinc when source and device clocks differ.
 // Cache consecutive mixed frames so overlapping taps don't re-run the mixer.
 const TAPS: usize = 32;
+type Weights = Arc<[[f32; TAPS]]>;
 struct Sampler {
-    weights: Vec<[f32; TAPS]>,
-    cache: [(i64, Frame); TAPS],
+    weights: Weights,
+    cache: [Frame; TAPS * 2],
+    end: i64,
     initial: bool,
 }
 impl Sampler {
-    fn new(step: f64) -> Self {
-        let mut weights = Vec::new();
-        if step != 1. {
-            let cutoff = 0.96 / step.max(1.);
-            for phase in 0..=512 {
-                let mut h = std::array::from_fn(|t| {
-                    let x = std::f64::consts::PI * (t as f64 - 15. - phase as f64 / 512.);
-                    let s = if x == 0. {
-                        cutoff
-                    } else {
-                        (x * cutoff).sin() / x
-                    };
-                    (s * (0.5 + 0.5 * (x / 16.).cos())) as f32
-                });
-                let sum = h.iter().sum::<f32>();
-                for v in &mut h {
-                    *v /= sum
-                }
-                weights.push(h)
-            }
-        }
+    fn new(weights: Weights) -> Self {
         Self {
             weights,
-            cache: [(i64::MIN, Frame::default()); TAPS],
+            cache: [Frame::default(); TAPS * 2],
+            end: i64::MIN,
             initial: true,
         }
+    }
+    fn coefficients(cutoff: f64) -> Weights {
+        let mut weights = Vec::with_capacity(513);
+        for phase in 0..=512 {
+            let mut h = std::array::from_fn(|t| {
+                let x = std::f64::consts::PI * (t as f64 - 15. - phase as f64 / 512.);
+                let s = if x == 0. {
+                    cutoff
+                } else {
+                    (x * cutoff).sin() / x
+                };
+                (s * (0.5 + 0.5 * (x / 16.).cos())) as f32
+            });
+            let sum = h.iter().sum::<f32>();
+            for v in &mut h {
+                *v /= sum
+            }
+            weights.push(h)
+        }
+        weights.into()
     }
     fn sample(&mut self, m: &mut Mix, pos: f64, initial: bool) -> Frame {
         let i = pos as i64;
         if self.weights.is_empty() {
             return m.frame(i, initial);
         }
-        if self.initial != initial {
-            self.cache.fill((i64::MIN, Frame::default()));
-            self.initial = initial
+        // Mirror the ring so the convolution always reads a contiguous window.
+        // A loop wrap or a change of first-pass clicks invalidates the overlap.
+        let first = i - 15;
+        let end = first + TAPS as i64;
+        let from = if self.initial == initial && (first..=end).contains(&self.end) {
+            self.end
+        } else {
+            first
+        };
+        for at in from..end {
+            let v = if (0..m.span).contains(&at) {
+                m.frame(at, initial)
+            } else {
+                Frame::default()
+            };
+            let index = at.rem_euclid(TAPS as i64) as usize;
+            self.cache[index] = v;
+            self.cache[index + TAPS] = v;
         }
+        self.end = end;
+        self.initial = initial;
+        let start = first.rem_euclid(TAPS as i64) as usize;
+        let weights = &self.weights[(pos.fract() * 512.).round() as usize];
         let mut f = Frame::default();
-        for (t, &w) in self.weights[(pos.fract() * 512.).round() as usize]
-            .iter()
-            .enumerate()
-        {
-            let at = i + t as i64 - 15;
-            if at < 0 || at >= m.span {
-                continue;
+        let taps = weights.iter().zip(&self.cache[start..start + TAPS]);
+        if m.music_only() {
+            for (&w, v) in taps {
+                for c in 0..2 {
+                    f.music[c] += w * v.music[c];
+                }
             }
-            let (idx, v) = &mut self.cache[at as usize % TAPS];
-            if *idx != at {
-                *idx = at;
-                *v = m.frame(at, initial)
-            }
+            f.dry = f.music;
+            return f;
+        }
+        for (&w, v) in taps {
             for c in 0..2 {
                 f.dry[c] += w * v.dry[c];
                 f.music[c] += w * v.music[c];
@@ -321,6 +341,8 @@ pub struct DeviceCallback {
     pending: AtomicPtr<Graph>,
     retired: AtomicPtr<Graph>,
     rt: Mutex<Runtime>,
+    // Only accessed by publish, never locked on the device thread.
+    coefficients: Mutex<Option<(f64, Weights)>>,
     status: Status,
     frames: usize,
     inputs: usize,
@@ -368,6 +390,7 @@ impl DeviceCallback {
             pending: AtomicPtr::default(),
             retired: AtomicPtr::default(),
             rt: Mutex::default(),
+            coefficients: Mutex::default(),
             status: Status::default(),
             frames,
             inputs,
@@ -505,9 +528,19 @@ impl DeviceCallback {
             initial: true,
             done: false,
         };
+        let weights = if step == 1. {
+            Weights::default()
+        } else {
+            let cutoff = 0.96 / step.max(1.);
+            let mut cached = self.coefficients.lock().unwrap();
+            if cached.as_ref().is_none_or(|(key, _)| *key != cutoff) {
+                *cached = Some((cutoff, Sampler::coefficients(cutoff)));
+            }
+            cached.as_ref().unwrap().1.clone()
+        };
         let next = Box::new(Graph {
             mix,
-            sampler: Sampler::new(step),
+            sampler: Sampler::new(weights),
             step,
             length,
             volume,

@@ -32,13 +32,15 @@ Get the latest version from [Releases](https://github.com/shurshun/count-in/rele
 
 | System | File |
 |---|---|
-| Windows 10/11, x64 | `Count-In-windows-x64.zip` |
-| macOS 14+, Apple Silicon | `Count-In-macos-arm64.zip` |
+| Windows 10/11, x64 | `Count-In-windows-x64.exe` |
+| macOS 14+, Apple Silicon | `Count-In-macos-arm64.dmg` |
 
 The macOS build is signed and notarized by Apple. The Windows build is not signed yet, so Windows warns once.
 
-- **Windows.** Unzip and run `Count-In.exe`. If SmartScreen appears, click "More info" → "Run anyway".
-- **macOS.** Unzip, drag `Count-In.app` to Applications and open it.
+- **Windows.** Run the setup wizard. It adds a Start menu shortcut and installs for your account.
+- **macOS.** Open the DMG, drag Count-In to Applications, then open it from Applications.
+
+ZIP files remain available for automatic updates. **Check stems** shows which songs have local stems. Count-In Dev with cloud access can also download cached stems without using separation credits.
 
 ## How to use
 
@@ -104,9 +106,9 @@ When the detector is unsure, an orange hint appears above the waveform. ×2 and 
 
 ### Processing time
 
-The count-in and analysis take seconds. Separation starts as soon as a track opens and runs on the GPU: about 50 seconds for a 3-minute song on an Apple Silicon Mac (Core ML), on Windows through DirectML on any DirectX 12 graphics card. On a laptop with two graphics cards the app picks the discrete one. You can listen and edit while it runs; the part you are listening to gets separated ahead of the rest. A song separated once comes from the cache next time; Settings show its size and clear it.
+The count-in and analysis take seconds. Separation starts as soon as a track opens and runs on the GPU: through Core ML on an Apple Silicon Mac (FP32 by default, optional FP16 in Settings → Separation and cache), on Windows through DirectML on any DirectX 12 graphics card. On a laptop with two graphics cards the app picks the discrete one. You can listen and edit while it runs; the part you are listening to gets separated ahead of the rest. A song separated once comes from the cache next time; Settings show its size and clear it.
 
-On first launch the app downloads its models once: about 780 MB on a Mac, plus a 712 MB GPU model on Windows. An `assets` folder next to the app works too, for a copy on a flash drive.
+On first launch the app downloads its models once: about 862 MB on a Mac, including an optional 81 MB second beat detector, plus a 712 MB GPU model on Windows. An `assets` folder next to the app works too, for a copy on a flash drive.
 
 ![Progress](docs/screenshots/progress-light-en.png)
 
@@ -131,7 +133,7 @@ Help → Report a Problem… sends your description to the author. You choose wh
 ```bash
 brew install ffmpeg            # or packaging/build_ffmpeg.sh, the LGPL build that goes into bin/
 uv sync
-packaging/fetch_models.sh      # beat_this final0 (81 MB), BS-RoFormer SW (700 MB)
+packaging/fetch_models.sh      # beat_this final0 + final1 (162 MB), BS-RoFormer SW (700 MB)
 ```
 
 ### Run
@@ -222,13 +224,15 @@ Count-In находит темп и первую сильную долю пес�
 
 | Система | Файл |
 |---|---|
-| Windows 10/11, x64 | `Count-In-windows-x64.zip` |
-| macOS 14+, Apple Silicon | `Count-In-macos-arm64.zip` |
+| Windows 10/11, x64 | `Count-In-windows-x64.exe` |
+| macOS 14+, Apple Silicon | `Count-In-macos-arm64.dmg` |
 
 Сборка для macOS подписана и заверена Apple. Сборка для Windows пока не подписана, поэтому Windows один раз предупредит.
 
-- **Windows.** Распакуйте архив и запустите `Count-In.exe`. Если появится SmartScreen, нажмите «Подробнее» → «Выполнить в любом случае».
-- **macOS.** Распакуйте архив, перетащите `Count-In.app` в «Программы» и откройте.
+- **Windows.** Запустите мастер установки. Он добавит ярлык в меню «Пуск» и установит программу для вашей учётной записи.
+- **macOS.** Откройте DMG, перетащите Count-In в «Программы» и запустите оттуда.
+
+ZIP остаются для автообновлений. В библиотеке нажмите **Проверить дорожки**, чтобы увидеть готовые песни на диске. В Dev с подключённым облаком можно скачать готовые дорожки без расхода лимита.
 
 ### Как пользоваться
 
@@ -294,9 +298,9 @@ Count-In находит темп и первую сильную долю пес�
 
 #### Время обработки
 
-Отсчёт и анализ занимают секунды. Разделение начинается сразу после открытия трека и идёт на видеокарте: около 50 секунд на 3-минутную песню на Mac с Apple Silicon (Core ML), на Windows через DirectML на любой видеокарте с DirectX 12. На ноутбуке с двумя видеокартами программа выбирает дискретную. Пока оно идёт, можно слушать и править; отрывок для прослушивания разделяется вне очереди. Песня, которую уже разделяли, берётся из кэша; его размер и очистка есть в настройках.
+Отсчёт и анализ занимают секунды. Разделение начинается сразу после открытия трека и идёт на видеокарте: на Mac с Apple Silicon через Core ML (по умолчанию FP32, для ускорения можно выбрать FP16 в «Настройки → Разделение и кэш»), на Windows через DirectML на любой видеокарте с DirectX 12. На ноутбуке с двумя видеокартами программа выбирает дискретную. Пока оно идёт, можно слушать и править; отрывок для прослушивания разделяется вне очереди. Песня, которую уже разделяли, берётся из кэша; его размер и очистка есть в настройках.
 
-При первом запуске программа один раз скачивает модели: около 780 МБ на Mac и ещё 712 МБ модели для видеокарты на Windows. Подходит и папка `assets` рядом с программой, например на флешке.
+При первом запуске программа один раз скачивает модели: около 862 МБ на Mac, включая дополнительную модель проверки первой доли (81 МБ), и ещё 712 МБ модели для видеокарты на Windows. Подходит и папка `assets` рядом с программой, например на флешке.
 
 ![Прогресс](docs/screenshots/progress-light.png)
 
@@ -321,7 +325,7 @@ Count-In находит темп и первую сильную долю пес�
 ```bash
 brew install ffmpeg            # или packaging/build_ffmpeg.sh, LGPL-сборка для бандла в bin/
 uv sync
-packaging/fetch_models.sh      # beat_this final0 (81 МБ), BS-RoFormer SW (700 МБ)
+packaging/fetch_models.sh      # beat_this final0 + final1 (162 МБ), BS-RoFormer SW (700 МБ)
 ```
 
 #### Запуск

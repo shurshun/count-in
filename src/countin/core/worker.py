@@ -47,7 +47,7 @@ def _serve(requests, replies):
                     from . import accel
 
                     stems._model()
-                    accel.load()
+                    accel.load(msg[1])
                 elif msg[3]:
                     active.add(msg[1])
                     waiting.insert(sum(1 for w in waiting if w[3]), msg)
@@ -69,7 +69,7 @@ def _serve(requests, replies):
             cancelled.discard(msg[1])
 
     def process(msg):
-        _kind, rid, (in_name, shape, sr, only, out_name), _urgent = msg
+        _kind, rid, (in_name, shape, sr, only, out_name, precision), _urgent = msg
         if rid in cancelled:
             replies.put(("cancelled", rid))
             return
@@ -88,7 +88,7 @@ def _serve(requests, replies):
                 while waiting and waiting[0][3] and not msg[3]:  # an urgent excerpt goes first
                     run(waiting.pop(0))
 
-            stems.separate(pcm, sr, progress, only=only, destination=out)
+            stems.separate(pcm, sr, progress, only=only, destination=out, precision=precision)
             replies.put(("done", rid, stems.last))
         except Cancelled:
             replies.put(("cancelled", rid))
@@ -153,10 +153,11 @@ class Separator:
         """Starts the process and loads the models in it."""
         with self.lock:
             self._ensure()
-            self.requests.put(("warm",))
+            from . import stemcache
+            self.requests.put(("warm", stemcache.PRECISION))
 
     def separate(self, pcm: np.ndarray, sr: int, progress=None, only: tuple[str, ...] = (), urgent: bool = False,
-                 cancelled=lambda: False) -> dict[str, np.ndarray]:
+                 cancelled=lambda: False, precision="fp32") -> dict[str, np.ndarray]:
         pcm = np.ascontiguousarray(pcm, np.float32)
         src = shared_memory.SharedMemory(create=True, size=max(pcm.nbytes, 1))
         dst = requests = waiting = None
@@ -168,7 +169,7 @@ class Separator:
                 self._ensure()
                 waiting, requests = self.waiting, self.requests
                 waiting[rid] = q
-                requests.put(("separate", rid, (src.name, pcm.shape, sr, tuple(only), dst.name), urgent))
+                requests.put(("separate", rid, (src.name, pcm.shape, sr, tuple(only), dst.name, precision), urgent))
             sent_cancel = False
             while True:
                 try:

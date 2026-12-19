@@ -291,6 +291,7 @@ class Control:
 
     def start(self):
         self.publish()
+        render._live_streams.add(id(self))
         if self.player is not None:
             self.player._control = self
         if QCoreApplication.instance() and QThread.currentThread() == QCoreApplication.instance().thread():
@@ -302,6 +303,7 @@ class Control:
         if self.closed:
             return
         self.closed = True
+        render._live_streams.discard(id(self))
         if self.timer is not None:
             self.timer.stop()
             self.timer = None

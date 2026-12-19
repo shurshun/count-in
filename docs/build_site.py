@@ -85,34 +85,31 @@ ARROW = '<span class="arrow">→</span>'
 # Install steps per platform: a CSS illustration, then the English and Russian text
 DOWNLOADS = {
     "mac": {
-        "os_short": "Mac", "asset": "Count-In-macos-arm64.zip", "req": "macOS 14+ · Apple Silicon",
+        "os_short": "Mac", "asset": "Count-In-macos-arm64.dmg", "req": "macOS 14+ · Apple Silicon",
         "other_os": "Windows", "other_slug": "windows",
         "steps": [
-            ('<div class="item"><div class="zip"></div>Count-In-macos-arm64.zip</div>' + ARROW + APP.format("Count-In.app"),
-             "The zip is in your Downloads folder. Double-click it to unpack <b>Count-In.app</b>.",
-             "Архив лежит в «Загрузках». Дважды щёлкните по нему, рядом появится <b>Count-In.app</b>."),
+            ('<div class="item"><div class="zip"></div>Count-In-macos-arm64.dmg</div>' + ARROW + APP.format("Count-In.app"),
+             "Double-click the disk image in Downloads to open the installer window.",
+             "Дважды нажмите на образ диска в «Загрузках», чтобы открыть окно установки."),
             (APP.format("Count-In.app") + '<span class="arrow">- - →</span><div class="item"><div class="folder"><span>A</span></div>'
              + t("Applications", "Программы") + "</div>",
-             "Drag Count-In into Applications and open it. From Downloads it can't update itself.",
-             "Перетащите Count-In в «Программы» и откройте. Из «Загрузок» программа не сможет обновляться."),
+             "Drag Count-In to Applications. Eject the disk image, then launch Count-In from Applications to enable updates.",
+             "Перетащите Count-In в «Программы». Извлеките образ и запускайте приложение из «Программ», чтобы работали обновления."),
         ],
     },
     "windows": {
-        "os_short": "Windows", "asset": "Count-In-windows-x64.zip", "req": "Windows 10/11 · x64",
+        "os_short": "Windows", "asset": "Count-In-windows-x64.exe", "req": "Windows 10/11 · x64",
         "other_os": "Mac", "other_slug": "mac",
         "steps": [
-            ('<div class="item"><div class="zip"></div>Count-In-windows-x64.zip</div><div class="mock menu"><div>' + t("Open", "Открыть")
-             + '</div><div class="on">' + t("Extract All…", "Извлечь все…") + "</div><div>" + t("Copy", "Копировать") + "</div></div>",
-             "The zip is in your Downloads folder. Right-click it and choose <b>Extract All</b>.",
-             "Архив лежит в «Загрузках». Щёлкните по нему правой кнопкой и выберите <b>Извлечь все</b>."),
-            ('<div class="item"><div class="folder win"></div>Count-In</div><span class="arrow">- - →</span>'
-             '<div class="item"><div class="folder win"></div>' + t("Documents", "Документы") + "</div>",
-             "Move the Count-In folder somewhere permanent, such as Documents, and run <b>Count-In.exe</b>. Updates need a folder you can write to.",
-             "Перенесите папку Count-In в постоянное место, например в «Документы», и запустите <b>Count-In.exe</b>. Для обновлений нужна папка с правом записи."),
-            ('<div class="mock smartscreen"><b>' + t("Windows protected your PC", "Windows защитила ваш компьютер") + "</b><u>"
-             + t("More info", "Подробнее") + '</u><span class="btn">' + t("Run anyway", "Выполнить в любом случае") + "</span></div>",
-             "Windows warns about unsigned apps once. Click <b>More info</b>, then <b>Run anyway</b>.",
-             "Windows один раз предупреждает о неподписанных программах. Нажмите <b>Подробнее</b>, затем <b>Выполнить в любом случае</b>."),
+            (APP.format("Count-In-windows-x64.exe"),
+             "Open the installer from Downloads. Windows may show a warning because the installer is unsigned.",
+             "Запустите установщик из «Загрузок». Windows может предупредить, что у установщика нет подписи."),
+            ('<div class="mock"><b>Count-In</b><span class="btn">' + t("Next", "Далее") + "</span></div>",
+             "Click <b>Next</b>, choose whether to create a desktop shortcut and click <b>Install</b>.",
+             "Нажмите <b>Далее</b>, выберите, нужен ли ярлык на рабочем столе, и нажмите <b>Установить</b>."),
+            (APP.format("Count-In"),
+             "Click <b>Finish</b>. Open Count-In from the Start menu. The app checks for updates at startup.",
+             "Нажмите <b>Завершить</b>. Открывайте Count-In через меню «Пуск». При запуске программа проверит обновления."),
         ],
     },
 }

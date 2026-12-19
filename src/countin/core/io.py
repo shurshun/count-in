@@ -144,8 +144,9 @@ def decode(path: str | Path, *, check_cancel=None, stereo_mix=False) -> tuple[np
         info.source_channels, info.channels = info.channels, 2
     raw = _run([tool("ffmpeg"), "-v", "error", "-i", str(Path(path).absolute()), "-map", "0:a:0",
                 "-f", "f32le", "-acodec", "pcm_f32le", "-ac", str(info.channels), "-"], check_cancel=check_cancel)
-    pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, info.channels).copy()
-    return pcm, info
+    pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, info.channels)
+    # The editor uses a read-only original. Keep FFmpeg's storage alive via the view.
+    return (pcm if stereo_mix else pcm.copy()), info
 
 
 def _codec_args(fmt: str, info: AudioInfo, bits=0, kbps=320) -> list[str]:

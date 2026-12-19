@@ -245,6 +245,9 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
         i1 = len(pcm) if end >= dur else int(end * sr)
         minimum_end = min(i1, int((starter_at + STARTER_SECONDS / 2) * sr))
         recent = audio_memo.setdefault("starters", [])
+        cache_limit = min(STARTER_CACHE_LIMIT, rd._dsp_budget(rd._limited_dsp.get(), True)[1] // 3)
+        while recent and sum(row[-1] for row in recent) > cache_limit:
+            recent.pop(0)
         # Don't let the cache keep a superseded producer alive.
         recent[:] = [row for row in recent if not isinstance(row[4][0], rd.StreamTrack)
                      or row[4][0].batch.ready >= len(row[4][0])]
@@ -303,9 +306,9 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
             job.check_cancel()
             if starter:
                 size = song.nbytes + sum(v.nbytes for v in part.values())
-                if size <= STARTER_CACHE_LIMIT:
+                if size <= cache_limit:
                     recent.append((full_key, i0, i1, first, (song, part, pcm, cached, track.extra), size))
-                    while len(recent) > 3 or sum(row[-1] for row in recent) > STARTER_CACHE_LIMIT:
+                    while len(recent) > 5 or sum(row[-1] for row in recent) > cache_limit:
                         recent.pop(0)
             elif disk is not None and not stream and not live_prefix:
                 cache_write = disk, song, part

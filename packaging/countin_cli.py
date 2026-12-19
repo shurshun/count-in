@@ -1,10 +1,16 @@
 import multiprocessing
+import os
 import sys
 
 from countin.cli import main
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        import faulthandler
+
+        faulthandler.enable()
+        sys.stdout.reconfigure(line_buffering=True)
     if sys.argv[1:] == ["--check-dsp"]:
         # Exercise the extension and its NumPy ABI inside the frozen application.
         import numpy as np

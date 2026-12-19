@@ -282,6 +282,44 @@ def test_independent_clock_and_clicks(frames):
     port.control.close()
 
 
+@pytest.mark.parametrize("sr", [44100, 96000])
+@pytest.mark.parametrize("with_click", [False, True])
+def test_device_sinc_window_across_loop_and_seek(sr, with_click):
+    """Compare overlapping windows with a fresh, zero-padded convolution."""
+    x = np.random.default_rng(174).uniform(-.2, .2, (173, 2)).astype("f")
+    p = Player()
+    p.sr, p.src = sr, (x, {})
+    p.set_loop((0, len(x)))
+    first = x.copy()
+    if with_click:
+        hit = np.linspace(.1, 0., 24, dtype="f")
+        p.ticks = [(10, hit)]
+        first[10:34] += hit[:, None]
+    port = Port(128, 0, 2, player=p)
+    padded = np.pad(x, ((15, 16), (0, 0)))
+    source = np.pad(first, ((15, 16), (0, 0)))
+    step = sr / RATE
+    cutoff = .96 / max(1., step)
+    pos = 0.
+    for block in range(6):
+        if block == 3:
+            p.seek(5, [])
+            pos = 5.
+        expected = []
+        for _ in range(port.frames):
+            i = int(pos)
+            phase = int((pos-i)*512 + .5) / 512
+            t = np.arange(32) - 15 - phase
+            h = np.sinc(t*cutoff) * (.5 + .5*np.cos(np.pi*t/16))
+            expected.append((h / h.sum()) @ source[i:i+32])
+            pos += step
+            if pos >= len(x):
+                source = padded
+                pos -= len(x)
+        np.testing.assert_allclose(port.read(), expected, atol=3e-7)
+    port.control.close()
+
+
 @pytest.mark.parametrize("solo", [set(), {"guitar"}, {"bass"}])
 def test_native_mixer_matches_offline(solo):
     x = np.random.default_rng(219).uniform(-.2, .2, (30000, 2)).astype("f")
@@ -399,14 +437,21 @@ def test_streaming_signalsmith_pitch_and_length(speed, semis, sr):
 
 
 @pytest.mark.parametrize("block", [128, 256])
-def test_progressive_mixer_before_all_pages_are_consumed(block):
+@pytest.mark.parametrize("limited", [False, True])
+def test_progressive_mixer_before_all_pages_are_consumed(block, limited):
     from countin.core import render
     from countin.preview import stretch_preview
 
     x = np.random.default_rng(229).normal(0., .03, (RATE * 4, 2)).astype("f")
     parts = {"bass": x * .5, "guitar": x * .25}
-    mix, stems = stretch_preview(x, parts, None, RATE, 0., 4., .95, 0., urgent=True, stream_at=.3)
-    assert isinstance(mix, render.StreamTrack) and mix.batch.ready >= round(2.05 * RATE)
+    token = render._limited_dsp.set(limited)
+    try:
+        mix, stems = stretch_preview(x, parts, None, RATE, 0., 4., .95, 0., urgent=True, stream_at=.3)
+    finally:
+        render._limited_dsp.reset(token)
+    cursor = round(.3 * RATE)
+    lead = RATE * 7 // 4 if limited else RATE // 3
+    assert isinstance(mix, render.StreamTrack) and mix.batch.ready >= cursor + lead
     assert all(v.batch is mix.batch for v in stems.values())
     player = Player()
     player.sr = RATE
@@ -414,14 +459,17 @@ def test_progressive_mixer_before_all_pages_are_consumed(block):
     player.routing = ({"guitar": 0.}, set())
     port = Port(block, 0, 2, player=player)
     try:
-        result = np.concatenate([port.read() for _ in range(12288 // block)])
+        # Consume the guaranteed lead from the requested position without sleeping.
+        player.seek(cursor + 43, [])
+        result = np.concatenate([port.read() for _ in range(lead // block)])
+        assert port.owner.stats()[1:4] == (0, 0, 0)
     finally:
         port.control.close()
     expected, offline = stretch_preview(x, parts, None, RATE, 0., 4., .95, 0.)
     np.testing.assert_array_equal(mix[:], expected)
     np.testing.assert_array_equal(stems["guitar"][:], offline["guitar"])
     target = np.pad(expected - offline["guitar"], ((43, 0), (0, 0)))
-    np.testing.assert_allclose(result, target[:len(result)], atol=2e-7)
+    np.testing.assert_allclose(result, target[cursor+43:cursor+43+len(result)], atol=2e-7)
 
 
 def test_native_pages_span_cuts_and_tempo_edits():
