@@ -253,6 +253,12 @@ def export_coreml(dest: Path) -> None:
     import torch
     from coremltools.converters.mil.frontend.torch import ops
 
+    # PyTorch 2.16 no longer re-exports trace. Core ML still consumes the traced module.
+    try:
+        from torch.jit import trace
+    except ImportError:
+        from torch.jit._trace import trace
+
     # Traced shapes reach int() as one-element arrays, which coremltools only takes as scalars.
     cast = ops._cast
 
@@ -266,7 +272,7 @@ def export_coreml(dest: Path) -> None:
     ops._cast = scalar_cast
     _model, spec, core = _traced_input()
     with torch.no_grad():
-        traced = torch.jit.trace(core, (spec,), check_trace=False)
+        traced = trace(core, (spec,), check_trace=False)
     ml = ct.convert(traced, inputs=[ct.TensorType(name="stft", shape=tuple(spec.shape))],
                     outputs=[ct.TensorType(name="mask")], convert_to="mlprogram",
                     compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.macOS14,
