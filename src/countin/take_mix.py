@@ -14,6 +14,7 @@ class TakeChannel:
     muted: bool = False
     solo: bool = False
     peak: tuple = (0., 0.)
+    spread: int = 0  # Temporary Wet pan for Record playback. Keep both manual pans intact.
 
 
 @dataclass
@@ -66,10 +67,20 @@ class LiveMix:
             self.backing(start, min(128, len(self.base)-start))
             self.cursor = 0
 
+    @property
+    def pans(self):
+        if self.channel.spread:
+            return {**self.source.pans, "guitar": -self.channel.spread}
+        return self.source.pans
+
+    @property
+    def guitar_pan(self):
+        return self.channel.spread or self.channel.pan
+
     def backing(self, start, count):
         r, source = self.renderer, self.source
         r.routing = source.routing
-        r.pans, r.click_pan = source.pans, source.click_pan
+        r.pans, r.click_pan = self.pans, source.click_pan
         r.original, r.suppress_lead = source.original, source.suppress_lead
         r.eq = {} if self.export_eq is False else source.eq
         r.eq_preview = source.eq_preview if self.export_eq is None else None
@@ -199,7 +210,8 @@ class LiveMix:
         gain = c.level if self.mine_audible() else 0.
         if self.scene is not None and self.export_eq is not False:
             gain *= self.scene.correction
-        levels = (gain*min(1., 1.-c.pan/100), gain*min(1., 1.+c.pan/100))
+        pan = self.guitar_pan
+        levels = (gain*min(1., 1.-pan/100), gain*min(1., 1.+pan/100))
         if tone.native is not None and samples.dtype == np.float32 and samples.shape[1] in (1, 2):
             data, c.peak = tone.native.guitar(samples, None if self.previous is None else tuple(self.previous), levels)
             self.previous = levels

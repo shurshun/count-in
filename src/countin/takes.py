@@ -457,7 +457,11 @@ def record_panel(w, initial_mode):
     remove.setIcon(trash_icon)
     remove.setFixedWidth(36)
     device = reamp.RouteLabel()
-    header = add_row(layout, track_title, star, remove, undo, None, filters, device, audio_button, trim_button, options)
+    spread = QPushButton("↔ " + _("Разнести"), checkable=True)
+    swap = QPushButton("⇄", accessibleName=_("Поменять гитары местами"),
+                       toolTip=_("Поменять гитары местами"), enabled=False)
+    header = add_row(layout, track_title, star, remove, undo, None, filters, device, spread, swap,
+                     audio_button, trim_button, options)
     header.setStretch(0, 2)
     header.setStretch(6, 5)
     track_title.setMaximumWidth(230)
@@ -677,6 +681,8 @@ def record_panel(w, initial_mode):
     def show_channel(shown):
         nonlocal studio_visible
         studio_visible = shown
+        if not shown:
+            spread.setChecked(False)
         strip.setVisible(shown and clip is not None)
 
     def clear_peaks():
@@ -922,7 +928,39 @@ def record_panel(w, initial_mode):
         else:
             info.setText(f"{clock(a/sr)}  –  {clock(b/sr)}  ·  {speed}%")
 
+    def set_spread(pan):
+        channel.spread = pan
+        w.pans["guitar"].preview(-pan if pan else None)
+        strip.controls[2].preview(pan or None)
+        swap.setEnabled(bool(pan))
+        if audition is not None and player._control:
+            player._control.publish()
+
+    spread.toggled.connect(lambda enabled: set_spread(70 if enabled else 0))
+    swap.clicked.connect(lambda: set_spread(-channel.spread))
+    for knob in (w.pans["guitar"], strip.controls[2]):
+        knob.end_preview.connect(spread.toggle)
+
+    def sync_spread():
+        reason = ""
+        if len(route.playback) != 2 or w.pcm is None or w.pcm.shape[1] != 2:
+            reason = _("Для разнесения гитар выберите стереовыход.")
+        elif reamping or stream is not None or clip is None or not wet.isChecked() or not listen.isChecked():
+            reason = _("Выберите записанный Wet и включите «С миксом».")
+        elif "guitar" not in (w._full_stems() or {}):
+            reason = _("Нет оригинальной гитары. Подготовьте дорожки в микшере.")
+        elif audition is not None and "guitar" not in player.src[1]["studio"][0].stems:
+            reason = _("Дорожки готовы. Остановите и снова запустите дубль, чтобы разнести гитары.")
+        elif (w.player.original or w.player.solo or channel.solo or channel.muted
+              or not w.player.gains.get("guitar", 1.)):
+            reason = _("Выберите B · Микс, включите обе гитары и отключите соло на всех дорожках.")
+        if reason:
+            spread.setChecked(False)
+        spread.setEnabled(not reason)
+        spread.setToolTip(reason or _("Разнести гитары на 70%. Повторное нажатие вернёт прежнюю панораму."))
+
     def refresh():
+        sync_spread()
         busy = stream is not None
         writing = busy and capture.dry is None
         show_channel(studio_visible)
@@ -1066,6 +1104,7 @@ def record_panel(w, initial_mode):
     def select_take(current=None, previous=None):
         nonlocal clip, position, take_speed, offset, pending, autoplay, detect_next, loader
         cancel_prepare()
+        spread.setChecked(False)
         deck.spread.setChecked(False)
         if loader is not None:
             loader.deleteLater()
@@ -1856,6 +1895,7 @@ def record_panel(w, initial_mode):
             capture.mix.with_mix = mix
         elif audition is not None:
             player.src[1]["studio"][0].with_mix = mix
+        sync_spread()
 
     def compare(use_wet, saved_wet=False):
         eq.cancel()
@@ -2124,6 +2164,7 @@ def record_panel(w, initial_mode):
         if scan_job is not None:
             scan_job.cancelled.set()
             scan_job = None
+        spread.setChecked(False)
         cancel_warmup()
         cancel_prepare()
         strip.hide()
@@ -2186,7 +2227,7 @@ def record_panel(w, initial_mode):
                 w._request_parts()
             elif clip is not None and wave.reference is None and deck.has_reference:
                 select_take()
-        for widget in (rec, pass_label, passes, each):
+        for widget in (rec, pass_label, passes, each, spread, swap):
             widget.setVisible(value == "record")
         for widget in (send_label, send_gain, capture_button, compare_button, match):
             widget.setVisible(reamping)
@@ -2196,12 +2237,14 @@ def record_panel(w, initial_mode):
         take_level.setText("Gain" if reamping else _("Громкость дубля"))
 
     def stems_ready():
+        sync_spread()
         if not reamping:
             prefetch.start()
         if reamping and not dialog.busy() and pending is None and wave.reference is None:
             if "guitar" in (w._full_stems() or {}):
                 select_take()
 
+    dialog.sync_spread = sync_spread
     dialog.stems_ready = stems_ready
     dialog.warm_record = lambda: prefetch.start()
     dialog.cancel_warmup = cancel_warmup

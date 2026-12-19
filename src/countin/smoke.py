@@ -173,8 +173,14 @@ def _switch(app, w, directory, song):
         QTest.mouseClick(w.mode_buttons.group.button(1), Qt.LeftButton)
         panel = w.take_panel
         until(panel.can_play)
-        if not song.active or not np.any(song.read()):
-            raise RuntimeError("Record tab interrupted playback")
+        for button in (w.mix_shortcut, w.mix_shortcut, w.mode_buttons.group.button(2),
+                       w.mode_buttons.group.button(0), w.mode_buttons.group.button(1)):
+            QTest.mouseClick(button, Qt.LeftButton)
+            app.processEvents()
+            if not song.active or w.player.stream is not song or not np.any(song.read()):
+                raise RuntimeError("Mode switch interrupted playback")
+        if not panel.isVisible() or w._take_mode != "record":
+            raise RuntimeError("Record did not reopen")
         QTest.mouseClick(panel.findChild(QPushButton, "go"), Qt.LeftButton)
         until(panel.busy)
         take = audio.driver()._StreamBase.current

@@ -40,7 +40,7 @@ def mix_key(bus):
     if bus is None:
         return None
     scene = bus.scene
-    return (id(bus), settings(bus.source), channel_key(bus.channel), bus.with_mix,
+    return (id(bus), settings(bus.source), channel_key(bus.channel), bus.channel.spread, bus.with_mix,
             scene and (channel_key(scene.backing), channel_key(scene.reference), scene.compare,
                        scene.accompaniment, scene.correction, scene.vocal_eq))
 
@@ -91,9 +91,10 @@ class Control:
         click = stereo(gains.get("click", 1.) if not listen and (not solo or "click" in solo) else 0.,
                        source.click_pan, channels)
         audible = True
+        pans = bus.pans if bus else source.pans
         if bus:
             r = bus.renderer
-            r.original, r.routing, r.pans, r.click_pan = original, source.routing, source.pans, source.click_pan
+            r.original, r.routing, r.pans, r.click_pan = original, source.routing, pans, source.click_pan
             if scene:
                 gains = {**gains, "guitar": 0.}
                 r.routing = gains, selected
@@ -144,7 +145,7 @@ class Control:
             if silent or (isolated and name not in solo) or (original and name != "click"):
                 continue
             g = gains.get(name, 1.)
-            pan = source.pans.get(name)
+            pan = pans.get(name)
             curve = curves.get(name) if g and not original else None
             level = stereo(g, pan, channels)
             if isolated or g != 1. or pan or curve:
@@ -162,7 +163,7 @@ class Control:
         gain = bus.channel.level if bus.mine_audible() else 0.
         if bus.scene:
             gain *= bus.scene.correction
-        return plan, stereo(gain, bus.channel.pan)
+        return plan, stereo(gain, bus.guitar_pan)
 
     def playback(self, p):
         base, stems = p.src
