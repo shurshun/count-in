@@ -29,6 +29,15 @@ CREATE TABLE IF NOT EXISTS jobs (
   progress TEXT                  -- the worker's last {done, total}, JSON
 );
 
+-- One active GPU job per verified upload and separation quality.
+CREATE TABLE IF NOT EXISTS shared_runs (
+  audio_id TEXT NOT NULL,
+  quality INTEGER NOT NULL,
+  verifier TEXT NOT NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  PRIMARY KEY (audio_id, quality)
+);
+
 -- Separated songs kept per token, so the same file never goes through the model twice.
 -- Parts live at stems/<token hash>/<song hash>/<stem>.flac for 30 days after the last use.
 CREATE TABLE IF NOT EXISTS songs (

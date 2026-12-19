@@ -116,6 +116,15 @@ def _refine(times: np.ndarray, logits: np.ndarray) -> np.ndarray:
     return np.array(out)
 
 
+def _analysis_mono(pcm: np.ndarray) -> np.ndarray:
+    """Average stereo pairs directly, without a reduction per sample or modifying the source."""
+    if pcm.shape[1] == 2 and pcm.dtype == np.float32:
+        mono = pcm[:, 0] + pcm[:, 1]
+        mono *= 0.5
+        return mono
+    return pcm.mean(axis=1)
+
+
 def detect(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Refined beats, refined downbeats, beat probabilities per frame, over the whole song.
 
@@ -123,7 +132,7 @@ def detect(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
     """
     from beat_this.model.postprocessor import Postprocessor
 
-    mono = pcm.mean(axis=1)
+    mono = _analysis_mono(pcm)
     beat_logits, down_logits = _logits(mono, sr)
     beats, downs = Postprocessor(type="minimal", fps=FPS)(beat_logits, down_logits)
     bl = beat_logits.cpu().numpy()
@@ -215,7 +224,7 @@ def snap_onset(pcm: np.ndarray, sr: int, t: float, radius: float = 0.025, min_ri
 
     # Zeros stand in for audio before the file start and after its end.
     a, b = max(lo, 0), max(0, min(lo + n * block, len(pcm)))
-    mono = np.abs(pcm[a:b].mean(axis=1))
+    mono = np.abs(_analysis_mono(pcm[a:b]))
     x = np.zeros(n * block, dtype=mono.dtype)
     if a < b:
         x[a - lo : b - lo] = mono
@@ -421,7 +430,7 @@ def detect_key(pcm: np.ndarray, sr: int) -> tuple[int, bool, float]:
     import soxr
 
     rate = 11025
-    x = soxr.resample(pcm.mean(axis=1), sr, rate).astype(np.float32)
+    x = soxr.resample(_analysis_mono(pcm), sr, rate).astype(np.float32, copy=False)
     n, hop = 8192, 4096
     if len(x) < n:
         return 0, False, 0.0

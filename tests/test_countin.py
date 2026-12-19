@@ -12,6 +12,18 @@ from countin.verify import find_onset
 SR = 44100
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+def test_analysis_mono_matches_frame_mean_without_mutating_source(channels):
+    from countin.core.analyze import _analysis_mono
+
+    pcm = np.random.default_rng(42).standard_normal((8193, channels), dtype=np.float32)
+    pcm.setflags(write=False)
+    for view in (pcm, pcm[::2, ::-1], pcm[:0]):
+        actual = _analysis_mono(view)
+        np.testing.assert_array_equal(actual, view.mean(axis=1))
+        assert actual.dtype == np.float32 and not np.shares_memory(actual, pcm)
+
+
 def impulse_song(t0: float, period: float, seconds: float, lead_silence: float = 0.0) -> np.ndarray:
     """Stereo song: optional silence, then a quiet pad, with a loud burst on every beat from t0."""
     n = int(seconds * SR)

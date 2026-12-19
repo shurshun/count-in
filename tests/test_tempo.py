@@ -369,7 +369,7 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
     app.setApplicationName("Analysis cache")
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "song-settings")
     monkeypatch.setattr(gui, "ensure_assets", lambda _w: True)
-    monkeypatch.setattr(gui.Window, "_start_separation", lambda _w: None)
+    monkeypatch.setattr(gui.Window, "_start_separation", lambda _w, *args: None)
     monkeypatch.setattr(gui.Window, "_auto_zones", lambda _w: None)
     detections = []
     beats = np.arange(1., 16., .5)
@@ -394,6 +394,7 @@ def test_reopening_reuses_analysis_and_keeps_tempo_overrides(tmp_path, monkeypat
         assert window.analysis_pool.waitForDone(15_000), "analysis timed out"
         app.processEvents()
         assert window.pcm is not None, window.current.error
+        assert window.current.tonal is not None and window.wave.env is not None
         return window
 
     try:
@@ -530,3 +531,12 @@ def test_sparse_intro_between_consistent_pulses_needs_independent_bar_support():
     assert [s.start for s in fixed] == [0., 8.4]
     assert fixed[0].bpm == pytest.approx(200.)
     assert len(tempo.refine(sections, sparse, 36., downs=beats[1::4])) == 3
+
+
+def test_integer_attack_envelope():
+    if not hasattr(tempo.tone.native, "attacks_i16"):
+        pytest.skip("optional Rust extension")
+    samples = np.random.default_rng(174).integers(-32768, 32768, (96001, 2), dtype=np.int16)
+    for hop, lag, scale in [(220, 2, 0.), (110, 3, 1e5), (480, 2, 1e5)]:
+        np.testing.assert_array_equal(tempo.tone.native.attacks_i16(samples, hop, lag, scale),
+                                      tempo._attacks(samples.astype("f") / 32768, hop, lag, scale))

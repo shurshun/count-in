@@ -1,4 +1,4 @@
-import { promote, shared } from "./shared";
+import { promote, shared, sharedStart, supportsModel } from "./shared";
 import { admin } from "./admin";
 import { KEEP_INPUT_S, inputKey } from "./input";
 
@@ -169,9 +169,10 @@ async function me(env: Env, t: Token) {
 
 async function create(env: Env, t: Token, req: Request) {
   const body = await req.json<{
-    duration_s?: number; hash?: string; overlap?: number; track_title?: string; app_version?: unknown; request_id?: unknown;
+    model_revision?: unknown; duration_s?: number; hash?: string; overlap?: number; track_title?: string; app_version?: unknown; request_id?: unknown;
   }>()
     .catch(() => ({} as Record<string, never>));
+  if (!supportsModel(body?.model_revision)) return fail(400, "unsupported separation model");
   const dur = Number(body.duration_s);
   if (!(dur > 0) || !HASH.test(String(body.hash ?? ""))) return fail(400, "duration_s and a hex hash are required");
   const overlap = body.overlap ?? Number(env.OVERLAP);
@@ -254,7 +255,9 @@ async function upload(env: Env, t: Token, id: string, req: Request) {
   const key = inputKey(id);
   const sourceId = req.headers.get("X-Countin-Source");
   const customMetadata = sourceId && /^[0-9a-f]{32}$/.test(sourceId) ? {sourceId} : {};
-  const uploaded = await env.AUDIO.put(key, req.body, { customMetadata, onlyIf: new Headers({ "If-None-Match": "*" }) })
+  const digest = req.headers.get("X-Countin-SHA256");
+  const sha256 = digest && /^[0-9a-f]{64}$/.test(digest) ? digest : undefined;
+  const uploaded = await env.AUDIO.put(key, req.body, { customMetadata, sha256, onlyIf: new Headers({ "If-None-Match": "*" }) })
     ?? await env.AUDIO.head(key);
   if (!uploaded) return fail(503, "input unavailable, retry the upload");
   if (uploaded.size !== size) return fail(409, "different input already uploaded");
@@ -264,14 +267,41 @@ async function upload(env: Env, t: Token, id: string, req: Request) {
   return json({ ok: true });
 }
 
-async function start(env: Env, t: Token, id: string) {
+async function start(env: Env, t: Token, id: string, req: Request) {
   let j = await job(env, t, id);
   if (!j) return fail(404, "no such job");
   if (j.status === "uploading") {
     if (!j.input_bytes) return fail(409, "upload the input first");
-    await env.DB.prepare(`UPDATE jobs SET status = 'queued', started_at = ? WHERE id = ? AND status = 'uploading'
-      AND (SELECT COUNT(*) FROM jobs WHERE token_hash = ? AND started_at >= ? AND status != 'failed') < ?`)
-      .bind(now(), id, t.hash, monthStart(), t.monthly_limit).run();
+    const requested = Number(req.headers.get("content-length") || 0) <= 128
+      ? (await req.json<{shared_id?: string}>().catch(() => null))?.shared_id : null;
+    const run = requested ? await sharedStart(env, j, requested) : null;
+    const wait = () => json({id, status:"shared_wait"}, 202);
+    if (run === "wait") return wait();
+    const quota = "(SELECT COUNT(*) FROM jobs WHERE token_hash = ? AND started_at >= ? AND status != 'failed') < ?";
+    const enqueue = env.DB.prepare(`UPDATE jobs SET status = 'queued', started_at = ?
+      WHERE id = ? AND status = 'uploading' AND ${quota}` +
+      (run ? " AND EXISTS (SELECT 1 FROM shared_runs WHERE audio_id = ? AND quality = ? AND job_id = jobs.id)" : ""));
+    const args = [now(), id, t.hash, monthStart(), t.monthly_limit];
+    if (run) {
+      // Claim and charge in one D1 transaction. Losing uploads remain resumable
+      // if the owner fails. Only the owner can transition to queued.
+      const results = await env.DB.batch([
+        env.DB.prepare("DELETE FROM shared_runs WHERE audio_id = ? AND quality = ? AND job_id = ?")
+          .bind(run.id, run.quality, run.previous),
+        env.DB.prepare(`INSERT OR IGNORE INTO shared_runs (audio_id,quality,verifier,job_id)
+          SELECT ?,?,?,id FROM jobs WHERE id = ? AND status = 'uploading'`)
+          .bind(run.id, run.quality, run.verifier, id),
+        enqueue.bind(...args, run.id, run.quality),
+        env.DB.prepare("SELECT job_id FROM shared_runs WHERE audio_id = ? AND quality = ?")
+          .bind(run.id, run.quality),
+        env.DB.prepare(`DELETE FROM shared_runs WHERE audio_id = ? AND quality = ? AND job_id = ?
+          AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND status = 'uploading')`)
+          .bind(run.id, run.quality, id, id),
+      ]);
+      if (results[3].results[0]?.job_id !== id) return wait();
+    } else {
+      await enqueue.bind(...args).run();
+    }
     j = await job(env, t, id);
     if (j.status === "uploading") return fail(429, "monthly limit reached", { limit: t.monthly_limit });
   }
@@ -530,7 +560,7 @@ export default {
       if (p.length === 3 && req.method === "GET") return await status(env, t, id);
       if (p.length === 3 && req.method === "DELETE") return await remove(env, t, id);
       if (p[3] === "input" && req.method === "PUT") return await upload(env, t, id, req);
-      if (p[3] === "start" && req.method === "POST") return await start(env, t, id);
+      if (p[3] === "start" && req.method === "POST") return await start(env, t, id, req);
       if (p[3] === "stems" && p[4] && req.method === "GET") return await stem(env, t, id, p[4]);
       return fail(404, "not found");
     } catch (e) {
@@ -560,6 +590,10 @@ export default {
   async scheduled(_c: ScheduledController, env: Env): Promise<void> {
     await env.DB.prepare(`UPDATE jobs SET status = 'failed', finished_at = ?, error = 'RunPod did not confirm submission'
       WHERE status = 'queued' AND runpod_id IS NULL AND dispatch_started_at < ?`).bind(now(), now() - DISPATCH_STALE_S).run();
+    // Keep terminal ownership long enough to close the lookup-to-claim race.
+    await env.DB.prepare(`DELETE FROM shared_runs WHERE job_id IN
+      (SELECT id FROM jobs WHERE status IN ('done','failed','deleted') AND finished_at < ?)`)
+      .bind(now() - KEEP_INPUT_S).run();
     // A job whose queue message got lost gets it again within the hour.
     const stuck = await env.DB.prepare("SELECT id, runpod_id FROM jobs WHERE status IN ('queued', 'running') AND started_at < ?")
       .bind(now() - 600).all<{ id: string; runpod_id: string | null }>();

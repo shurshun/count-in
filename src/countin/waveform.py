@@ -63,6 +63,19 @@ class Overview(QWidget):
     def _span(self) -> tuple[float, float]:
         return self.start, max(self.wave.duration, self.start + 1.0)
 
+    def follow_cursor(self, t):
+        scale = self.devicePixelRatioF()
+        pixel = round(self.x_of(t) * scale)
+        old = getattr(self, "last_pixel", None)
+        if old == pixel:
+            return
+        self.last_pixel = pixel
+        if old is None:
+            self.update()
+            return
+        for x in (old, pixel):
+            self.update(math.floor(x / scale) - 2, 0, 5, self.height())
+
     def x_of(self, t: float) -> float:
         lo, hi = self._span()
         return (t - lo) / (hi - lo) * self.width()

@@ -327,7 +327,11 @@ def stream_preview(parts, sr, semis, regions, cursor, check_cancel, *, subtract_
         return None
     batch = (tone.native.Stretch(parts, sr, semis, regions, workers, subtract_stems=True)
              if subtract_stems else tone.native.Stretch(parts, sr, semis, regions, workers))
-    while not batch.prime(round(cursor * sr)):
+    # Resource-saving mode keeps the full lead even if the initial burst is fast.
+    at = round(cursor * sr)
+    if _limited_dsp.get() or workers == 1:
+        _wait_stretch(batch, min(frames, at + sr * 7 // 4), check_cancel)
+    while not batch.prime(at):
         if check_cancel:
             check_cancel()
     if check_cancel:
@@ -485,12 +489,18 @@ def _stretch_storage(parts, speed, check_cancel, urgent):
     return storage, spans
 
 
+# Updated only on the control side when a native output or recording starts/stops.
+_live_streams = set()
+
+
 def _dsp_budget(limited, urgent):
     """Reserve capacity for audio/UI. Constrain the number of live processes on small machines."""
     import os
 
     cores = os.cpu_count() or 2
     workers = min(3 if urgent else 6, max(1, cores - 1))
+    if not urgent and _live_streams:
+        workers = min(workers, max(1, min(2, cores // 4)))
     budget = 384
     if limited:
         workers = min(workers, 1 if cores <= 4 else 2)
