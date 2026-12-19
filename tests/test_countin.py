@@ -468,6 +468,11 @@ def test_update_check_offers_only_newer_releases():
                       {"name": "Count-In-macos-arm64.zip", "browser_download_url": base + "Count-In-macos-arm64.zip"}]}
     found = update.newer_release(rel, "0.1.0")
     assert found.version == "0.2.0" and found.url == base + f"Count-In-{update.asset_suffix()}"
+    assert not found.installer
+    for name in ("Count-In-windows-x64.exe", "Count-In-macos-arm64.dmg"):
+        rel["assets"].append({"name": name, "state": "uploaded", "browser_download_url": base + name})
+    manual = update.newer_release(rel, "0.1.0")
+    assert manual.url == found.url and manual.installer == found.url[:-4] + (".exe" if "windows" in found.url else ".dmg")
     assert update.newer_release(rel, "0.2.0") is None
     assert update.newer_release(rel, "0.10.0") is None
     assert update.newer_release(rel, "0.2.0rc1").version == "0.2.0"
@@ -539,8 +544,19 @@ def test_dev_update_uses_the_newest_platform_archive_and_verifies_it(tmp_path):
         {"name": f"Count-In-dev-0.11.1.dev131-{suffix}", "state": "uploaded"},
         {"name": name, "state": "uploaded", "browser_download_url": page + name, "digest": f"sha256:{digest}"},
         {"name": f"Count-In-dev-0.11.1.dev133-{suffix}", "state": "starter"},
+        {"name": "Count-In-dev-0.11.1.dev133-windows-x64.exe", "state": "uploaded"},
+        {"name": "Count-In-dev-0.11.1.dev133-macos-arm64.dmg", "state": "uploaded"},
     ]}
+    installer = name.removesuffix(".zip") + (".exe" if sys.platform == "win32" else ".dmg")
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate = {"name": installer, "state": "starter", "browser_download_url": page + installer}
+    release["assets"].append(candidate)
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate.update(state="uploaded", browser_download_url=page + installer.replace("dev132", "dev131"))
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate["browser_download_url"] = page + installer
     found = update.newer_dev_release(release, "0.11.1.dev131")
+    assert found.installer == page + installer
     assert update.newer_dev_release(release, "0.11.1.dev131+local.164").version == found.version
     assert (found.version, found.url, found.sha256) == ("0.11.1.dev132", page + name, digest)
     assert update.newer_dev_release(release, found.version) is None

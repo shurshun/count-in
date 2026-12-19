@@ -95,9 +95,9 @@ jobs:
           for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tree-$tree" \
               -q ".artifacts[] | select(.expired | not) | select(.workflow_run.head_repository_id == $REPO_ID) | .workflow_run.id"); do
             ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" -q .conclusion)
-            zips=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
-              -q '[.artifacts[] | select(.expired | not) | select(.name | endswith(".zip"))] | length')
-            if [ "$ok" = success ] && [ "$zips" = 2 ]; then
+            packages=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              -q '[.artifacts[] | select(.expired | not) | select(.name == "Count-In-windows-x64.exe" or .name == "Count-In-windows-x64.zip" or .name == "Count-In-macos-arm64.zip")] | unique_by(.name) | length')
+            if [ "$ok" = success ] && [ "$packages" = 3 ]; then
               echo "reusing the bundles of run $run"
               echo "run=$run" >> "$GITHUB_OUTPUT"
               break
@@ -197,11 +197,16 @@ jobs:
           save-cache: false
 
       # LGPL builds only: libmp3lame is LGPL, nothing GPL goes into the bundle.
+      - uses: actions/cache@v6
+        if: runner.os == 'Windows'
+        with:
+          path: ff.zip
+          key: ffmpeg-windows-c651731d7fc9cb04
       - name: ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: |
           # Dated build pinned by hash. BtbN prunes old autobuilds; on a 404 move to a newer one and update both lines.
-          curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n9.1-53-gc00b149001-win64-lgpl-9.1.zip
+          [ -f ff.zip ] || curl -fsSL --retry 3 --retry-delay 2 -o ff.zip https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n9.1-53-gc00b149001-win64-lgpl-9.1.zip
           echo "c651731d7fc9cb04d51140dad9e2b4c24fbef58d9cfb5bdffba82c61347b5f5a  ff.zip" | sha256sum -c -
           7z x -y ff.zip > /dev/null
           mkdir -p bin
@@ -237,11 +242,26 @@ jobs:
           key: models-${{ hashFiles('packaging/fetch_models.sh') }}
       - run: packaging/fetch_models.sh
 
+      - name: Restore compiled Rust dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/cargo/release
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/audio/Cargo.lock', 'packaging/build_dsp.py') }}
       - name: Build and test the Rust audio engine and NumPy fallback
         run: |
           uv run python packaging/build_dsp.py
-          PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md tests experiments/rust_audio/parity.py
+          PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md --timing-report=timing.json tests experiments/rust_audio/parity.py
 
+      - uses: actions/cache/restore@v6
+        with:
+          path: previous-timing.json
+          key: desktop-timing-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: desktop-timing-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Compare cached open, first audio and MP3 export
+        run: uv run --no-sync python .github/scripts/performance.py
       - name: Report Qt button coverage
         if: always()
         run: |
@@ -307,14 +327,16 @@ jobs:
           # A cached Core ML model that fails to load falls back to torch quietly; the Mac must separate with Core ML.
           if [ "$RUNNER_OS" = macOS ]; then grep -q "with Core ML" smoke.log; fi
 
+      # Windows runs the same transport smoke test from the installed copy below.
       - name: Packaged app · Play, audio signal, clock and Stop
+        if: runner.os == 'macOS'
         timeout-minutes: 2
         env:
           COUNTIN_ASSETS: ${{ github.workspace }}/models
           QT_QPA_PLATFORM: offscreen
           COUNTIN_SMOKE: "1"
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then dist/Count-In/Count-In; else dist/Count-In.app/Contents/MacOS/Count-In; fi
+          dist/Count-In.app/Contents/MacOS/Count-In
 
       # Level 1: torch and Qt libraries halve, weights barely shrink. Higher levels save ~5% for 4x the time.
       - name: pack
@@ -328,6 +350,22 @@ jobs:
             if [[ "$bundle" != Count-In ]]; then mv dist/Count-In.app "dist/$bundle.app"; fi
             ditto -c -k --zlibCompressionLevel 1 --keepParent "dist/$bundle.app" "${{ matrix.name }}.zip"
           fi
+
+      - name: Build and test Windows setup, installed playback and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./packaging/test_installer.ps1
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          path: Count-In-windows-x64.exe
+          archive: false
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request'
+        with:
+          path: previous-timing.json
+          key: desktop-timing-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Uploaded as-is, so the artifact is the release zip itself rather than a zip inside a zip.
       - uses: actions/upload-artifact@v7
@@ -353,7 +391,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          url=$(gh workflow run build.yml --ref v-dev-macos-signing-2 -f sign_dev_run="$GITHUB_RUN_ID")
+          url=$(gh workflow run build.yml --ref v-dev-macos-signing-3 -f sign_dev_run="$GITHUB_RUN_ID")
           id=${url##*/}
           [[ "$id" =~ ^[0-9]+$ ]]
           echo "Signing run: $url"
@@ -392,7 +430,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          pattern: Count-In-windows-x64.zip
+          pattern: Count-In-windows-x64.*
           merge-multiple: true
           skip-decompress: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
@@ -418,13 +456,13 @@ jobs:
               exit 1
             fi
           fi
-          for platform in windows-x64 macos-arm64; do
-            test -s "Count-In-$platform.zip"
-            mv "Count-In-$platform.zip" "Count-In-dev-$DEV_VERSION-$platform.zip"
+          for platform in windows-x64.exe macos-arm64.dmg windows-x64.zip macos-arm64.zip; do
+            test -s "Count-In-$platform"
+            mv "Count-In-$platform" "Count-In-dev-$DEV_VERSION-$platform"
           done
           pending=()
-          for platform in windows-x64 macos-arm64; do
-            asset="Count-In-dev-$DEV_VERSION-$platform.zip"
+          for platform in windows-x64.exe macos-arm64.dmg windows-x64.zip macos-arm64.zip; do
+            asset="Count-In-dev-$DEV_VERSION-$platform"
             existing=$(jq -r --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest // "missing"' <<< "$release")
             if [[ -z "$existing" ]]; then
               pending+=("$asset")
@@ -446,12 +484,11 @@ jobs:
             if [[ -n "$STABLE_TAG" ]]; then
               printf 'Основана на [стабильной версии %s](https://github.com/%s/releases/tag/%s).\n\n' "$STABLE_TAG" "$GH_REPO" "$STABLE_TAG"
             fi
-            printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.zip) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.zip)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
+            printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.exe) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.dmg)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
             printf '%s\n' '### Что нового' ''
-            printf '%s\n' '- На Mac в настройках «Разделение и кэш» можно выбрать точный режим FP32 или быстрый FP16. По умолчанию включён FP32. Перезапуск не нужен.'
-            printf '%s\n' '- Для FP32 и FP16 дорожки хранятся отдельно в пределах общего лимита кэша.'
-            printf '%s\n' '- Если первая доля определена неуверенно, вторая модель перепроверяет вступление и может предложить другой вариант.'
-            printf '%s\n' '- Ускорили анализ тональности, аккордов и соло-гитары с помощью Rust.'
+            printf '%s\n' '- Готовые дорожки можно проверить и скачать для всей библиотеки без расходования лимита.'
+            printf '%s\n' '- Установщик для Windows и DMG для Mac. Для автообновления оставили ZIP.'
+            printf '%s\n' '- Обновление видно в строке состояния. Команды меню сгруппированы.'
             printf '\n%s\n' 'Music Search и облачное разделение доступны по ключу с соответствующими правами.'
           } > release-notes.md
           gh release edit "$tag" --title "Count-In dev $DEV_VERSION" --notes-file release-notes.md --prerelease --latest=false
@@ -461,15 +498,15 @@ jobs:
   sign-macos:
     if: >-
       ${{ !cancelled() && (
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-signing-2' && inputs.sign_dev_run != '') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/tags/v-dev-macos-signing-3' && inputs.sign_dev_run != '') ||
         (startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v-dev-macos-') &&
          (needs.build.result == 'success' || needs.reuse.outputs.run != ''))) }}
     needs: [reuse, build]
     runs-on: macos-latest
     environment: release
     env:
-      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-signing-2' && inputs.sign_dev_run || '' }}
-      APP: ${{ github.ref == 'refs/tags/v-dev-macos-signing-2' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
+      DEV_RUN: ${{ github.ref == 'refs/tags/v-dev-macos-signing-3' && inputs.sign_dev_run || '' }}
+      APP: ${{ github.ref == 'refs/tags/v-dev-macos-signing-3' && 'unpacked/Count-In Dev.app' || 'unpacked/Count-In.app' }}
     permissions:
       contents: read
       actions: read
@@ -508,6 +545,9 @@ jobs:
           [[ -d "$APP" && ! -L "$APP" ]]
           [[ "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" == "$expected" ]]
 
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
       - name: import the certificate
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -553,6 +593,20 @@ jobs:
           mkdir signed
           ditto -c -k --zlibCompressionLevel 1 --keepParent "$APP" signed/Count-In-macos-arm64.zip
 
+      - name: Build, sign and notarize Finder disk image
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          dmg=signed/Count-In-macos-arm64.dmg
+          bash packaging/build_dmg.sh "$APP" "$dmg"
+          codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$dmg"
+          xcrun notarytool submit "$dmg" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --timeout 1h --output-format json > dmg-result.json
+          jq -e '.status == "Accepted"' dmg-result.json
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl -a -t open --context context:primary-signature -vv "$dmg"
       - name: remove the keychain and the key
         if: always()
         run: |
@@ -562,7 +616,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: signed-macos
-          path: signed/Count-In-macos-arm64.zip
+          path: |
+            signed/Count-In-macos-arm64.zip
+            signed/Count-In-macos-arm64.dmg
           compression-level: 0
 
   release:
@@ -577,7 +633,7 @@ jobs:
       # The Windows bundle from the reused PR run or this one; the macOS bundle signed in this run.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          pattern: Count-In-windows-x64.zip
+          pattern: Count-In-windows-x64.*
           run-id: ${{ needs.reuse.outputs.run || github.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
@@ -589,7 +645,11 @@ jobs:
         with:
           name: Count-In ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, 'rc') }}  # v0.10.0rc1 never becomes the latest release
-          files: "*.zip"
+          files: |
+            Count-In-windows-x64.exe
+            Count-In-macos-arm64.dmg
+            Count-In-windows-x64.zip
+            Count-In-macos-arm64.zip
           fail_on_unmatched_files: true
 
   queue-dev:

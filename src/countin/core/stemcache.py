@@ -257,7 +257,7 @@ def load(k: str, names: tuple[str, ...], length: int, *, parallel: bool = True) 
 
 @_exclusive
 def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, bytes] | None = None,
-         check_cancel=None) -> None:
+         check_cancel=None, allow_eviction=True) -> None:
     """Writes the stems into a temporary folder and renames it, so a half-written entry never loads."""
     d = folder() / k
     part = d.with_name(d.name + ".part")
@@ -276,6 +276,13 @@ def save(k: str, stems: dict[str, np.ndarray], sr: int, *, flacs: dict[str, byte
                         if check_cancel:
                             check_cancel()
                         stream.write(np.clip(y[start:start + 262144], -1.0, 1.0))
+        if check_cancel:
+            check_cancel()
+        if not allow_eviction:
+            # size() includes the staged folder. Keep every previously downloaded song.
+            previous = sum(p.stat().st_size for p in d.glob("*"))
+            if size()[0] - previous > LIMIT:
+                raise BufferError("stem cache full")
         shutil.rmtree(d, ignore_errors=True)
         part.rename(d)
     finally:

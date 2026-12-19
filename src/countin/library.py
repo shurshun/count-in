@@ -6,15 +6,15 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal, QTimer
-from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPainter, QPalette
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QStyle,
     QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from . import studio
-from .core import io, songs, stemcache
+from .core import cloud, io, songs, stemcache
 from .export import source_revision
 from .i18n import _
 from .jobs import Job
@@ -178,11 +178,13 @@ class SongCard(QStyledItemDelegate):
         painter.setRenderHint(QPainter.Antialiasing)
         selected = option.state & QStyle.State_Selected
         box = option.rect.adjusted(3, 3, -3, -3)
-        palette = option.palette
-        accent = palette.color(QPalette.Highlight)
-        fill = palette.color(QPalette.Window)
+        from .theme import is_dark
+        dark = is_dark(QApplication.instance())
+        ink = QColor("#edf3fa" if dark else "#192637")
+        accent = QColor("#54acff" if dark else "#0769cf")
+        fill = QColor("#222a34" if dark else "#ffffff")
         if selected or option.state & QStyle.State_MouseOver:
-            fill = palette.color(QPalette.Highlight)
+            fill = QColor(accent)
             fill.setAlpha(52 if selected else 24)
         painter.setBrush(fill)
         painter.setPen(accent if selected else Qt.NoPen)
@@ -193,19 +195,34 @@ class SongCard(QStyledItemDelegate):
             paint_cover(painter, art, icon)
         else:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(palette.color(QPalette.AlternateBase))
+            painter.setBrush(QColor("#2b3949" if dark else "#f8fafc"))
             painter.drawRoundedRect(art, 8, 8)
             font = option.font
             font.setPixelSize(40)
             painter.setFont(font)
             painter.setPen(accent)
             painter.drawText(art, Qt.AlignCenter, "♫")
+        caption = index.data(Qt.UserRole + 1)
+        if caption:
+            state = index.data(Qt.UserRole + 2)
+            colors = {"local": "#007958", "cloud": "#0769cf", "error": "#b32a40", "pending": "#80540a"}
+            font = option.font
+            font.setPixelSize(12)
+            font.setBold(True)
+            painter.setFont(font)
+            width = min(box.width()-10, painter.fontMetrics().horizontalAdvance(caption)+18)
+            badge = QRect(box.center().x()-width//2, art.bottom()-20, width, 22)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors.get(state, "#475768")))
+            painter.drawRoundedRect(badge, 9, 9)
+            painter.setPen(Qt.white)
+            painter.drawText(badge, Qt.AlignCenter, caption)
         for n, line in enumerate(index.data().split("\n")):
             font = option.font
             font.setPixelSize((14, 13, 12)[n])
             font.setBold(n == 0)
             painter.setFont(font)
-            painter.setPen(palette.color(QPalette.WindowText))
+            painter.setPen(ink)
             painter.setOpacity(1 if n == 0 else .78)
             area = QRect(box.left()+6, art.bottom()+5+19*n, box.width()-12, 19)
             painter.drawText(area, Qt.AlignCenter, painter.fontMetrics().elidedText(line, Qt.ElideRight, area.width()))
@@ -221,22 +238,33 @@ class LibraryIndex(QObject):
         super().__init__(window)
         self.job = self.batch = None
         self.batch_status = ""
+        self.batch_context = None
         self.files = {}
         self.imported = set()
 
     batch_changed = Signal()
 
-    def start_batch(self, paths):
-        from .separation import prepare_library
+    def start_batch(self, paths, mode="local"):
+        from .separation import library_cache, prepare_library
         if self.batch or not paths:
             return
-        job = self.batch = Job(prepare_library, paths, priority=4)
+        self.batch_context = self._cache_context()
+        args = (prepare_library, paths) if mode == "local" else (library_cache, paths, mode == "download")
+        owner = self.parent()
+        job = self.batch = Job(*args, priority=4, work=owner.audio_work if owner.conserve_resources else None)
+        job.signals.decoded.connect(self._availability)
         job.signals.progress.connect(self._batch_progress)
-        job.signals.done.connect(self._batch_done)
+        job.signals.done.connect(self._batch_done if mode == "local" else self._batch_finish)
         job.signals.failed.connect(self._batch_finish)
         job.signals.cancelled.connect(self._batch_cancelled)
         self._batch_progress(_("Проверяю кэш…"), 0, 0)
         QThreadPool.globalInstance().start(job, -1)
+
+    def _availability(self, result):
+        p, state = result
+        if p in self.files:
+            self.files[p]["availability"] = state
+            self.changed.emit([p])
 
     def cancel_batch(self):
         if self.batch:
@@ -295,11 +323,23 @@ class LibraryIndex(QObject):
             self.job.cancelled.set()
             self.job = None
 
+    @staticmethod
+    def _cache_context():
+        from .separation import CLOUD_KEY, cloud_overlap, pref_bool
+        return stemcache.PRECISION, cloud.AVAILABLE and pref_bool(CLOUD_KEY, False), cloud_overlap()
+
     def update_batch(self, result):
         if not self.job or self.sender() is not self.job.signals:
             return
         batch, imported = result
         if imported is not None:
+            if self.batch_context != self._cache_context():
+                self.batch_status = ""
+                self.batch_context = None
+            for p, data in batch.items():
+                old = self.files.get(p, {}) if self.batch_context else {}
+                if "availability" in old and old.get("modified") == data.get("modified"):
+                    data["availability"] = old["availability"]
             self.files, self.imported = batch, imported
             self.changed.emit(None)
         elif batch:
@@ -341,7 +381,12 @@ def add_card(grid, p, data, icons, item=None):
         item.setIcon(icons[p])
         item.setText(text)
     item.setSizeHint(grid.gridSize())
-    item.setToolTip(f"{text}\n{p}")
+    state = data.get("availability")
+    caption = {"local": _("На диске"), "cloud": _("В облаке"), "missing": _("Нужно разделить"),
+               "pending": _("В очереди"), "unknown": _("Нет на диске"), "error": _("Ошибка проверки")}.get(state)
+    item.setData(Qt.UserRole + 1, caption)
+    item.setData(Qt.UserRole + 2, state)
+    item.setToolTip(f"{text}\n{p}" + (f"\n{caption}" if caption else ""))
     item.setData(Qt.UserRole, p)
     return item
 
@@ -455,10 +500,16 @@ class LibraryDialog(QDialog):
         self.details.setFixedHeight(44)
         self.count = QLabel(objectName="secondary")
         studio.row(layout, self.details, None, self.count).setStretch(0, 1)
-        self.prepare = QPushButton(clicked=self._batch_click)
+        self.prepare = QPushButton(_("Разделить все локально"), clicked=lambda: self._batch_click("local"))
+        self.prepare.setMinimumWidth(self.prepare.sizeHint().width())
+        self.inspect_cache = QPushButton(_("Проверить дорожки"), clicked=lambda: self._batch_click("check"))
+        self.download = QPushButton(_("Скачать все готовые дорожки"), clicked=lambda: self._batch_click("download"))
+        self.download.setToolTip(_("Только из общего кэша. Без разделения и списания лимита."))
         self.batch_label = QLabel(objectName="secondary", textFormat=Qt.PlainText)
         self.batch_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        studio.row(layout, self.batch_label, self.prepare).setStretch(0, 1)
+        studio.row(layout, self.inspect_cache, self.download, None, self.prepare)
+        self.download.setVisible(cloud.AVAILABLE)
+        layout.addWidget(self.batch_label)
         window.library_index.batch_changed.connect(self._batch_state)
         self._batch_state()
         self.star = QPushButton("★", toolTip=_("Избранное"))
@@ -496,14 +547,16 @@ class LibraryDialog(QDialog):
         if index.start(foreground=True) and index.files:
             self.updated(None)
 
-    def _batch_click(self):
+    def _batch_click(self, mode):
         from .gui import ensure_assets
         index = self.owner.library_index
         if index.batch:
             index.cancel_batch()
             return
         paths = tuple(Path(p) for p, meta in self.files.items() if not meta.get("missing"))
-        if paths and ensure_assets(self, "separator"):
+        if mode in ("check", "download"):
+            index.start_batch(paths, mode)
+        elif paths and ensure_assets(self, "separator"):
             index.start_batch(paths)
 
     def _batch_state(self):
@@ -512,6 +565,8 @@ class LibraryDialog(QDialog):
         self.prepare.setText(_("Остановить") if job else _("Разделить все локально"))
         self.prepare.setEnabled(not job.cancelled.is_set() if job else
                                 any(not meta.get("missing") for meta in self.files.values()))
+        self.inspect_cache.setEnabled(not job and self.prepare.isEnabled())
+        self.download.setEnabled(self.inspect_cache.isEnabled())
         self.batch_label.setText(index.batch_status)
         self.batch_label.setToolTip(index.batch_status)
 
