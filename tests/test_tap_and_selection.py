@@ -3400,8 +3400,13 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
             expected = signal[index*6000:(index+1)*6000, 0]
             assert np.corrcoef(block[:, 4], expected)[0, 1] > .99
     assert eq.auto.isEnabled() and not eq.monitor.isChecked()
+    from countin.core import eqmatch
+    eq.levels = eqmatch.bands(signal[:, 2], rate).tolist()
     _press(eq.auto)
     assert not eq.auto.isEnabled() and not _button(panel, "Сохранить результат").isEnabled()
+    for control in (eq.monitor, eq.direct):
+        _press(control)
+        assert eq.note.text() == gui._("Слушаю возврат Wet…")
     assert live.active and len(streams) == 2
     _press(_button(panel, "DI"))
     _press(_button(panel, "Wet · USB"))
@@ -3418,8 +3423,6 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
     QApplication.processEvents()
     _press(_button(panel, "Запись Wet"))
     assert _button(panel, "Запись Wet").isChecked()
-    from countin.core import eqmatch
-    eq.levels = eqmatch.bands(signal[:, 2], rate).tolist()
     eq.gain = -3.
     eq.sync()
     assert eq.state()["normalize"]

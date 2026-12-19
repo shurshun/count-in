@@ -325,7 +325,7 @@ class GuitarEQ(QFrame):
 
     def monitor_changed(self, on):
         self.direct.setChecked(not on)
-        if self.levels is not None and self.job is None:
+        if self.match_ready and self.levels is not None and self.job is None:
             self.set_note(_("Сравните «До EQ» и «После EQ».") if on else "")
         self.update_audio()
 
