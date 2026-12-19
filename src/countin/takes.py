@@ -858,8 +858,7 @@ def record_panel(w, initial_mode):
                 return _("Нет Wet. Откройте «Звук» и задайте Send и Wet Return.")
             if not wet.isChecked():
                 return _("DI без обработки. Выберите Wet · USB.")
-            if not eq.monitor.isChecked():
-                return _("Прямой Wet обходит EQ. Отключите прямой мониторинг и выберите Count-In.")
+
         if eq.key != "wet":
             return _("Для подбора выберите канал Wet в EQ.")
         return ""
@@ -879,7 +878,7 @@ def record_panel(w, initial_mode):
             start(True, after=auto_match)
             return
         cap = capture
-        if not cap.wet or not cap.monitor or cap.input is not None:
+        if not cap.wet or not cap.inputs or cap.input is not None:
             return
         first = cap.pos + cap.sr//8
         n = min(cap.lap, cap.sr*8)
@@ -1010,8 +1009,18 @@ def record_panel(w, initial_mode):
         if reamping:
             source = _("Запись Wet") if recorded.isChecked() else "Wet · USB"
             hint = blocker or _("{source} ↔ гитара песни. EQ меняет только Wet.", source=source)
+            if direct_wet and not blocker:
+                hint = _("Wet · USB: Match анализирует возврат. Для прослушивания EQ отключите прямой мониторинг и выберите Count-In.")
+            if armed:
+                hint = _("Дождитесь окончания записи Wet.")
+            elif probing:
+                hint = _("Слушаю возврат Wet…")
+            elif eq.job is not None:
+                hint = _("Сравниваю с гитарой песни…")
             eq.hint.setText(hint)
-            eq.hint.setVisible(not eq.note.text())
+            eq.hint.setVisible(not eq.note.text() or bool(blocker))
+            eq.listen_eq.setVisible(direct_wet and not blocker and not armed and not probing
+                                    and eq.job is None and eq.levels is not None)
             eq.auto.setToolTip(hint)
             export.setEnabled(valid and not wet.isChecked())
         wet.setToolTip(_("Wet — USB Input {send} на Cortex. После остановки верните In 1.", send=route.send)
@@ -1243,7 +1252,40 @@ def record_panel(w, initial_mode):
             renderer.lead = (w.lead_estimate[1], 0, st["guitar"])
         return renderer, source
 
-    preparation = None
+    preparation = warming = None
+    prefetch = QTimer(dialog, singleShot=True, interval=180)
+
+    def cancel_warmup():
+        nonlocal warming
+        prefetch.stop()
+        if warming is not None:
+            warming.job.cancelled.set()
+            warming.deleteLater()
+            warming = None
+
+    def record_span():
+        selection = w.wave.sel or (w.loop if w.loop_on else None) or (0., track.duration)
+        return selection, max(0, round(selection[0]*sr)), min(len(w.pcm), round(selection[1]*sr))
+
+    def warm_record():
+        if (w.current is not track or w._take_mode != "record" or w.pcm is None or
+                w.play_start is not None or w.want_play or dialog.busy() or preparation is not None):
+            return
+        settings = w._playback_settings()
+        if click_only.isChecked() or not route.input or (w._needs_parts(settings) and not w._full_stems()):
+            cancel_warmup()
+            return
+        _, left, right = record_span()
+        if left < right:
+            try:
+                prepare(w.speed, (left, right), None, settings, warm=True)
+            except (ValueError, RuntimeError):
+                # Device availability is checked again on the explicit Record action.
+                cancel_warmup()
+
+    prefetch.timeout.connect(warm_record)
+    click_only.toggled.connect(lambda: prefetch.start())
+
     def cancel_prepare():
         nonlocal preparation, autoplay
         autoplay = False
@@ -1270,6 +1312,11 @@ def record_panel(w, initial_mode):
         @Slot(object)
         def ready(self, result):
             nonlocal backing, backing_key
+            if self is warming:
+                cancel_warmup()
+                if w.current is track:
+                    backing, backing_key = result[0], self.key
+                return
             if self is not preparation:
                 return
             cancel_prepare()
@@ -1281,14 +1328,17 @@ def record_panel(w, initial_mode):
 
         @Slot(str)
         def failed(self, message):
-            if self is preparation:
+            if self is warming:
+                cancel_warmup()
+            elif self is preparation:
                 cancel_prepare()
                 status.setText(message)
 
-    def prepare(pct, bounds, resume, recording=None):
-        from .preview import stretch_preview
+    def prepare(pct, bounds, resume, recording=None, *, warm=False):
+        from .preview import stretch_preview, audio_key, playback_entry, audible_edits
+        from .core import playback_cache
         from .core.timeline import fade_tracks
-        nonlocal backing, backing_key, preparation
+        nonlocal backing, backing_key, preparation, warming
         settings = recording or w.settings()
         st = w._full_stems() or {}
         metro_record = recording is not None and click_only.isChecked()
@@ -1296,15 +1346,45 @@ def record_panel(w, initial_mode):
             w._request_parts()
             raise ValueError(_("Сначала подготовьте дорожки в микшере."))
         pcm = w.pcm
-        state = record_state if recording else take_state
-        timeline = record_clock if recording else take_clock
+        state = cue.snapshot(track, settings) if warm else record_state if recording else take_state
+        timeline = cue.mapping(len(pcm)/sr, pct, state) if warm else record_clock if recording else take_clock
+        rate = sr
+        if recording:
+            pct = round(timeline.rate_at(bounds[0]/sr)*100)
+            rate = route.rate or next((d.rate for d in audio.devices(refresh=False) if d.key == route.output), sr)
+        cache, memo = w.stem_cache, w.preview_audio
+        edits = audible_edits(track, settings) if recording else ()
+        preview_key = audio_key(pcm, cache, None, sr, *bounds, settings, edits, track.fade_key)
         lead = w.lead_estimate
         lead = lead[1] if lead and lead[0] is st.get("guitar") else None
         fades = track.fades
-        key = (pct, bounds, state, tuple((k, id(v)) for k, v in st.items()), id(lead), metro_record, fades)
+        key = (pct, bounds, state, id(pcm), tuple((k, id(v)) for k, v in st.items()), id(lead), metro_record, fades, rate)
         cached = backing if backing_key == key else None
-        if cached is not None and not recording:
+        if warming is not None and warming.key == key and recording:
+            if not warm:
+                # Join the running render. Build the click track with the settings at button press.
+                cancel_prepare()
+                preparation, warming = warming, None
+                preparation.resume = lambda _: prepare(pct, bounds, resume, recording)
+                preparation.show_progress()
+                dialog.setEnabled(False)
+            return None
+        cancel_warmup()
+        if cached is not None and (not recording or warm):
             return cached
+
+        def reuse_playback(job):
+            if not recording or lead is not None or track.extra is not None:
+                return None
+            entry = memo.get("audio")
+            if entry is not None and entry[0] == preview_key and set(entry[2]) == set(st):
+                return entry[1:3]
+            if not track.key or fades or (settings.speed == 1 and not edits and not settings.semis):
+                return None
+            names = tuple(sorted(st))
+            path, length = playback_entry(track, sr, *bounds, settings, edits, names,
+                                          timeline if edits else None, cache, memo, job.check_cancel)
+            return playback_cache.read(path, names, pcm.shape[1], length)
 
         def render_mix(job):
             left, right = bounds
@@ -1312,30 +1392,43 @@ def record_panel(w, initial_mode):
             if cached is not None:
                 music, parts, _ = cached
             elif metro_record:
-                n = round((timeline.output_at(end) - timeline.output_at(start))*sr)
+                n = round((timeline.output_at(end) - timeline.output_at(start))*rate)
                 music, parts = np.zeros((n, pcm.shape[1]), np.float32), {}
+            elif (ready := reuse_playback(job)) is not None:
+                music, parts = ready
             else:
                 parts = {k: x[left:right] for k, x in st.items()}
                 if lead is not None:
                     parts["lead"] = lead[left:right]
                 music, parts = fade_tracks(pcm[left:right], parts, sr, left, fades)
-                music, parts = stretch_preview(music, parts, timeline, sr, start, end,
-                                               pct/100, state.get("semis", 0), job.check_cancel)
+                if state.get("speed", pct/100) != 1 or state.get("edits") or state.get("semis"):
+                    music, parts = stretch_preview(music, parts, timeline, sr, start, end,
+                                                   pct/100, state.get("semis", 0), job.check_cancel)
+            if cached is None and not metro_record and rate != sr:
+                music = resample(music, sr, rate)
+                parts = parts.copy()
+                for name, data in parts.items():
+                    job.check_cancel()
+                    parts[name] = resample(data, sr, rate)
             clean = (music, parts, 0)
-            if not recording:
+            if not recording or warm:
                 return clean, clean
             # Click settings can change independently of the expensive, time-aligned music.
-            clicks, intro = cue.monitor(np.zeros_like(music), sr, track,
+            clicks, intro = cue.monitor(np.zeros_like(music), rate, track,
                                         cue.metronome(settings) if metro_record else settings,
                                         timeline, start, 1.)
             result = clicks.copy()
             result[intro:] += music
-            return clean, (result, {**parts, "click": clicks}, intro)
+            return clean, (result, {**parts, "click": clicks}, intro, rate)
 
         if cached is None:
             backing = backing_key = None
             converted.clear()
         job = Job(render_mix)
+        if warm:
+            warming = Preparation(job, key, None)
+            QThreadPool.globalInstance().start(job)
+            return None
         if resume is None:  # Explicit WAV export retains its own cancellation dialog.
             clean, rendered = run_job(job, _("Экспорт WAV"))
             backing, backing_key = clean, key
@@ -1379,10 +1472,12 @@ def record_panel(w, initial_mode):
             layers["pulse"] = cue.pulse(music, sr, track, w.settings(), take_clock, origin)
         return music, layers
 
-    def make_bus(music, parts, rate, intro=0):
+    def make_bus(music, parts, rate, intro=0, source_rate=sr):
         def convert(key, data):
-            if sr == rate or key in ("pulse", "click"):
-                return resample(data, sr, rate)
+            if source_rate == rate:
+                return data
+            if source_rate != sr or key in ("pulse", "click"):
+                return resample(data, source_rate, rate)
             token = (data.ctypes.data, data.shape, data.strides, rate)
             old = converted.get(key)
             if old is not None and old[0] == token:
@@ -1595,7 +1690,7 @@ def record_panel(w, initial_mode):
         def configure(cap):
             prefix = cap.starts[0]
             base = cap.backing[:prefix+cap.lap]
-            cap.mix = make_bus(base, parts, cap.sr, prefix)
+            cap.mix = make_bus(base, parts, cap.sr, prefix, source_rate)
             if not loop:
                 cap.mix.channel = take_mix.TakeChannel()
                 return
@@ -1623,8 +1718,7 @@ def record_panel(w, initial_mode):
                 dry = clip[lo:hi, 0], wave.rate
                 start_offset = offset+lo/wave.rate
             elif prepared is None:
-                span = w.wave.sel or (w.loop if w.loop_on else None) or (0., track.duration)
-                a, b = max(0, round(span[0]*sr)), min(len(w.pcm), round(span[1]*sr))
+                span, a, b = record_span()
                 if a >= b:
                     raise ValueError(_("Проверьте файл дубля"))
                 folder = group/f"{sr}-{a}-{b}"
@@ -1635,9 +1729,10 @@ def record_panel(w, initial_mode):
                 prepared = prepare(speed, (a, b), lambda result: start(False, result), recording=settings)
                 if prepared is None:
                     return
+            source_rate = sr
             if not loop:
-                music, parts, intro = prepared
-            stream, capture = open_session(route, music, sr, w.player.volume, trim.value(),
+                music, parts, intro, source_rate = prepared
+            stream, capture = open_session(route, music, source_rate, w.player.volume, trim.value(),
                                            dry, send_gain.value(), passes.value() if not loop else 1,
                                            intro=intro, repeat_count=each.isChecked(), configure=configure)
             Player.streams += 1
@@ -2029,6 +2124,7 @@ def record_panel(w, initial_mode):
         if scan_job is not None:
             scan_job.cancelled.set()
             scan_job = None
+        cancel_warmup()
         cancel_prepare()
         strip.hide()
         w.take_strips.removeWidget(strip)
@@ -2046,7 +2142,10 @@ def record_panel(w, initial_mode):
     def set_mode(value):
         nonlocal route, reamping
         nonlocal a, b, folder, span, speed
+        cancel_warmup()
         cancel_prepare()
+        if value == "record":
+            prefetch.start()
         if reamping != (value == "reamp"):
             eq.cancel()
             eq.set_note()
@@ -2097,11 +2196,15 @@ def record_panel(w, initial_mode):
         take_level.setText("Gain" if reamping else _("Громкость дубля"))
 
     def stems_ready():
+        if not reamping:
+            prefetch.start()
         if reamping and not dialog.busy() and pending is None and wave.reference is None:
             if "guitar" in (w._full_stems() or {}):
                 select_take()
 
     dialog.stems_ready = stems_ready
+    dialog.warm_record = lambda: prefetch.start()
+    dialog.cancel_warmup = cancel_warmup
     dialog.repeat = repeat
     dialog.transport_buttons = dict(start=home, stop=stop, play=playback, loop=repeat)
     dialog.clear_mix = clear_mix

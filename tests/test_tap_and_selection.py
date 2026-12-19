@@ -797,7 +797,9 @@ def test_compact_output_mute_keeps_the_header_still(wave_window):
 
 def test_speed_field_and_presets_keep_the_same_value(wave_window):
     w = wave_window
-    assert list(w.speed_presets) == [75, 85, 90, 95, 100]
+    assert list(w.speed_presets) == [75, 80, 85, 90, 95, 100]
+    _press(w.speed_presets[80])
+    assert w.speed_spin.value() == 80 and w.settings().speed == .80
     _press(w.speed_presets[95])
     assert w.speed_spin.value() == 95 and w.settings().speed == .95
     w.speed_presets[85].click()
@@ -1030,7 +1032,8 @@ def test_cancel_backing_and_switch_during_preparation(wave_window, monkeypatch, 
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
     folder = tmp_path / "takes" / w.current.key / f"{w.sr}-0-{len(w.pcm)}"
     folder.mkdir(parents=True)
-    sf.write(folder / "take-1.wav", w.pcm[:2*w.sr, 0], w.sr)
+    # Unity-speed playback now bypasses stretching. Exercise cancellation with a slowed take.
+    sf.write(folder / "take-v2-85-0-example.wav", w.pcm[:2*w.sr, 0], w.sr)
     audio_devices.Route(output="Test · Unplugged").save()
     _press(w.mode_buttons.group.button(1))
     panel = w.take_panel
@@ -2963,7 +2966,7 @@ def test_studio_reference_arrives_after_take(wave_window, tmp_path, monkeypatch)
     assert QThreadPool.globalInstance().waitForDone(5000)
     QApplication.processEvents()
     assert wave.reference is not None and deck.scene.accompaniment == "minus"
-    assert not eq.auto.isEnabled() and "Count-In" in eq.hint.text()
+    assert eq.auto.isEnabled() and "Count-In" in eq.hint.text()
     _press(eq.monitor)
     assert eq.auto.isEnabled() and "Wet · USB" in eq.hint.text()
     eq.channel.activated.emit(eq.channel.findData("vocals"))
@@ -2972,7 +2975,7 @@ def test_studio_reference_arrives_after_take(wave_window, tmp_path, monkeypatch)
     assert not eq.auto.isEnabled() and "Wet · USB" in eq.hint.text()
     _press(_button(panel, "Wet · USB"))
     _press(eq.direct)
-    assert not eq.auto.isEnabled() and not eq.monitor.isChecked()
+    assert eq.auto.isEnabled() and not eq.monitor.isChecked()
     assert deck.background.currentData() == "minus"
     deck.background.activated.emit(deck.background.findData("click"))
     assert deck.active == [False, False, False] and not deck.mine.muted
@@ -3083,6 +3086,8 @@ def test_reamp_matches_recorded_wet_only(wave_window, tmp_path, monkeypatch):
 
     w = wave_window
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    from countin import audio_devices as audio
+    audio.Route.cortex(audio.Device(0, "Test", "Quad Cortex mini", 8, 8, 48000)).save()
     w.current.key = "saved-wet-match"
     w.sr = 48000
     w.pcm = np.zeros((45*w.sr, 2), np.float32)
@@ -3112,6 +3117,14 @@ def test_reamp_matches_recorded_wet_only(wave_window, tmp_path, monkeypatch):
     assert eq.isVisible() and eq.state() == before
     assert any(700 < f < 1500 and g > 1 for kind, f, g, q in eq.curve("wet"))
     assert not eq.curve("di")
+    _press(_button(w.take_panel, "Wet · USB"))
+    assert eq.direct.isChecked() and not eq.monitor.isChecked() and not eq.after.isEnabled()
+    _press(eq.listen_eq)
+    assert eq.monitor.isChecked() and eq.after.isEnabled() and not eq.listen_eq.isVisible()
+    _press(eq.before)
+    assert not eq.curve("wet")
+    _press(eq.after)
+    assert eq.curve("wet")
     w._set_mode("play")
 
 
@@ -3386,12 +3399,18 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
             assert not block[:, :2].any()
             expected = signal[index*6000:(index+1)*6000, 0]
             assert np.corrcoef(block[:, 4], expected)[0, 1] > .99
-    assert not eq.auto.isEnabled()
-    _press(eq.monitor)
+    assert eq.auto.isEnabled() and not eq.monitor.isChecked()
+    from countin.core import eqmatch
+    eq.levels = eqmatch.bands(signal[:, 2], rate).tolist()
     _press(eq.auto)
     assert not eq.auto.isEnabled() and not _button(panel, "Сохранить результат").isEnabled()
-    _press(eq.direct)
-    assert not eq.auto.isEnabled() and live.active and len(streams) == 2
+    for control in (eq.monitor, eq.direct):
+        _press(control)
+        assert eq.note.text() == gui._("Слушаю возврат Wet…")
+    assert live.active and len(streams) == 2
+    _press(_button(panel, "DI"))
+    _press(_button(panel, "Wet · USB"))
+    assert eq.auto.isEnabled() and not eq.monitor.isChecked()
     _press(_button(panel, "Сохранить результат"))
     sent = streams[-1].feed(signal)
     assert np.max(np.abs(sent[:, 4])) > .01
@@ -3404,10 +3423,11 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
     QApplication.processEvents()
     _press(_button(panel, "Запись Wet"))
     assert _button(panel, "Запись Wet").isChecked()
-    from countin.core import eqmatch
-    eq.levels = eqmatch.bands(signal[:, 2], rate).tolist()
     eq.gain = -3.
     eq.sync()
+    assert eq.state()["normalize"]
+    eq.match_level.click()
+    assert not eq.state()["normalize"]
     eq.match_level.click()
     assert eq.state()["normalize"]
     _press(_button(panel, "DI"))
@@ -4012,3 +4032,80 @@ def test_eq_transport_take(transport_window, mixer_theme, tmp_path, monkeypatch)
         finally:
             panel.finish()
             dlg.reject()
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_record_reuses_play_or_joins_warmup(wave_window, tmp_path, monkeypatch, reuse):
+    """Press during conversion, before the worker can finish. No input opens on tab change."""
+    import threading
+    import time
+    from countin import audio_devices as audio, takes, preview
+    from countin.jobs import Job
+
+    w = wave_window
+    w.current.key = "record-ready"
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    w.count_enabled.setChecked(False)
+    w.speed = 80
+    w.pcm[:, :] = np.sin(np.arange(len(w.pcm))[:, None]*.5)*.15
+    w.stem_cache = (0, {"guitar": w.pcm*.5})
+    device = audio.Device(0, "Test", "Quad Cortex mini", 8, 8, 48000)
+    route = audio.Route.cortex(device)
+    route.save()
+    monkeypatch.setattr(audio, "devices", lambda refresh: [device])
+    memo = w.preview_audio
+    if reuse:
+        preview.preview_job(Job(None), w.current, w._playback_settings(), w.pcm, w.sr, w.stem_cache,
+                            False, audio_memo=memo)
+        assert "audio" in memo
+    rendering, proceed = threading.Event(), threading.Event()
+    conversions, stretches, opened = [], [], []
+    convert, stretch = takes.resample, preview.stretch_preview
+
+    def converting(x, sr, rate):
+        if sr != rate:
+            conversions.append((sr, rate))
+            rendering.set()
+            assert proceed.wait(5)
+        return convert(x, sr, rate)
+
+    def stretching(*args, **kwargs):
+        stretches.append(True)
+        return stretch(*args, **kwargs)
+
+    def stream(sd, *, capture, **kwargs):
+        opened.append(capture)
+        return SimpleNamespace(active=True, start=lambda: None, close=lambda: None)
+
+    monkeypatch.setattr(preview, "stretch_preview", stretching)
+    monkeypatch.setattr(takes, "resample", converting)
+    monkeypatch.setattr(audio, "device_stream", stream)
+
+    def wait(condition):
+        until = time.monotonic()+6
+        while not condition() and time.monotonic() < until:
+            QTest.qWait(5)
+            time.sleep(.005)
+        assert condition()
+
+    _press(w.mode_buttons.group.button(1))
+    panel = w.take_panel
+    try:
+        wait(rendering.is_set)
+        assert not opened and not panel.preparing()
+        _press(_button(panel, "Записать " + route.record_label))
+        assert panel.preparing() and not opened
+    finally:
+        proceed.set()
+    for i in range(2):
+        if i:
+            _press(_button(panel, "Записать " + route.record_label))
+        wait(panel.capturing)
+        assert len(opened) == i+1
+        cap = opened[-1]
+        assert cap.sr == 48000 and cap.lap == round(45/.8*48000)
+        assert np.max(np.abs(cap.mix.base)) > .1
+        assert len(cap.mix.stems["guitar"][0]) == cap.lap
+        panel.finish()
+    assert conversions == [(1000, 48000)]*2
+    assert len(stretches) == int(not reuse)

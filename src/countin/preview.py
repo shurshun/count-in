@@ -155,6 +155,18 @@ def audio_key(pcm, cached, extra, sr, i0, i1, s, edits, fade):
     return (id(pcm), id(cached), id(extra), sr, i0, i1, s.speed, s.semis, edits, fade)
 
 
+def playback_entry(track, sr, i0, i1, s, edits, names, clock, cached, memo, check_cancel):
+    cache_key = (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names)
+    if tone.native is not None:
+        cache_key += ("signalsmith-strict-v1",)
+    if clock and clock.pieces and clock.pieces[0][0] > 0:
+        cache_key += ("leading-fade-v1",)
+    disk = playback_cache.entry(track.key, cache_key, cached if names else None, memo, check_cancel)
+    length = (round(clock.output_at(i1 / sr) * sr) - round(clock.output_at(i0 / sr) * sr)
+              if clock else round((i1 - i0) / s.speed))
+    return disk, length
+
+
 def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, cached, separate: bool,
                 at: float | None = None, audio_memo=None, starter_at: float | None = None,
                 starter_from_count: bool = False, prepared_lead=None, original_only=False, prefix_at=None):
@@ -204,15 +216,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
         metrics.record("audio-ram-hit")
     if stretch and full_audio is None and track.key and not track.fades and track.extra is None and not separate:
         # Prefix and full render must use the same floating-point contract.
-        cache_key = (sr, i0, i1, s.speed, s.semis, edits, track.cut_fade_ms, names)
-        if tone.native is not None:
-            cache_key += ("signalsmith-strict-v1",)
-        if clock and clock.pieces and clock.pieces[0][0] > 0:
-            cache_key += ("leading-fade-v1",)
-        disk = playback_cache.entry(track.key, cache_key,
-                                    cached if names else None, audio_memo, job.check_cancel)
-        length = (round(clock.output_at(i1 / sr) * sr) - round(clock.output_at(i0 / sr) * sr)
-                  if clock else round((i1 - i0) / s.speed))
+        disk, length = playback_entry(track, sr, i0, i1, s, edits, names, clock, cached, audio_memo, job.check_cancel)
         if audio_memo.get("miss") != disk:
             full_audio = playback_cache.read(disk, names, pcm.shape[1], length)
             metrics.record("audio-disk-hit" if full_audio is not None else "audio-disk-miss")

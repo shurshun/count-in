@@ -486,9 +486,9 @@ jobs:
             fi
             printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.exe) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.dmg)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
             printf '%s\n' '### Что нового' ''
-            printf '%s\n' '- Готовые дорожки можно проверить и скачать для всей библиотеки без расходования лимита.'
-            printf '%s\n' '- Установщик для Windows и DMG для Mac. Для автообновления оставили ZIP.'
-            printf '%s\n' '- Обновление видно в строке состояния. Команды меню сгруппированы.'
+            printf '%s\n' '- Guitar Match анализирует Wet · USB при прямом мониторинге.'
+            printf '%s\n' '- В библиотеке можно выбрать и убрать несколько песен, изменить размер обложек.'
+            printf '%s\n' '- Добавили скорость 80%. В Record минусовка готовится заранее.'
             printf '\n%s\n' 'Music Search и облачное разделение доступны по ключу с соответствующими правами.'
           } > release-notes.md
           gh release edit "$tag" --title "Count-In dev $DEV_VERSION" --notes-file release-notes.md --prerelease --latest=false
