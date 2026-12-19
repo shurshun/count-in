@@ -949,9 +949,11 @@ def record_panel(w, initial_mode):
             reason = _("Выберите записанный Wet и включите «С миксом».")
         elif "guitar" not in (w._full_stems() or {}):
             reason = _("Нет оригинальной гитары. Подготовьте дорожки в микшере.")
+        elif audition is not None and "guitar" not in player.src[1]["studio"][0].stems:
+            reason = _("Дорожки готовы. Остановите и снова запустите дубль, чтобы разнести гитары.")
         elif (w.player.original or w.player.solo or channel.solo or channel.muted
               or not w.player.gains.get("guitar", 1.)):
-            reason = _("Выберите B · Микс и включите обе гитары без соло.")
+            reason = _("Выберите B · Микс, включите обе гитары и отключите соло на всех дорожках.")
         if reason:
             spread.setChecked(False)
         spread.setEnabled(not reason)

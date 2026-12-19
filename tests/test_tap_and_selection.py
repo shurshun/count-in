@@ -4199,8 +4199,7 @@ def test_record_wet_spread_stereo_and_restore(wave_window, tmp_path, monkeypatch
     w.current.key = "record-pan"
     w.sr = 48000
     w.pcm = np.full((45*w.sr, 2), .2, "f")
-    w.stem_cache = (0, {"guitar": w.pcm})
-    w.pans["guitar"].setValue(15)
+    w.stem_cache = None
     w.count_enabled.setChecked(False)
     monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
     folder = tmp_path / "takes" / w.current.key / f"{w.sr}-0-{len(w.pcm)}"
@@ -4218,6 +4217,17 @@ def test_record_wet_spread_stereo_and_restore(wave_window, tmp_path, monkeypatch
         spread = _button(panel, "↔ " + gui._("Разнести"))
         swap = _button(panel, "Поменять гитары местами")
         assert not swap.isEnabled()
+        _press(panel.findChild(gui.QPushButton, "go"))
+        assert gui.QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+        assert output.current.active and not spread.isEnabled()
+        # Separation finishes after this audition has already loaded the unseparated mix.
+        w.stem_cache = (0, {"guitar": w.pcm})
+        panel.sync_spread()
+        assert not spread.isEnabled()
+        _press(_button(panel, "Стоп"))
+        assert spread.isEnabled()
+        w.pans["guitar"].setValue(15)
         _press(panel.findChild(gui.QPushButton, "go"))
         assert gui.QThreadPool.globalInstance().waitForDone(5000)
         QApplication.processEvents()
