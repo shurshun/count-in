@@ -117,21 +117,26 @@ def _coreml(precision) -> Backend | None:
     if sys.platform != "darwin":
         return None
     import coremltools as ct
+    import torch
 
+    # Virtual Macs can expose Core ML without a usable Metal device.
+    gpu = torch.backends.mps.is_available()
+    units = ct.ComputeUnit.CPU_AND_GPU if gpu else ct.ComputeUnit.CPU_ONLY
     name = COREML_FAST if precision == "fp16" else COREML
     path = assets.path(name)
     if not path.is_dir():
         path = assets.data_dir() / name
         export_coreml(path, precision)
     try:
-        ml = ct.models.CompiledMLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
+        ml = ct.models.CompiledMLModel(str(path), compute_units=units)
     except Exception:
         # Builds up to 0.8.1 compiled for macOS 15, which macOS 14 cannot load
         log.warning("compiled model does not load, rebuilding it", exc_info=True)
         path = assets.data_dir() / name
         export_coreml(path, precision)
-        ml = ct.models.CompiledMLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
-    return Backend(f"Core ML (CPU + GPU) {precision.upper()}", lambda x: ml.predict({"stft": x})["mask"])
+        ml = ct.models.CompiledMLModel(str(path), compute_units=units)
+    device = "CPU + GPU" if gpu else "CPU"
+    return Backend(f"Core ML ({device}) {precision.upper()}", lambda x: ml.predict({"stft": x})["mask"])
 
 
 def _adapters() -> list[tuple[int, str, int, bool]]:

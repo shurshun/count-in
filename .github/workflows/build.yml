@@ -300,12 +300,12 @@ jobs:
           out=$(${{ matrix.cli }} --check-update 2>&1) || grep -q "HTTP Error" <<<"$out"
           echo "$out"
 
-          out=$(${{ matrix.cli }} smoke.wav --guitar-db=-12 --format mp3 --out smoke_out.mp3)
-          echo "$out"
+          set -o pipefail
+          ${{ matrix.cli }} smoke.wav --guitar-db=-12 --format mp3 --out smoke_out.mp3 | tee smoke.log
           test -s smoke_out.mp3
 
           # A cached Core ML model that fails to load falls back to torch quietly; the Mac must separate with Core ML.
-          if [ "$RUNNER_OS" = macOS ]; then grep -q "with Core ML" <<<"$out"; fi
+          if [ "$RUNNER_OS" = macOS ]; then grep -q "with Core ML" smoke.log; fi
 
       - name: Packaged app · Play, audio signal, clock and Stop
         timeout-minutes: 2
