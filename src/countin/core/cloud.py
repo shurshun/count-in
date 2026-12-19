@@ -20,11 +20,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from uuid import uuid4
 
 import numpy as np
+
+from . import assets
 
 API = os.environ.get("COUNTIN_API", "https://api.count-in.app")
 
@@ -262,6 +265,7 @@ def _call(method: str, path: str, token: str, body: bytes | dict | None = None, 
         headers["Content-Length"] = str(len(body))
         if source_id:
             headers["X-Countin-Source"] = source_id
+            headers["X-Countin-SHA256"] = hashlib.sha256(body).hexdigest()
         if progress:
             data = _Upload(body, progress)
     req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
@@ -323,7 +327,7 @@ def shared_request(token, verifier, source_id, quality, part="lookup"):
     stamp = int(time.time())
     account = hashlib.sha256(token.encode()).hexdigest()
     msg = f"{account}/{source_id}/{quality}/{stamp}/{part}".encode()
-    return {"id": source_id, "quality": quality, "time": stamp,
+    return {"id": source_id, "quality": quality, "time": stamp, "model_revision": assets.SEPARATOR_REVISION,
             "proof": hmac.digest(verifier.encode(), msg, "sha256").hex()}
 
 
@@ -340,9 +344,16 @@ def _shared_download(token, proof_key, source_id, quality, sr, shape, report, ca
     import soundfile as sf
     from ..i18n import _
 
-    payload = shared_request(token, proof_key, source_id, quality)
     try:
-        info = _call("POST", "/v1/shared", token, payload)
+        while True:
+            if cancelled():
+                raise Cancelled
+            payload = shared_request(token, proof_key, source_id, quality)
+            info = _call("POST", "/v1/shared", token, payload)
+            if not info.get("pending"):
+                break
+            report(_("В очереди на облачный GPU"), 0, 0)
+            _wait(POLL_S, cancelled)
     except CloudError as exc:
         if str(exc).split(" ", 1)[0] == "404":  # server predating the shared catalog
             return None
@@ -396,6 +407,37 @@ def audio_identity(source_id, flac):
     return hashlib.sha256(verifier.encode()).hexdigest(), verifier
 
 
+# Only keep digests and gain, never the key, source audio or encoded file.
+_identities = OrderedDict()
+_identity_lock = threading.Lock()
+
+
+def _prepare_audio(source_id, pcm, sr):
+    key = (source_id, sr, pcm.shape, pcm.dtype.str, hashlib.sha256(np.ascontiguousarray(pcm)).digest())
+    with _identity_lock:
+        if key in _identities:
+            _identities.move_to_end(key)
+            return (None, *_identities[key])
+    gain = _upload_gain(pcm)
+    flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
+    identity = (gain, *audio_identity(source_id, flac))
+    with _identity_lock:
+        _identities[key] = identity
+        if len(_identities) > 128:
+            _identities.popitem(last=False)
+    return (flac, *identity)
+
+
+def _restore_gain(found, gain, cache_flac):
+    parts, chosen = found
+    if gain != 1.0:
+        for part in parts.values():
+            part /= gain
+        if cache_flac is not None:
+            cache_flac.clear()
+    return parts, chosen
+
+
 def separate_song(source, source_id, song_hash, pcm, sr, quality, report, cancelled, cache_flac,
                   *, track_title=None, local_work=None, token=None):
     """Check the original catalog, then GPU results. Only a miss can create a job."""
@@ -408,29 +450,23 @@ def separate_song(source, source_id, song_hash, pcm, sr, quality, report, cancel
     if found and found[1] == 2:
         return found  # Original local seeds were separated without GPU normalization.
     with local_work(_("Подготовка песни к загрузке")) if local_work else nullcontext():
-        gain = _upload_gain(pcm)
-        if not found:
-            if cancelled():
-                raise Cancelled
-            flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
-            identifier, verifier = audio_identity(source_id, flac)
+        if cancelled():
+            raise Cancelled
+        if found:
+            gain = _upload_gain(pcm)
+        else:
+            flac, gain, identifier, verifier = _prepare_audio(source_id, pcm, sr)
     if not found:
         if cancelled():
             raise Cancelled
         found = _shared_download(token, verifier, identifier, quality, sr, pcm.shape,
                                  report, cancelled, cache_flac)
     if found:
-        parts, chosen = found
-        if gain != 1.0:
-            for part in parts.values():
-                part /= gain
-            if cache_flac is not None:
-                cache_flac.clear()
-        return parts, chosen
+        return _restore_gain(found, gain, cache_flac)
     overlap = quality or 8
     return separate(pcm, sr, song_hash, report, cancelled, overlap, track_title=track_title,
                     cache_flac=cache_flac, local_work=local_work, token=token,
-                    prepared=(flac, gain, source_id)), overlap
+                    prepared=(flac, gain, source_id, identifier, verifier)), overlap
 
 
 def _upload_gain(pcm):
@@ -534,6 +570,7 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
         request_id = _request_id(scope)
     payload = {"duration_s": len(pcm) / sr, "hash": song_hash, "overlap": overlap, "request_id": request_id}
     app_version = current_version()
+    payload["model_revision"] = assets.SEPARATOR_REVISION
     if app_version != "0":
         payload["app_version"] = app_version
     if track_title:
@@ -562,13 +599,25 @@ def separate(pcm: np.ndarray, sr: int, song_hash: str, report, cancelled, overla
 
             with local_work(_("Подготовка песни к загрузке")):
                 progress(_("Подготовка песни к загрузке"), 0, 0)
-                flac = prepared[0] if prepared else _flac(pcm * gain if gain != 1.0 else pcm, sr)
+                flac = prepared[0] if prepared else None
+                if flac is None:
+                    flac = _flac(pcm * gain if gain != 1.0 else pcm, sr)
             mb = len(flac) / 1e6
             request("PUT", job["upload"], flac, recover=check_upload,
                     transfer=lambda d, n: progress(_("Загрузка песни на сервер, {mb:.0f} МБ", mb=mb),
                                                    int(d * STEPS / n), STEPS))
         progress(_("Песня загружена, отправляю на обработку"), 0, 0)
-        job = request("POST", f"{path}/start")
+        while True:
+            job = request("POST", f"{path}/start", {"shared_id": prepared[3]} if prepared else None)
+            if not prepared or job["status"] != "shared_wait":
+                break
+            found = _shared_download(token, prepared[4], prepared[3], overlap, sr, pcm.shape,
+                                     report, cancelled, cache_flac)
+            if found:
+                forget_request()
+                return _restore_gain(found, gain, cache_flac)[0]
+            # If the other job failed, atomically compete again with the same upload.
+            _wait(POLL_S, cancelled)
     elif job["status"] == "done":
         progress(_("Дорожки этой песни уже есть на сервере"), 0, 0)
     while job["status"] != "done":

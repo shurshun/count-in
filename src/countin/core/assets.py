@@ -36,6 +36,10 @@ FILES = {
         "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/BS-Roformer-SW.yaml"),
 }
 
+# Fingerprint of the weights and inference config. All platform exports share this revision.
+LEGACY_SEPARATOR = "24e7d35ee9c64415-b558996f1e25eb48"
+SEPARATOR_REVISION = "-".join(FILES[f"separator/BS-Roformer-SW.{ext}"][1][:16] for ext in ("ckpt", "yaml"))
+
 # Windows separates on the GPU through DirectML with this ONNX export of the RoFormer core (`accel.export_onnx`);
 # a Mac builds its Core ML model from the weights above and needs no download.
 if sys.platform == "win32":

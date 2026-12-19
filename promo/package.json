@@ -7,13 +7,13 @@
     "render:vertical": "remotion render src/index.ts vertical out/vertical.mp4 --log=error && remotion render src/index.ts vertical-ru out/vertical-ru.mp4 --log=error"
   },
   "dependencies": {
-    "@remotion/cli": "4.0.543",
-    "react": "19.1.0",
-    "react-dom": "19.1.0",
-    "remotion": "4.0.543"
+    "@remotion/cli": "4.0.550",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.550"
   },
   "devDependencies": {
-    "@types/react": "19.1.8",
-    "typescript": "5.8.3"
+    "@types/react": "19.3.4",
+    "typescript": "7.1.2"
   }
 }

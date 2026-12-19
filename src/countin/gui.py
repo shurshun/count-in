@@ -548,7 +548,32 @@ def preload_song(job, path):
         return path, revision, key, keys, audio, info
 
 
-def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
+def _song_key(track, pcm, sr):
+    tonal = an.detect_key(pcm, sr)
+    if track.key:
+        key = track.key + ("-stereo" if track.info.source_channels else "")
+        try:
+            songs.save_analysis(key, sr, len(pcm), track.analysis, tonal)
+        except (OSError, TypeError, ValueError):
+            log.warning("analysis cache not saved", exc_info=True)
+    return tonal
+
+
+def _open_song_job(job, track, meter, preload):
+    result = analyze_job(job, track, meter, preload, defer_key=True)
+    job.check_cancel()
+    # Publish a complete rhythm/edit state. Only the UI sets the key after this handoff.
+    pending = replace(track) if not track.error and track.tonal is None else None
+    job.signals.rhythm_ready.emit(result)
+    if pending is not None:
+        job.check_cancel()
+        try:
+            return track, _song_key(pending, result[1], result[2])
+        except (ValueError, RuntimeError, OSError):
+            log.warning("key detection failed", exc_info=True)
+
+
+def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, defer_key=False):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
     job.report(_("Открываю: {name}", name=track.path.name))
@@ -570,7 +595,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
             raise ValueError(_("Исходный файл изменился при открытии. Откройте песню заново."))
         track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
-        job.signals.decoded.emit((track, pcm, sr))
+        env = peaks_per_ms(pcm, sr)
+        job.signals.decoded.emit((track, pcm, sr, env))
         _card, art = library.read_card(track, before, key, job.check_cancel)
         if art is not None:
             job.signals.artwork.emit(track, art)
@@ -590,12 +616,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
             except an.RhythmError:
                 track.analysis = an.Analysis(raw[0], raw[1], track.bpm, track.t0, 0, 0, 0, 0, manual=True)
             job.check_cancel()
-            track.tonal = an.detect_key(pcm, sr)
-            if track.key:
-                try:
-                    songs.save_analysis(analysis_key, sr, len(pcm), track.analysis, track.tonal)
-                except (OSError, TypeError, ValueError):
-                    log.warning("analysis cache not saved", exc_info=True)
+            if not defer_key:
+                track.tonal = _song_key(track, pcm, sr)
         job.check_cancel()
         track.bars = zn.bars_from(track.analysis.beats, track.analysis.downbeats, track.duration)
         track.ref_db = zn.level_db(pcm)
@@ -610,7 +632,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         chunks = pcm[:len(pcm) // block * block].reshape(-1, block, pcm.shape[1])
         power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
         track.energy = np.r_[0.0, np.cumsum(power, dtype=float)]
-        env = peaks_per_ms(pcm, sr)
     except Cancelled:
         raise
     except Exception as e:
@@ -3238,11 +3259,6 @@ class Window(QMainWindow):
         self.job_pool.setMaxThreadCount(1)
         self.preview_pool = QThreadPool()
         self.preview_pool.setMaxThreadCount(1)
-        if sys.platform == "win32":
-            # Keep CPU-bound background Qt workers below the audio callback and UI.
-            from PySide6.QtCore import QThread
-            for pool in (self.preview_pool, self.analysis_pool):
-                pool.setThreadPriority(QThread.LowPriority)
         self.preview_task: Job | None = None
         self.preview_audio = {}
         self.full_preview_timer = QTimer(self, singleShot=True, interval=SPECULATIVE_DELAY_MS,
@@ -3263,6 +3279,12 @@ class Window(QMainWindow):
         self.click_job: Job | None = None
         self.lead_pool = QThreadPool()
         self.lead_pool.setMaxThreadCount(1)
+        from PySide6.QtCore import QThread
+        for pool in (self.analysis_pool, self.playback_cache_pool, self.sep_pool,
+                     self.mix_pool, self.lead_pool):
+            pool.setThreadPriority(QThread.LowPriority)
+        if sys.platform == "win32":
+            self.preview_pool.setThreadPriority(QThread.LowPriority)
         self.lead_job: Job | None = None
         self.lead_estimate: tuple[np.ndarray, np.ndarray] | None = None
         self.lead_preview: PreviewState | None = None
@@ -4144,10 +4166,7 @@ class Window(QMainWindow):
         if icon != self.play_b.property("playState"):  # this runs on every playback tick
             self.play_b.setProperty("playState", icon)
             self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance()), self.play_b.iconSize().width()))
-        cursor = round(w.overview.x_of(t) * w.overview.devicePixelRatioF())
-        if cursor != getattr(w.overview, "last_pixel", None):
-            w.overview.last_pixel = cursor
-            w.overview.update()
+        w.overview.follow_cursor(t)
 
     def _jump_pause(self, d: int):
         """Previous (-1) or next (+1) pause from the current one, or from the play position."""
@@ -5393,10 +5412,11 @@ class Window(QMainWindow):
         self.bpm_spin.setToolTip(_("Открываю трек…"))
         self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
         upcoming, self.preloaded = self.preloaded, None
-        self.analysis_job = Job(analyze_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
+        self.analysis_job = Job(_open_song_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
         self.analysis_job.signals.decoded.connect(self._decoded)
         self.analysis_job.signals.artwork.connect(self._set_artwork)
-        self.analysis_job.signals.done.connect(self._analyzed)
+        self.analysis_job.signals.rhythm_ready.connect(self._analyzed)
+        self.analysis_job.signals.done.connect(self._tonal_ready)
         self.analysis_pool.start(self.analysis_job)
         self._enable()
 
@@ -5431,9 +5451,18 @@ class Window(QMainWindow):
         self.length_l.setText(fmt_time(i.duration)[:-4])
 
     def _decoded(self, result):
-        t, pcm, sr = result
-        if t is self.current and not self.conserve_resources:
+        t, pcm, sr, env = result
+        if t is not self.current:
+            return
+        self.wave.set_env(env, len(pcm) / sr)
+        self.wave.show_range(0., min(len(pcm) / sr, 12.))
+        if not self.conserve_resources:
             self._start_separation(pcm, sr)
+
+    def _tonal_ready(self, result):
+        if result and result[0] is self.current:
+            self.current.tonal = result[1]
+            self._show_detector()
 
     def _analyzed(self, result):
         t, pcm, sr, env = result
@@ -5456,7 +5485,6 @@ class Window(QMainWindow):
         t.t0 = t.analysis.first_downbeat
         self.pcm, self.sr = pcm, sr
         a = t.analysis
-        self.wave.set_env(env, len(pcm) / sr)
         t.sections = list(t.proposed)
         self._show_detector()
         notes = [translate(n) for n in a.notes]
@@ -7600,7 +7628,8 @@ class Window(QMainWindow):
                 label = '<b style="color:#ff435d">● REC</b>'
         elif bar is not None:
             label = _("такт {n}", n=bar + 1)
-        self.lcd_bar.setText(label)
+        if self.lcd_bar.text() != label:
+            self.lcd_bar.setText(label)
         self.lcd_pulse.follow((beat[0], beat[1] if bar is not None or before else -1, before))
         self.pulse.follow(beat if self.click_all.isChecked() else (beat[0], -1))
         chord = w.chords.follow(t, self.semis) if self.views["chords"].isChecked() else ""

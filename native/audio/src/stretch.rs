@@ -24,6 +24,7 @@ use std::{
 const PAGE: usize = 4096;
 type Piece = (usize, usize, f32, usize, usize, usize); // input range, speed, target frames, two fades
 unsafe extern "C" {
+    fn countin_background_stretch();
     fn countin_stretch(
         data: *const f32,
         frames: i32,
@@ -53,6 +54,8 @@ struct Shared {
     length: usize,
     rate: usize,
     started: Instant,
+    background_at: AtomicUsize,
+    max_workers: usize,
     ready: AtomicUsize,
     stopped: AtomicBool,
     gate: Mutex<Progress>,
@@ -81,7 +84,9 @@ impl Shared {
         }
         g.active += 1;
         g.turn += 1;
-        self.changed.notify_all();
+        if g.active < g.workers && g.turn < g.ticket {
+            self.changed.notify_all();
+        }
         true
     }
     fn leave(&self) {
@@ -93,18 +98,36 @@ impl Shared {
             .map(|t| t.ready.load(Acquire))
             .min()
             .unwrap();
+        // A fast preview can yield a CPU slot while it has a second in hand.
+        // Count elapsed time from job creation, even before playback starts.
+        let lead = self.background_at.load(Acquire);
+        if common >= lead && self.max_workers > 2 {
+            let elapsed = self.started.elapsed().as_secs_f64() * self.rate as f64;
+            g.workers = if (common - lead) as f64 > elapsed {
+                2
+            } else {
+                self.max_workers
+            };
+        }
         self.ready.store(common, Release);
         self.changed.notify_all();
     }
-    fn channel(&self, lane: usize, i: usize, c: usize) -> f32 {
-        let index = (i % PAGE) * self.channels + c;
-        let get = |track: &Track| track.pages[i / PAGE].get().map_or(0., |x| x[index]);
+    fn stereo(&self, lane: usize, i: usize) -> Stereo {
+        let index = (i % PAGE) * self.channels;
+        let get = |track: &Track| {
+            track.pages[i / PAGE]
+                .get()
+                .map_or([0.; 2], |x| [x[index], x[index + self.channels - 1]])
+        };
         if lane < self.tracks.len() {
             return get(&self.tracks[lane]);
         }
         // Preserve the serial residual + stems summation order exactly.
         let (residual, stems) = self.tracks.split_last().unwrap();
-        stems.iter().fold(get(residual), |v, s| v + get(s))
+        stems.iter().fold(get(residual), |v, s| {
+            let x = get(s);
+            [v[0] + x[0], v[1] + x[1]]
+        })
     }
 }
 
@@ -118,25 +141,36 @@ struct Writer<'a> {
     fade_in: usize,
     fade_out: usize,
     active: bool,
+    background: bool,
 }
 impl Writer<'_> {
     fn push(&mut self, data: &[f32]) -> bool {
         let job = self.job;
         let ch = job.channels;
-        for row in data.chunks_exact(ch) {
-            if self.offset >= self.frames {
-                break;
-            }
-            let scale = if self.offset < self.fade_in {
-                self.offset as f32 / self.fade_in as f32
-            } else if self.offset >= self.frames - self.fade_out {
-                (self.frames - 1 - self.offset) as f32 / self.fade_out as f32
+        let mut rest = data;
+        while rest.len() >= ch && self.offset < self.frames {
+            let n = (PAGE - self.at % PAGE)
+                .min(rest.len() / ch)
+                .min(self.frames - self.offset);
+            let (block, tail) = rest.split_at(n * ch);
+            rest = tail;
+            if self.offset >= self.fade_in && self.offset + n <= self.frames - self.fade_out {
+                self.buffer.extend_from_slice(block);
             } else {
-                1.
-            };
-            self.buffer.extend(row.iter().map(|s| s * scale));
-            self.at += 1;
-            self.offset += 1;
+                for (i, row) in block.chunks_exact(ch).enumerate() {
+                    let offset = self.offset + i;
+                    let scale = if offset < self.fade_in {
+                        offset as f32 / self.fade_in as f32
+                    } else if offset >= self.frames - self.fade_out {
+                        (self.frames - 1 - offset) as f32 / self.fade_out as f32
+                    } else {
+                        1.
+                    };
+                    self.buffer.extend(row.iter().map(|s| s * scale));
+                }
+            }
+            self.at += n;
+            self.offset += n;
             if self.at.is_multiple_of(PAGE) || self.at == job.length {
                 let lane = &job.tracks[self.lane];
                 let page = std::mem::replace(&mut self.buffer, Vec::with_capacity(PAGE * ch));
@@ -147,6 +181,11 @@ impl Writer<'_> {
                 job.leave();
                 self.active = false;
                 if self.at < job.length {
+                    if !self.background && self.at >= job.background_at.load(Acquire) {
+                        // SAFETY: this writer runs on its own disposable worker.
+                        unsafe { countin_background_stretch() };
+                        self.background = true;
+                    }
                     self.active = job.enter();
                     if !self.active {
                         return false;
@@ -243,10 +282,7 @@ impl Reader {
         if i >= job.ready.load(Acquire) {
             return [0.; 2];
         }
-        [
-            job.channel(self.1, i, 0),
-            job.channel(self.1, i, job.channels - 1),
-        ]
+        job.stereo(self.1, i)
     }
 }
 
@@ -346,6 +382,8 @@ impl Stretch {
             channels: shape.1,
             rate: sr as usize,
             started: Instant::now(),
+            background_at: AtomicUsize::new(usize::MAX),
+            max_workers: workers,
             length,
             tracks: (0..audio.len())
                 .map(|_| Track {
@@ -397,6 +435,7 @@ impl Stretch {
                             fade_in: 0,
                             fade_out: 0,
                             active: false,
+                            background: false,
                         };
                         writer.render(&data, sr, semis, &regions)
                     });
@@ -434,6 +473,23 @@ impl Stretch {
     // remaining work fits inside the buffered playback time.
     fn prime(&self, py: Python<'_>, cursor: usize) -> PyResult<bool> {
         let job = &self.0.0;
+        // Measure production across all lanes before committing to a short lead.
+        // Slow producers retain the original buffer and end-of-song safety check.
+        let probe = cursor
+            .saturating_add((job.rate / 3).max(PAGE))
+            .min(job.length);
+        if !self.wait(py, probe)? {
+            return Ok(false);
+        }
+        let ready = self.ready()?;
+        if ready == job.length
+            || ready as f64 >= 4.0 * job.started.elapsed().as_secs_f64() * job.rate as f64
+        {
+            // Leave a full second of audio ahead before demoting producers.
+            job.background_at
+                .store(cursor.saturating_add(job.rate), Release);
+            return Ok(true);
+        }
         let target = cursor.saturating_add(job.rate * 7 / 4).min(job.length);
         if !self.wait(py, target)? {
             return Ok(false);
@@ -468,24 +524,26 @@ impl Stretch {
             return Err(PyValueError::new_err("unpublished samples"));
         }
         let data = py.detach(|| {
-            let mut dst = Array2::<f32>::zeros((end - start, job.channels));
-            let target = dst.as_slice_mut().unwrap();
-            if lane < job.tracks.len() {
-                let mut pos = start;
-                while pos < end {
-                    let stop = end.min((pos / PAGE + 1) * PAGE);
-                    let from = (pos % PAGE) * job.channels;
-                    let page = job.tracks[lane].pages[pos / PAGE].get().unwrap();
-                    target[(pos - start) * job.channels..(stop - start) * job.channels]
-                        .copy_from_slice(&page[from..from + (stop - pos) * job.channels]);
-                    pos = stop;
+            let mut dst = Vec::with_capacity((end - start) * job.channels);
+            let mut pos = start;
+            while pos < end {
+                let stop = end.min((pos / PAGE + 1) * PAGE);
+                let from = (pos % PAGE) * job.channels;
+                let range = from..from + (stop - pos) * job.channels;
+                let source =
+                    |i: usize| &job.tracks[i].pages[pos / PAGE].get().unwrap()[range.clone()];
+                let base = dst.len();
+                dst.extend_from_slice(source(lane.min(job.tracks.len() - 1)));
+                if lane == job.tracks.len() {
+                    for i in 0..job.tracks.len() - 1 {
+                        for (v, x) in dst[base..].iter_mut().zip(source(i)) {
+                            *v += *x;
+                        }
+                    }
                 }
-            } else {
-                for (j, v) in target.iter_mut().enumerate() {
-                    *v = job.channel(lane, start + j / job.channels, j % job.channels)
-                }
+                pos = stop;
             }
-            dst
+            Array2::from_shape_vec((end - start, job.channels), dst).unwrap()
         });
         Ok(data.into_pyarray(py))
     }

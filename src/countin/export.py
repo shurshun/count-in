@@ -307,35 +307,32 @@ def export_job(job: Job, t: Track, s: Settings, cached, what: dict, source=None,
     pcm, st = timeline.fade_tracks(pcm, st, info.sr, 0, t.fades)
     if s.eq:
         pcm, st = mix_eq(pcm, st, info.sr, s.eq, job.check_cancel)
-    backing = backing_mix(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm
     name = t.path.stem
     if what.get("clickwav") and name.casefold() == "click":
         name += "_backing"
-    tracks = daw.parts(pcm, st) if what["parts"] else {name: backing}
+    if what["parts"]:
+        tracks = daw.parts(pcm, st)
+    else:
+        tracks = {name: backing_mix(pcm, st, s.levels, s.pans) if st and (s.levels or s.pans) else pcm}
     # The linear mix filter distributes over all music tracks, including "other".
     if curve := s.eq.get(MIX):
         for key in tracks:
             tracks[key] = apply_curve(tracks[key], info.sr, curve, job.check_cancel)
     job.report(_("Сборка дорожек"))
-    def write_track(path, samples):
-        if s.output_rate and s.output_rate != info.sr:
-            import soxr
-            samples = soxr.resample(samples, info.sr, s.output_rate)
-        daw.write_wav(path, samples, s.output_rate or info.sr)
-
+    check = getattr(job, "check_cancel", None)
     with daw.staged_export(folder) as stage:
-        for name, x in zip(tracks, daw.place(list(tracks.values()), info.sr, g, s.speed, s.semis, clock=clock)):
-            job.report(_("{name}: запись", name=f"{name}.wav"))
-            write_track(stage / f"{name}.wav", x)
+        daw.write_parts(stage, tracks, info.sr, g, s.speed, s.semis, clock, s.output_rate, job)
         if what.get("clickwav"):
             start, end, speed = (clock.output_at(g.start), clock.length, 1.0) if clock else (g.start, t.duration, s.speed)
             n = round(max(end - start, 0) / speed * info.sr) + info.sr
             click = rd.click_track(clicks, info.sr, start, n, volume_db=s.click_bus_db, speed=speed)[:, None]
             if s.click_pan:
                 click = click * stems.balanced(1., s.click_pan, 2)
-            write_track(stage / "click.wav", click)
+            daw.write_wav(stage / "click.wav", click, info.sr, output_rate=s.output_rate, check=check)
         if what["click"]:
             daw.write_clicks(stage / "click.mid", g, clicks, s.meter, 1.0 if clock else s.speed, clock=clock)
         if what["tempo"]:
             daw.write_tempo(stage / "tempo.mid", g, s.meter, 1.0 if clock else s.speed, markers, clock=clock)
+        if check:
+            check()
     return t, folder, full, 0

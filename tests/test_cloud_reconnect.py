@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import io
 import json
@@ -14,6 +15,25 @@ import soundfile as sf
 
 from countin.core import cloud, stemcache
 from countin.i18n import _
+
+
+def test_model_revision_keeps_source_and_isolates_local_and_shared_cache(tmp_path, monkeypatch):
+    from countin.core import assets
+
+    song = tmp_path / "song"
+    song.write_bytes(b"song")
+    song_id, old = stemcache.source_keys(song, lambda: None)
+    assert assets.SEPARATOR_REVISION == assets.LEGACY_SEPARATOR
+    for n in cloud.OVERLAPS:
+        legacy = hashlib.sha256(f"BS-Roformer-SW/{n}song".encode()).hexdigest()[:32]
+        assert stemcache.key(song, n) == old[n] == legacy
+    monkeypatch.setattr(assets, "SEPARATOR_REVISION", "next")
+    same_id, new = stemcache.source_keys(song, lambda: None)
+    assert same_id == song_id
+    for n in old:
+        assert new[n] == stemcache.key(song, n) != old[n]
+    assert cloud.audio_identity(old[2], b"pcm") != cloud.audio_identity(new[2], b"pcm")
+    assert cloud.shared_request("test", "proof", new[2], 2)["model_revision"] == "next"
 
 
 def response(body, content_type, size=None):
@@ -296,3 +316,71 @@ def test_cloud_retry_can_be_cancelled_and_does_not_retry_quota(monkeypatch, code
         cloud.separate(np.zeros((64, 2)), 8000, "1" * 32, report, lambda: cancelled)
     assert opens == 1
     assert cancelled == (code == 503)
+
+
+def test_shared_identity_reuses_only_the_same_pcm():
+    pcm = np.random.default_rng(174).uniform(-2, 2, (8000, 2)).astype("f")
+    source = "e" * 32
+    flac, gain, identifier, verifier = cloud._prepare_audio(source, pcm, 44100)
+    assert flac and gain < 1
+    assert cloud._prepare_audio(source, pcm.copy(), 44100) == (None, gain, identifier, verifier)
+    assert cloud._prepare_audio(source, pcm, 48000)[2] != identifier
+    pcm[0] *= -1
+    assert cloud._prepare_audio(source, pcm, 44100)[2] != identifier
+
+
+def test_pending_shared_job_is_cancellable(monkeypatch):
+    stop = threading.Event()
+    def lookup(*args):
+        stop.set()
+        return {"hit": False, "pending": True}
+
+    monkeypatch.setattr(cloud, "_call", lookup)
+    with pytest.raises(cloud.Cancelled):
+        cloud._shared_download("other", "secret", "e"*64, 4, 48000, (100, 2),
+                               lambda *_: None, stop.is_set, {})
+
+
+def test_simultaneous_upload_waits_and_downloads_without_restarting(tmp_path, monkeypatch):
+    import hashlib
+
+    song = tmp_path / "shared.wav"
+    pcm = np.linspace(-1.8, 1.8, 4096, dtype="f").reshape(-1, 2)
+    sf.write(song, pcm, 44100, subtype="FLOAT")
+    source = stemcache.key(song, 2)
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "cache")
+    requests, files = Counter(), {}
+
+    def transport(req, timeout):
+        path = req.selector
+        requests[path] += 1
+        if path == "/v1/shared":
+            if requests[path] < 3:
+                result = dict(hit=False)
+            elif requests[path] == 3:
+                result = dict(hit=False, pending=True)
+            else:
+                result = dict(hit=True, quality=4,
+                              parts={n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
+        elif path == "/v1/jobs":
+            result = dict(id="job", status="uploading", upload="/v1/jobs/job/input")
+        elif path.endswith("/input"):
+            encoded = b"".join(req.data)
+            assert req.get_header("X-countin-sha256") == hashlib.sha256(encoded).hexdigest()
+            files.update(dict.fromkeys(["guitar", "vocals", "bass", "piano", "drums"], encoded))
+            result = dict(ok=True)
+        elif path.endswith("/start"):
+            assert json.loads(req.data)["shared_id"] == cloud.audio_identity(source, files["bass"])[0]
+            result = dict(status="shared_wait")
+        else:
+            return response(files[path.split("/")[-1]], "audio/flac")
+        return response(json.dumps(result).encode(), "application/json")
+
+    monkeypatch.setattr(cloud, "_open", transport)
+    monkeypatch.setattr(cloud, "POLL_S", 0)
+    cache = {}
+    stems, quality = cloud.separate_song(song, source, source, pcm, 44100, 4,
+                                         lambda *_: None, lambda: False, cache, token="test")
+    assert requests["/v1/jobs"] == requests["/v1/jobs/job/start"] == requests["/v1/jobs/job/input"] == 1
+    assert requests["/v1/shared"] == 4 and quality == 4 and not cache
+    np.testing.assert_allclose(stems["guitar"], pcm, atol=6e-5)
