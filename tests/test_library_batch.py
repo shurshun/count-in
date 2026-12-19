@@ -1,5 +1,6 @@
 """Pause editing and offline library preparation, with isolated Qt settings and cache."""
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,7 +11,7 @@ from PySide6.QtTest import QTest
 from countin import gui, library, separation
 from countin.core import songs, stemcache
 from countin.jobs import Cancelled, Job
-from test_tap_and_selection import qt_app, wave_window
+from test_tap_and_selection import mixer_theme, qt_app, wave_window
 
 
 def wait_worker():
@@ -336,8 +337,9 @@ def test_album_art_while_creating_menus(qt_app, tmp_path, monkeypatch):
     assert gui._album_art(track, lambda: None) is None
 
 
-def test_library_remove_checks_and_resize(wave_window, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+def test_library_selection_menu_and_resize(wave_window, tmp_path, monkeypatch, mixer_theme):
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton
 
     w = wave_window
     monkeypatch.setattr(songs, "imports_dir", lambda: tmp_path)
@@ -358,28 +360,78 @@ def test_library_remove_checks_and_resize(wave_window, tmp_path, monkeypatch):
         assert d.grid.count() == count
 
     scanned(3)
+    assert not d.paths()
+    d.search.setText("b")
+    assert d.grid.count() == 1 and not d.paths() and not d.load.isEnabled()
+    d.search.clear()
+    assert d.grid.count() == 3 and not d.paths()
     d.cover_size.setValue(150)
     assert QSettings().value("library/coverSize", type=int) == 150
     assert d.grid.gridSize().width() == 243
 
+    def center(row):
+        return d.grid.visualItemRect(d.grid.item(row)).center()
+
+    def click(row, modifiers=Qt.NoModifier):
+        QTest.mouseClick(d.grid.viewport(), Qt.LeftButton, modifiers, center(row))
+
+    def context(row):
+        viewport = d.grid.viewport()
+        pos = center(row)
+        QTest.mouseClick(viewport, Qt.RightButton, pos=pos)
+        if not QApplication.activePopupWidget():
+            QApplication.sendEvent(viewport, QContextMenuEvent(QContextMenuEvent.Mouse, pos, viewport.mapToGlobal(pos)))
+        menu = QApplication.activePopupWidget()
+        assert isinstance(menu, QMenu)
+        assert menu.actions()[0].text() == gui._("Убрать из библиотеки")
+        return menu
+
+    assert not any(b.text() == gui._("Убрать из библиотеки") for b in d.findChildren(QPushButton))
+    QApplication.processEvents()
+
     def toggle(row):
         rect = d.grid.visualItemRect(d.grid.item(row))
-        QTest.mouseClick(d.grid.viewport(), Qt.LeftButton, pos=d.grid.check_rect(rect).center())
+        point = d.grid.check_rect(rect).center()
+        assert rect.right() - point.x() < 25 and point.y() - rect.top() < 25
+        before = d.paths()
+        QTest.mouseMove(d.grid.viewport(), point)
+        assert d.paths() == before
+        assert d.grid.itemAt(point) is d.grid.item(row)
+        QTest.mouseClick(d.grid.viewport(), Qt.LeftButton, pos=point)
 
-    d.grid.clearSelection()
     toggle(0)
+    assert d.paths() == [d.grid.item(0).data(Qt.UserRole)]
     toggle(1)
+    assert d.paths() == [d.grid.item(i).data(Qt.UserRole) for i in (0, 1)]
+    toggle(1)
+    assert d.paths() == [d.grid.item(0).data(Qt.UserRole)]
+    toggle(0)
+    assert not d.paths()
+    click(0)
+    click(1)
+    assert d.paths() == [d.grid.item(1).data(Qt.UserRole)]
+    click(2, Qt.ShiftModifier)
     assert len(d.paths()) == 2
-    toggle(0)
-    assert len(d.paths()) == 1
-    toggle(0)
+    QTest.keyClick(d.grid, Qt.Key_A, Qt.ControlModifier)
+    assert len(d.paths()) == 3
+    click(0)
+    click(2, Qt.ControlModifier)
+    assert len(d.paths()) == 2
+    menu = context(1)
+    assert d.paths() == [d.grid.item(1).data(Qt.UserRole)]
+    menu.close()
+    click(0, Qt.ControlModifier)
     removed = set(d.paths())
+    assert len(removed) == 2
     for answer in (QMessageBox.Cancel, QMessageBox.Yes):
         monkeypatch.setattr(QMessageBox, "question", lambda *args: answer)
-        QTest.mouseClick(d.remove, Qt.LeftButton)
+        menu = context(1)
+        assert set(d.paths()) == removed
+        QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(menu.actions()[0]).center())
         if answer == QMessageBox.Cancel:
             assert set(d.paths()) == removed and d.grid.count() == 3
     scanned(1)
+    assert not d.paths()
     assert not removed.intersection(QSettings().value("recent/files", []))
     assert all(p.is_file() for p in [*files, duplicate])
     d.close()
@@ -388,4 +440,10 @@ def test_library_remove_checks_and_resize(wave_window, tmp_path, monkeypatch):
     d.show()
     scanned(2)
     assert d.cover_size.value() == 150
-    d.close()
+    opened = []
+    monkeypatch.setattr(w, "open_files", opened.append)
+    song = d.grid.item(1).data(Qt.UserRole)
+    click(1)
+    QTest.mouseDClick(d.grid.viewport(), Qt.LeftButton, pos=center(1))
+    QTest.mouseRelease(d.grid.viewport(), Qt.LeftButton, pos=center(1))
+    assert opened == [[Path(song)]] and not d.isVisible()

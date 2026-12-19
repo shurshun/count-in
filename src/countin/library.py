@@ -5,11 +5,13 @@ import re
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal, QTimer
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter
+from PySide6.QtCore import (
+    Qt, QPointF, QRect, QSize, QSettings, QSignalBlocker, QThreadPool, QUrl, QObject, Signal, QTimer, QItemSelectionModel,
+)
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSlider, QStyle, QStyleOptionButton,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSlider, QStyle,
     QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
@@ -185,12 +187,28 @@ class SongCard(QStyledItemDelegate):
         ink = QColor("#edf3fa" if dark else "#192637")
         accent = QColor("#54acff" if dark else "#0769cf")
         fill = QColor("#222a34" if dark else "#ffffff")
-        if selected or option.state & QStyle.State_MouseOver:
+        library = isinstance(self.parent(), LibraryGrid)
+        hovered = option.state & QStyle.State_MouseOver
+        if selected or (hovered and not library):
             fill = QColor(accent)
             fill.setAlpha(52 if selected else 24)
         painter.setBrush(fill)
         painter.setPen(accent if selected else Qt.NoPen)
         painter.drawRoundedRect(box, 11, 11)
+        if library and (selected or hovered):
+            # Draw a single round indicator on every platform, independent of the native checkbox style.
+            center = QPointF(self.parent().check_rect(option.rect).center())
+            if selected:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(accent)
+                painter.drawEllipse(center, 10, 10)
+                tick = QColor("#09283e" if dark else "#ffffff")
+                painter.setPen(QPen(tick, 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.drawPolyline([center + QPointF(-4.5, 0), center + QPointF(-1, 3.5), center + QPointF(5, -3.5)])
+            else:
+                painter.setPen(QPen(accent, 1.5))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(center, 9.25, 9.25)
         size = box.height()-79
         art = QRect(box.center().x()-size//2, box.top()+9, size, size)
         icon = index.data(Qt.DecorationRole)
@@ -205,11 +223,6 @@ class SongCard(QStyledItemDelegate):
             painter.setFont(font)
             painter.setPen(accent)
             painter.drawText(art, Qt.AlignCenter, "♫")
-        if isinstance(self.parent(), LibraryGrid):
-            check = QStyleOptionButton()
-            check.rect = self.parent().check_rect(option.rect)
-            check.state = QStyle.State_Enabled | (QStyle.State_On if selected else QStyle.State_Off)
-            self.parent().style().drawControl(QStyle.CE_CheckBox, check, painter, self.parent())
         caption = index.data(Qt.UserRole + 1)
         if caption:
             state = index.data(Qt.UserRole + 2)
@@ -368,27 +381,29 @@ class LibraryIndex(QObject):
 
 
 class LibraryGrid(QListWidget):
-    """The checkbox toggles just one card. The rest keeps normal keyboard and range selection."""
+    """Clicking the indicator toggles the same selection as Cmd/Ctrl-click."""
+
     @staticmethod
     def check_rect(rect):
-        return QRect(rect.left()+10, rect.top()+11, 24, 24)
+        return QRect(rect.right()-36, rect.top()+9, 28, 28)
 
-    def mousePressEvent(self, event):
+    def check_at(self, event):
         pos = event.position().toPoint()
         item = self.itemAt(pos)
         if item and event.button() == Qt.LeftButton and self.check_rect(self.visualItemRect(item)).contains(pos):
-            item.setSelected(not item.isSelected())
-            event.accept()
-            return
-        super().mousePressEvent(event)
+            return item
+
+    def mousePressEvent(self, event):
+        item = self.check_at(event)
+        if item is None:
+            return super().mousePressEvent(event)
+        item.setSelected(not item.isSelected())
+        event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        pos = event.position().toPoint()
-        item = self.itemAt(pos)
-        if item and self.check_rect(self.visualItemRect(item)).contains(pos):
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
+        if self.check_at(event) is None:
+            return super().mouseDoubleClickEvent(event)
+        event.accept()
 
 
 def card_grid(kind=QListWidget):
@@ -525,8 +540,8 @@ class LibraryDialog(QDialog):
         self.cover_size.setValue(QSettings().value("library/coverSize", 106, type=int))
         self.cover_size.valueChanged.connect(self.resize_cards)
         self.resize_cards(self.cover_size.value())
-        self.remove = QPushButton(_("Убрать из библиотеки"), clicked=self.remove_selected)
-        self.remove.setToolTip(_("Файлы, дубли и настройки песен останутся на диске."))
+        self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self.card_menu)
         self.grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.pages = QStackedWidget()
@@ -539,7 +554,7 @@ class LibraryDialog(QDialog):
         self.details.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.details.setFixedHeight(44)
         self.count = QLabel(objectName="secondary")
-        studio.row(layout, self.details, self.count, self.remove, QLabel(_("Обложки")), self.cover_size).setStretch(0, 1)
+        studio.row(layout, self.details, self.count, QLabel(_("Обложки")), self.cover_size).setStretch(0, 1)
         self.prepare = QPushButton(_("Разделить все локально"), clicked=lambda: self._batch_click("local"))
         self.prepare.setMinimumWidth(self.prepare.sizeHint().width())
         self.inspect_cache = QPushButton(_("Проверить дорожки"), clicked=lambda: self._batch_click("check"))
@@ -576,7 +591,7 @@ class LibraryDialog(QDialog):
         self.sort.currentIndexChanged.connect(self.refresh)
         self.modes.idClicked.connect(self.refresh)
         self.grid.itemSelectionChanged.connect(self.describe)
-        self.grid.itemDoubleClicked.connect(lambda *_: self.choose(False))
+        self.grid.itemDoubleClicked.connect(self.open_card)
         area = self.screen().availableGeometry()
         self.resize(min(880, area.width()-40), min(620, area.height()-70))
         self.describe()
@@ -598,8 +613,25 @@ class LibraryDialog(QDialog):
         if self.sender() is self.cover_size:
             QSettings().setValue("library/coverSize", size)
 
-    def remove_selected(self):
+    def open_card(self, item):
+        path = item.data(Qt.UserRole)
+        studio.open_queue(self.owner, self, [path], path)
+
+    def card_menu(self, pos):
+        item = self.grid.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.grid.setCurrentItem(item, QItemSelectionModel.ClearAndSelect)
         paths = self.paths()
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        remove = menu.addAction(_("Убрать из библиотеки"))
+        remove.setEnabled(not self.owner.library_index.batch)
+        remove.triggered.connect(lambda: self.remove_selected(paths))
+        menu.popup(self.grid.viewport().mapToGlobal(pos))
+
+    def remove_selected(self, paths):
         if not paths or self.owner.library_index.batch:
             return
         message = _("Убрать выбранные песни из библиотеки и недавних? Выбрано: {n}.", n=len(paths))
@@ -645,7 +677,6 @@ class LibraryDialog(QDialog):
                                 any(not meta.get("missing") for meta in self.files.values()))
         self.inspect_cache.setEnabled(not job and self.prepare.isEnabled())
         self.download.setEnabled(self.inspect_cache.isEnabled())
-        self.remove.setEnabled(not job and bool(self.paths()))
         self.batch_label.setText(index.batch_status)
         self.batch_label.setToolTip(index.batch_status)
 
@@ -686,9 +717,8 @@ class LibraryDialog(QDialog):
         for b in (self.star, self.study, self.done_b, self.create, self.load):
             b.setEnabled(bool(selected))
         self.folder.setEnabled(bool(selected) or self.modes.checkedId() == 5)
-        self.remove.setEnabled(bool(selected) and not self.owner.library_index.batch)
         self.count.setText(_("Выбрано: {n} из {total}", n=len(selected), total=self.grid.count())
-                           if selected else _("Песен: {n}", n=self.grid.count()))
+                           if len(selected) > 1 else _("Песен: {n}", n=self.grid.count()))
         data = self.data(selected[0]) if selected else {}
         self.resume.setEnabled(len(selected) == 1 and "position" in data)
         if not selected:
@@ -768,8 +798,6 @@ class LibraryDialog(QDialog):
                 for p in paths:
                     item = add_card(self.grid, p, entries[p], self.icons)
                     item.setSelected(p in selected)
-            if len(entries) == 1 and not self.grid.selectedItems():
-                self.grid.setCurrentRow(0)
         self.pages.setCurrentWidget(self.grid if entries else self.empty)
         self.empty.setText(_("Нет подходящих песен") if needle or group != 5 else _("Скачанных песен пока нет."))
         self.count.setText(_("Песен: {n}", n=len(entries)))
