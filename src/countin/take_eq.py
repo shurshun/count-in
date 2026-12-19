@@ -214,6 +214,11 @@ class GuitarEQ(QFrame):
         studio.row(col, self.before, self.after, self.amount, self.level).setStretch(2, 1)
         col.addWidget(self.note)
         col.addWidget(self.hint)
+        self.listen_eq = QPushButton(_("Слушать EQ через Count-In"))
+        self.listen_eq.setToolTip(self.monitor.toolTip())
+        self.listen_eq.clicked.connect(self.monitor.click)
+        self.listen_eq.hide()
+        col.addWidget(self.listen_eq)
         self.amount.valueChanged.connect(self.changed)
         self.amount.sliderReleased.connect(self.persist)
         self.match_level.toggled.connect(self.changed)
@@ -253,7 +258,7 @@ class GuitarEQ(QFrame):
         gain = state.get("gain")
         self.gain = gain if type(gain) in (int,float) and -9 <= gain <= 6 else 0.
         self.match_level.blockSignals(True)
-        self.match_level.setChecked(state.get("normalize") is True)
+        self.match_level.setChecked(state.get("normalize", True) is True)
         self.match_level.blockSignals(False)
         self.levels = state.get("levels")
         if not (isinstance(self.levels, list) and len(self.levels)==len(eqmatch.CENTERS)
@@ -320,6 +325,8 @@ class GuitarEQ(QFrame):
 
     def monitor_changed(self, on):
         self.direct.setChecked(not on)
+        if self.levels is not None and self.job is None:
+            self.set_note(_("Сравните «До EQ» и «После EQ».") if on else "")
         self.update_audio()
 
     def curve(self, key):
@@ -395,6 +402,9 @@ class GuitarEQ(QFrame):
         self.bank = dict(side="B", A=deepcopy(self.bank[self.bank["side"]]),
                          B=dict(on=True, bands=bands or equalizer.flat("guitar")))
         self.set_note(_("Сравните «До EQ» и «После EQ».") if bands else _("Звук уже близок к оригиналу."))
+        if self.direct_wet:
+            self.set_note(_("EQ готов. Сначала отключите прямой мониторинг на устройстве, чтобы не слышать гитару дважды."))
+            self.listen_eq.show()
         self.changed()
 
     @Slot(str)
