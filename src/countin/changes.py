@@ -13,8 +13,8 @@ RELEASES = [
          "**Dev.** Разнесение гитар на вкладке «Запись» и исправления переключения режимов из 0.12.15."),
     ]),
     ("0.12.15", "2026-12-19", [
-        ("**Record.** Choose Wet and With mix, then click Spread next to Audio. The original guitar moves 70% left and your take 70% right. Swap sides or turn Spread off to restore your manual pans.",
-         "**Запись.** Выбери Wet и «С миксом», затем нажми «Разнести» рядом со «Звуком». Оригинал сместится на 70% влево, твоя гитара на 70% вправо. Кнопка ⇄ меняет стороны. Повторное нажатие «Разнести» возвращает ручную панораму."),
+        ("**Record.** With stereo output and separated stems, select a saved Wet take and With mix. In B · Mix, enable both guitars, clear all solos and click Spread next to Audio. The original guitar moves 70% left and your take 70% right. Swap sides or turn Spread off to restore your manual pans.",
+         "**Запись.** Выбери стереовыход, песню с разделёнными дорожками, записанный Wet и «С миксом». В режиме B · Микс включи обе гитары, отключи соло на всех дорожках и нажми «Разнести» рядом со «Звуком». Оригинал сместится на 70% влево, твоя гитара на 70% вправо. Кнопка ⇄ меняет стороны. Повторное нажатие «Разнести» возвращает ручную панораму."),
         ("**Mode switching.** Fixed a case where selecting Record, Reamp, Play or Mixer could change the highlighted button but leave the previous panel on screen.",
          "**Переключение режимов.** Исправили ошибку, при которой кнопка выбранного режима подсвечивалась, а на экране оставалась предыдущая панель."),
     ]),
