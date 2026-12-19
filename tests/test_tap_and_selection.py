@@ -3351,6 +3351,12 @@ def test_studio_record_and_reamp_buttons(wave_window, tmp_path, monkeypatch, di,
     _press(record)
     wait_preparation()
     assert panel.capturing()
+    _press(w.mode_buttons.group.button(2))
+    assert w.mode_buttons.value() == w._take_mode == "record" and panel.capturing()
+    _press(w.mode_buttons.group.button(0))
+    assert w.mix_shortcut.isChecked() and w.play_console.isVisible() and panel.capturing()
+    _press(w.mode_buttons.group.button(1))
+    assert panel.isVisible() and panel.capturing() and not w.mix_shortcut.isChecked()
     signal = np.zeros((24000, 8), "f")
     signal[:, 0] = .2 * np.sin(np.arange(len(signal)) * .03)
     signal[:, 2:4] = [.1, -.1]
@@ -4109,3 +4115,144 @@ def test_record_reuses_play_or_joins_warmup(wave_window, tmp_path, monkeypatch, 
         panel.finish()
     assert conversions == [(1000, 48000)]*2
     assert len(stretches) == int(not reuse)
+
+
+@pytest.mark.parametrize("action", ["toggle", "mouse", "press"])
+def test_mode_selection_opens_panel_on_first_action(wave_window, tmp_path, monkeypatch, action, mixer_theme):
+    from PySide6.QtGui import QAccessible, QAccessibleActionInterface
+    from PySide6.QtTest import QSignalSpy
+    w = wave_window
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    w.current.key = "first-mode"
+    buttons = w.mode_buttons.group.buttons()
+    changes = []
+    original = w._set_mode
+
+    def track_selection(mode):
+        changes.append(mode)
+        original(mode)
+
+    monkeypatch.setattr(w, "_set_mode", track_selection)
+
+    def activate(button):
+        assert button.isEnabled() and button.isVisible()
+        if action == "mouse":
+            _press(button)
+        else:
+            interface = QAccessible.queryAccessibleInterface(button).actionInterface()
+            name = (QAccessibleActionInterface.toggleAction() if action == "toggle"
+                    else QAccessibleActionInterface.pressAction())
+            released = QSignalSpy(button.released)
+            interface.doAction(name)
+            if button.isDown():
+                assert released.wait(2000)
+        QApplication.processEvents()
+
+    def check(mode, mixer=False):
+        assert w.mode_buttons.value() == w._take_mode == mode
+        assert w.mix_shortcut.isChecked() == mixer
+        assert w.mix_shortcut.isEnabled() == (mode != "play")
+        studio = mode != "play" and not mixer
+        assert w.console.widget() is (w.studio_console if studio else w.play_console)
+        assert w.play_console.isVisible() != studio
+        if studio:
+            assert w.take_panel.isVisible()
+            assert w.take_panel.findChild(gui.QPushButton, "record").isVisible() == (mode == "record")
+
+    check("play")
+    # Space is the global transport shortcut even when a tab has focus.
+    played = []
+    monkeypatch.setattr(w, "_play", lambda: played.append(True))
+    QTest.keyClick(buttons[1], Qt.Key_Space)
+    assert played == [True]
+    check("play")
+    for index in (1, 2, 0, 2, 1, 0):
+        mode = w.mode_buttons.values[index]
+        changes.clear()
+        activate(buttons[index])
+        check(mode)
+        assert changes == [mode]
+        if index:
+            activate(w.mix_shortcut)
+            check(mode, True)
+            activate(w.mix_shortcut)
+            check(mode)
+    activate(buttons[1])
+    activate(w.mix_shortcut)
+    activate(buttons[2])
+    check("reamp")
+    activate(w.mix_shortcut)
+    _press(buttons[2])  # Clicking the selected mode also closes the mixer.
+    check("reamp")
+    activate(w.mix_shortcut)
+    activate(buttons[0])
+    check("play")
+
+
+def test_record_wet_spread_stereo_and_restore(wave_window, tmp_path, monkeypatch, mixer_theme):
+    import soundfile as sf
+    from countin import audio_devices as audio, smoke
+
+    if gui.tone.native is None:
+        pytest.skip("Native output required")
+    w = wave_window
+    w.current.key = "record-pan"
+    w.sr = 48000
+    w.pcm = np.full((45*w.sr, 2), .2, "f")
+    w.stem_cache = (0, {"guitar": w.pcm})
+    w.pans["guitar"].setValue(15)
+    w.count_enabled.setChecked(False)
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    folder = tmp_path / "takes" / w.current.key / f"{w.sr}-0-{len(w.pcm)}"
+    folder.mkdir(parents=True)
+    data = np.tile(np.array([[-.2, .06, .06]], dtype="f"), (5*w.sr, 1))
+    sf.write(folder / "take.wav", data, w.sr, subtype="FLOAT")
+    audio.Route(output="Test · Unplugged").save()
+    with smoke.test_output() as output:
+        _press(w.mode_buttons.group.button(1))
+        panel = w.take_panel
+        assert gui.QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+        mine = panel.mix_strip.controls[2]
+        mine.setValue(-20)
+        spread = _button(panel, "↔ " + gui._("Разнести"))
+        swap = _button(panel, "Поменять гитары местами")
+        assert not swap.isEnabled()
+        _press(panel.findChild(gui.QPushButton, "go"))
+        assert gui.QThreadPool.globalInstance().waitForDone(5000)
+        QApplication.processEvents()
+        stream = output.current
+
+        def read():
+            assert stream is output.current and stream.active
+            for _ in range(5):
+                samples = stream.read()
+            return samples[-1]
+
+        initial = read()
+        _press(spread)
+        assert (w.pans["guitar"].preview_pan, mine.preview_pan) == (-70, 70)
+        assert w.settings().pans["guitar"] == 15 and mine.value() == -20
+        left, right = read()
+        assert left > 1.6 * right > 0
+        _press(swap)
+        np.testing.assert_allclose(read(), [right, left], atol=1e-5)
+        _press(spread)
+        np.testing.assert_allclose(read(), initial, atol=1e-5)
+        assert w.pans["guitar"].preview_pan is mine.preview_pan is None
+        _press(spread)
+        _press(_button(panel, "DI"))
+        assert not spread.isChecked() and not spread.isEnabled()
+        _press(_button(panel, "Wet"))
+        _press(spread)
+        _press(_button(panel, "С миксом"))
+        assert not spread.isChecked() and not spread.isEnabled()
+        _press(_button(panel, "Стоп"))
+        _press(_button(panel, "Только дубль"))
+        _press(spread)
+        mine.setValue(32)
+        assert not spread.isChecked() and mine.value() == 32
+        _press(spread)
+        w._set_mode("play")
+        assert not spread.isChecked() and w.pans["guitar"].preview_pan is None
+        assert w.pans["guitar"].value() == 15 and mine.value() == 32

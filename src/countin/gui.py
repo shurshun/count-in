@@ -4514,6 +4514,17 @@ class Window(QMainWindow):
             self.play_console.layout().addWidget(self.mixer, 0, 2, 2, 1)
             self.mixer.show()
 
+    def _mode_toggled(self, index, checked):
+        # An accessibility Toggle can select a button without sending a click.
+        mode = self.mode_buttons.values[index]
+        if checked and mode != self._take_mode:
+            self._set_mode(mode)
+
+    def _mode_clicked(self, mode):
+        # Re-selecting the active tab is a shortcut back from the mixer.
+        if mode == self._take_mode and self.mix_shortcut.isChecked():
+            self.mix_shortcut.setChecked(False)
+
     def _set_mode(self, mode):
         if self.take_panel is not None and self.take_panel.capturing() and self._take_mode != mode:
             self.mode_buttons.set_value(self._take_mode)
@@ -4521,7 +4532,6 @@ class Window(QMainWindow):
                 self.status.setText(_("Сначала остановите запись или реампинг."))
                 return
             self.mix_shortcut.setChecked(True)
-            self._show_console()
             return
         if mode != "play":
             if self.job or self.pcm is None or not (self.current and self.current.analysis and self.current.key):
@@ -4546,9 +4556,11 @@ class Window(QMainWindow):
             self.take_panel.show_channel(mode != "play")
             self._dim_channels()
         self.mode_buttons.set_value(mode)
-        self.mix_shortcut.setChecked(False)
         self.mix_shortcut.setEnabled(mode != "play")
-        self._show_console()
+        if self.mix_shortcut.isChecked():
+            self.mix_shortcut.setChecked(False)
+        else:
+            self._show_console()
         self._sync_transport_loop()
 
     def _close_studio(self):
@@ -4648,7 +4660,8 @@ class Window(QMainWindow):
         self.mode_buttons = Segmented([(_("Играть"), "play"), (_("Запись"), "record"),
                                        (_("Реампинг"), "reamp")], rounded=True)
         self.mode_buttons.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.mode_buttons.changed.connect(self._set_mode)
+        self.mode_buttons.group.idToggled.connect(self._mode_toggled)
+        self.mode_buttons.changed.connect(self._mode_clicked)
         edit_tools.addWidget(self.mode_buttons)
         mode_style = """
             QPushButton { border:0; border-radius:18px; padding:6px 13px; min-height:24px;
@@ -4661,7 +4674,7 @@ class Window(QMainWindow):
                                         toolTip=_("Микшер и отсчёт"), accessibleName=_("Микшер и отсчёт"))
         self.mix_shortcut.setStyleSheet(mode_style)
         self.mix_shortcut.setEnabled(False)
-        self.mix_shortcut.clicked.connect(self._show_console)
+        self.mix_shortcut.toggled.connect(self._show_console)
         edit_tools.addWidget(self.mix_shortcut)
         self.session_status = None
         edit_tools.addStretch()
@@ -7775,6 +7788,7 @@ class Window(QMainWindow):
             dim_row(row, bool(solo or own_solo) and name not in solo)
         if self.take_panel is not None:
             dim_row(self.take_panel.mix_strip, bool(solo) and not own_solo)
+            self.take_panel.sync_spread()
 
     def _show_peaks(self, now):
         player = self.player
