@@ -3,7 +3,7 @@
 Only the middle of the network (band split to masks) runs there; it is all the compute and has no complex
 numbers. STFT, the complex multiply and iSTFT stay in torch on the CPU.
 
-- Core ML (Apple GPU) is about twice as fast per chunk as torch on MPS. The Neural Engine stays off: the graph
+- Core ML (Apple GPU) defaults to FP32, with optional FP16. Torch fallback stays FP32. The Neural Engine stays off: the graph
   does not fit it, Core ML cuts it into dozens of pieces that take minutes to compile and run 20x slower.
   The compiled model gets built from the torch weights on the first separation (about 40 s) into the data
   folder.
@@ -25,7 +25,8 @@ from typing import Callable
 
 from . import assets
 
-COREML = "separator/BS-Roformer-SW-core.mlmodelc"
+COREML = "separator/BS-Roformer-SW-core-fp32.mlmodelc"
+COREML_FAST = "separator/BS-Roformer-SW-core.mlmodelc"
 ONNX = "separator/BS-Roformer-SW-core.onnx"
 
 log = logging.getLogger(__name__)
@@ -87,18 +88,18 @@ def stft_out(model, stft_repr, mask):
     return rearrange(audio, "(n s) t -> n s t", s=2)
 
 
-def load() -> Backend | None:
+def load(precision="fp32") -> Backend | None:
     """The fastest backend this machine and build have; None leaves the separation to torch."""
     with _lock:
-        return _load()
+        return _load(precision)
 
 
 @lru_cache(maxsize=1)
-def _load() -> Backend | None:
+def _load(precision) -> Backend | None:
     want = os.environ.get("COUNTIN_ACCEL", "")
     if want == "torch":
         return None
-    for name, fn in (("coreml", _coreml), ("directml", _directml)):
+    for name, fn in (("coreml", lambda: _coreml(precision)), ("directml", _directml)):
         if want and not want.startswith(name):
             continue
         try:
@@ -112,24 +113,25 @@ def _load() -> Backend | None:
     return None
 
 
-def _coreml() -> Backend | None:
+def _coreml(precision) -> Backend | None:
     if sys.platform != "darwin":
         return None
     import coremltools as ct
 
-    path = assets.path(COREML)
+    name = COREML_FAST if precision == "fp16" else COREML
+    path = assets.path(name)
     if not path.is_dir():
-        path = assets.data_dir() / COREML
-        export_coreml(path)
+        path = assets.data_dir() / name
+        export_coreml(path, precision)
     try:
         ml = ct.models.CompiledMLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
     except Exception:
         # Builds up to 0.8.1 compiled for macOS 15, which macOS 14 cannot load
         log.warning("compiled model does not load, rebuilding it", exc_info=True)
-        path = assets.data_dir() / COREML
-        export_coreml(path)
+        path = assets.data_dir() / name
+        export_coreml(path, precision)
         ml = ct.models.CompiledMLModel(str(path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
-    return Backend("Core ML (CPU + GPU)", lambda x: ml.predict({"stft": x})["mask"])
+    return Backend(f"Core ML (CPU + GPU) {precision.upper()}", lambda x: ml.predict({"stft": x})["mask"])
 
 
 def _adapters() -> list[tuple[int, str, int, bool]]:
@@ -244,8 +246,8 @@ def export_onnx(dest: Path) -> None:
                           dynamo=True, external_data=False)
 
 
-def export_coreml(dest: Path) -> None:
-    """Traces the core, converts it to an fp16 ML program and compiles it into dest (.mlmodelc)."""
+def export_coreml(dest: Path, precision="fp32") -> None:
+    """Traces the core, converts it to an ML program and compiles it into dest (.mlmodelc)."""
     import shutil
     import tempfile
 
@@ -275,7 +277,8 @@ def export_coreml(dest: Path) -> None:
         traced = trace(core, (spec,), check_trace=False)
     ml = ct.convert(traced, inputs=[ct.TensorType(name="stft", shape=tuple(spec.shape))],
                     outputs=[ct.TensorType(name="mask")], convert_to="mlprogram",
-                    compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.macOS14,
+                    compute_precision=ct.precision.FLOAT16 if precision == "fp16" else ct.precision.FLOAT32,
+                    minimum_deployment_target=ct.target.macOS14,
                     skip_model_load=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:

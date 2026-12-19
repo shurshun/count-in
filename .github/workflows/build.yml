@@ -258,7 +258,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: actions/cache/restore@v6
         with:
-          path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
+          path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core-fp32.mlmodelc
           key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
 
       - name: Build pinned PortAudio for Core Audio
@@ -448,9 +448,10 @@ jobs:
             fi
             printf '[Windows x64](%s/Count-In-dev-%s-windows-x64.zip) · [macOS Apple Silicon](%s/Count-In-dev-%s-macos-arm64.zip)\n\n' "$base" "$DEV_VERSION" "$base" "$DEV_VERSION"
             printf '%s\n' '### Что нового' ''
-            printf '%s\n' '- Быстрее готовим стереозаписи к анализу ритма и тональности. Можно начать работу с ритмом, пока определяется тональность.'
-            printf '%s\n' '- Оптимизировали переключение скорости, воспроизведение и экспорт отдельных дорожек. Фоновые задачи оставляют больше ресурсов для звука.'
-            printf '%s\n' '- Обновили PyTorch и другие библиотеки. Сохранили полноразмерные модели и совместимость с ранее разделёнными дорожками.'
+            printf '%s\n' '- На Mac в настройках «Разделение и кэш» можно выбрать точный режим FP32 или быстрый FP16. По умолчанию включён FP32. Перезапуск не нужен.'
+            printf '%s\n' '- Для FP32 и FP16 дорожки хранятся отдельно в пределах общего лимита кэша.'
+            printf '%s\n' '- Если первая доля определена неуверенно, вторая модель перепроверяет вступление и может предложить другой вариант.'
+            printf '%s\n' '- Ускорили анализ тональности, аккордов и соло-гитары с помощью Rust.'
             printf '\n%s\n' 'Music Search и облачное разделение доступны по ключу с соответствующими правами.'
           } > release-notes.md
           gh release edit "$tag" --title "Count-In dev $DEV_VERSION" --notes-file release-notes.md --prerelease --latest=false

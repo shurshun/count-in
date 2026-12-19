@@ -1,6 +1,6 @@
 """Beat and downbeat detection with beat_this over the whole song, plus a sub-frame grid fit for the song start."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 import threading
 from functools import lru_cache
@@ -35,6 +35,7 @@ class Analysis:
     notes: list[str] = field(default_factory=list)
     manual: bool = False
     pickup_start: float | None = None  # audio entrance before the first full bar
+    reviewed: bool = False
 
     @property
     def period(self) -> float:
@@ -130,10 +131,12 @@ def detect(pcm: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray
 
     The whole song costs about two seconds for three minutes; fill zones need the bars to the end.
     """
+    return _postprocess(*_logits(_analysis_mono(pcm), sr))
+
+
+def _postprocess(beat_logits, down_logits):
     from beat_this.model.postprocessor import Postprocessor
 
-    mono = _analysis_mono(pcm)
-    beat_logits, down_logits = _logits(mono, sr)
     beats, downs = Postprocessor(type="minimal", fps=FPS)(beat_logits, down_logits)
     bl = beat_logits.cpu().numpy()
     return _refine(np.asarray(beats), bl), _refine(np.asarray(downs), down_logits.cpu().numpy()), 1 / (1 + np.exp(-bl))
@@ -307,7 +310,9 @@ def beat_period(a: "Analysis", beats_per_bar: int) -> tuple[float, str | None]:
 
 
 def analyze(pcm: np.ndarray, sr: int, detection=None) -> Analysis:
-    beats, downs, prob = detect(pcm, sr) if detection is None else detection
+    if detection is None:
+        return review_first(pcm, sr, analyze(pcm, sr, detect(pcm, sr)))
+    beats, downs, prob = detection
     if len(beats) < 4 or len(downs) == 0:
         raise RhythmError("no stable beat found")
 
@@ -418,6 +423,63 @@ def analyze(pcm: np.ndarray, sr: int, detection=None) -> Analysis:
     )
 
 
+@lru_cache(maxsize=1)
+def _review_model(path, device):
+    from beat_this.inference import Audio2Frames
+
+    return Audio2Frames(checkpoint_path=str(path), device=device, float16=False)
+
+
+def _review_detection(pcm, sr, path):
+    import torch
+
+    # Match the warmed detector's device. Serialize access to the rotary caches.
+    with _warm_lock, torch.inference_mode():
+        device = "mps" if _mps is not None else "cpu"
+        model = _review_model(path, device)
+        beat, down = (y.cpu() for y in model(_analysis_mono(pcm), sr))
+        if not torch.isfinite(beat).all() or not torch.isfinite(down).all():
+            raise ValueError("Invalid secondary beat predictions")
+        return _postprocess(beat, down)
+
+
+def review_first(pcm, sr, primary: Analysis) -> Analysis:
+    """Check an uncertain opening without replacing the song's beat and tempo maps."""
+    if primary.reviewed or primary.manual or primary.confidence >= LOW_CONFIDENCE:
+        return primary
+    try:
+        path = assets.path(assets.REVIEW)
+        if not path.is_file() or path.stat().st_size != assets.FILES[assets.REVIEW][0]:
+            return primary
+        # Include the complete opening fit and audio beyond it, even after a long intro.
+        seconds = max(60., primary.first_downbeat + (GRID_BEATS + 8) * primary.period)
+        intro = pcm[:round(seconds * sr)]
+        other = analyze(intro, sr, _review_detection(intro, sr, path))
+    except RhythmError:
+        return replace(primary, reviewed=True)
+    except Exception:
+        _log.warning("Secondary rhythm check unavailable, keeping first grid", exc_info=True)
+        return primary
+    return _compare_openings(primary, other)
+
+
+def _compare_openings(primary, other):
+    result = replace(primary, reviewed=True, notes=primary.notes.copy())
+    if other.confidence < LOW_CONFIDENCE or other.first_downbeat < 0:
+        return result
+    distance = abs(other.first_downbeat - primary.first_downbeat)
+    if distance > min(.070, primary.period / 4):
+        # A pickup or a whole extra bar can look more regular than the real entrance.
+        if primary.alt_downbeat is None:
+            result.alt_downbeat = other.first_downbeat
+            result.notes.append(f"second detector suggests another first beat at {other.first_downbeat:.3f} s")
+    elif abs(other.bpm / primary.bpm - 1) > .01 or primary.beats_per_bar != other.beats_per_bar:
+        result.notes.append("first beat agrees, check tempo and meter")
+    else:
+        result.notes.append("second detector confirms the first beat")
+    return result
+
+
 # Krumhansl-Kessler key profiles: how strongly each scale degree belongs to a major or a minor key.
 MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
@@ -425,8 +487,7 @@ NOTES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
 
 def detect_key(pcm: np.ndarray, sr: int) -> tuple[int, bool, float]:
-    """(tonic pitch class, minor, confidence 0..1) from the song's average chroma matched against the 24
-    rotated key profiles. No model: about 0.3 s for a 4-minute song."""
+    """(tonic pitch class, minor, confidence 0..1) from chroma matched against 24 rotated key profiles."""
     import soxr
 
     rate = 11025
@@ -434,6 +495,10 @@ def detect_key(pcm: np.ndarray, sr: int) -> tuple[int, bool, float]:
     n, hop = 8192, 4096
     if len(x) < n:
         return 0, False, 0.0
+    from . import tone
+
+    if hasattr(tone.native, "detect_key"):
+        return tone.native.detect_key(np.ascontiguousarray(x), MAJOR, MINOR)
     frames = np.lib.stride_tricks.sliding_window_view(x, n)[::hop]
     window = np.hanning(n).astype(np.float32)
     f = np.fft.rfftfreq(n, 1 / rate)

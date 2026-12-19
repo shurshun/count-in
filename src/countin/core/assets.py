@@ -46,6 +46,12 @@ if sys.platform == "win32":
     FILES["separator/BS-Roformer-SW-core.onnx"] = (
         712562453, "09593a8ef0027cd1f281c6a3cf6241a474249c573a665606102de35611b7bccb",
         RELEASE + "BS-Roformer-SW-core.onnx")
+# Optional second opinion. Download last so the primary detector can work offline even
+# if the second checkpoint is unavailable.
+REVIEW = "final1.ckpt"
+FILES[REVIEW] = (
+    81058141, "365b553f43750717c907f32fbc42910f3b264d616654583df6e44472c93ead80",
+    "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final1.ckpt")
 TOTAL = sum(size for size, _sha, _url in FILES.values())
 
 
@@ -122,7 +128,8 @@ def download(progress=None, cancelled=lambda: False, group=None) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         errors = []
-        for url in (RELEASE + name.split("/")[-1], fallback):
+        urls = (fallback,) if name == REVIEW else (RELEASE + name.split("/")[-1], fallback)
+        for url in urls:
             h = hashlib.sha256()
             got = 0
             try:

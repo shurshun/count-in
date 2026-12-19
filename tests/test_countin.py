@@ -319,6 +319,38 @@ def test_stems_sum_back_to_the_mix_without_shift():
         assert lag == 0, (t, lag)
 
 
+@pytest.mark.slow
+def test_mac_fp32_separator_matches_torch_cpu(monkeypatch):
+    import sys
+    if sys.platform != "darwin":
+        pytest.skip("Core ML requires macOS")
+    import torch
+    from countin.core import accel, stems
+
+    backend = accel.load()
+    if backend is None or not backend.name.startswith("Core ML"):
+        pytest.skip("Core ML unavailable")
+    model, names, chunk = stems._model()
+    audio = np.random.default_rng(42).normal(0, .08, size=(chunk, 2)).astype(np.float32)
+    with torch.no_grad():
+        ref = model.float().cpu()(torch.from_numpy(audio.T.copy())[None])[0].numpy().transpose(0, 2, 1)
+
+    def check():
+        parts = stems.separate(audio, stems.MODEL_SR)
+        result = np.stack([parts[name] for name in names])
+        assert np.linalg.norm(result - ref) < 1e-4 * np.linalg.norm(ref)
+
+    check()
+    assert stems.last[1] == backend.name
+    if stems._device() == "mps":
+        monkeypatch.setattr(accel, "load", lambda precision: None)
+        try:
+            check()
+            assert all(t.dtype == torch.float32 for t in model.parameters())
+        finally:
+            model.cpu()
+
+
 def test_chunks_cover_the_track():
     from countin.core.stems import _chunk_starts
 

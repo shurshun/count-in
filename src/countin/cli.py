@@ -66,10 +66,16 @@ def ensure_assets() -> None:
     """Downloads the model weights on first use; they live outside the app (see core/assets.py)."""
     from .core import assets
 
-    if not assets.missing():
+    todo = assets.missing()
+    if not todo or todo == [assets.REVIEW]:
         return
     print(f"downloading the models once ({assets.missing_bytes() / 1e6:.0f} MB) into {assets.data_dir()}", file=sys.stderr)
-    assets.download(lambda d, n: print(f"\r{d / 1e6:.0f}/{n / 1e6:.0f} MB", end="", file=sys.stderr))
+    try:
+        assets.download(lambda d, n: print(f"\r{d / 1e6:.0f}/{n / 1e6:.0f} MB", end="", file=sys.stderr))
+    except RuntimeError:
+        if assets.missing() != [assets.REVIEW]:
+            raise
+        print("Secondary beat model unavailable, using final0", file=sys.stderr)
     print(file=sys.stderr)
 
 

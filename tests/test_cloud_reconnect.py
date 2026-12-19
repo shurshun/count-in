@@ -17,6 +17,28 @@ from countin.core import cloud, stemcache
 from countin.i18n import _
 
 
+def test_mac_fp32_cache_keeps_the_cloud_identity_and_ignores_old_local_audio(tmp_path, monkeypatch):
+    source = tmp_path / "track.wav"
+    audio = np.full((512, 2), .125, dtype=np.float32)
+    sf.write(source, audio, 44100)
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "stems")
+    monkeypatch.setattr(stemcache, "sys", SimpleNamespace(platform="win32"))
+    source_id, previous = stemcache.source_keys(source, lambda: None)
+    assert previous[None] == previous[2] == stemcache.key(source)
+    stemcache.save(previous[None], {"drums": audio}, 44100)
+
+    monkeypatch.setattr(stemcache, "sys", SimpleNamespace(platform="darwin"))
+    current_id, keys = stemcache.source_keys(source, lambda: None)
+    assert current_id == source_id
+    for n in cloud.OVERLAPS:
+        assert keys[n] == previous[n] == stemcache.key(source, n)
+    assert keys[None] == stemcache.key(source) != previous[None]
+    assert stemcache.load(keys[None], ("drums",), len(audio)) is None
+    stemcache.save(keys[None], {"drums": -audio}, 44100)
+    np.testing.assert_array_equal(stemcache.load(keys[None], ("drums",), len(audio))["drums"], -audio)
+    np.testing.assert_array_equal(stemcache.load(previous[None], ("drums",), len(audio))["drums"], audio)
+
+
 def test_model_revision_keeps_source_and_isolates_local_and_shared_cache(tmp_path, monkeypatch):
     from countin.core import assets
 
@@ -56,7 +78,7 @@ def test_shared_stems_use_only_cache_routes_and_validate_all_five(monkeypatch, t
     source = tmp_path / "track.wav"
     pcm = np.ones((512, 2), dtype=np.float32) * .25
     sf.write(source, pcm, 44100)
-    sid = stemcache.key(source)
+    sid = stemcache.key(source, 2)
     verifier = hashlib.sha256(b"count-in:shared:v1\0" + source.read_bytes()).hexdigest()
     files = {name: cloud._flac(pcm, 44100) for name in ("bass", "drums", "piano", "vocals", "guitar")}
 
