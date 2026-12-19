@@ -79,13 +79,22 @@ def stft_in(model, audio):
 
 def stft_out(model, stft_repr, mask):
     """Applies the masks and goes back to audio: (n, 2, samples)."""
+    import numpy as np
     import torch
-    from einops import rearrange
 
-    spec = torch.view_as_complex(stft_repr[:, None].contiguous()) * torch.view_as_complex(mask.contiguous())
-    spec = rearrange(spec, "b n (f s) t -> (b n s) f t", s=2)
-    audio = torch.istft(spec, **model.stft_kwargs, window=model.stft_window_fn(), return_complex=False)
-    return rearrange(audio, "(n s) t -> n s t", s=2)
+    # Write directly into independent L/R planes. Reshaping interleaved complex
+    # tensors in torch can crash the macOS worker after Core ML prediction.
+    def planes(x):
+        z = np.ascontiguousarray(x, dtype=np.float32).view(np.complex64)[..., 0]
+        bins, frames = z.shape[-2:]
+        return z.reshape(*z.shape[:-2], bins // 2, 2, frames).swapaxes(-3, -2)
+
+    gains = planes(mask)
+    spec = np.empty(gains.shape, dtype=np.complex64)
+    np.multiply(planes(stft_repr)[:, None], gains, out=spec)
+    audio = torch.istft(torch.from_numpy(spec.reshape(-1, *spec.shape[-2:])), **model.stft_kwargs,
+                        window=model.stft_window_fn(), return_complex=False)
+    return audio.reshape(-1, 2, audio.shape[-1])
 
 
 def load(precision="fp32") -> Backend | None:
@@ -217,12 +226,9 @@ def _directml() -> Backend | None:
 
 def run(backend: Backend, model, part):
     """(1, 2, chunk) audio -> (stems, 2, chunk) through the backend's core."""
-    import numpy as np
-    import torch
-
-    spec = stft_in(model, part)
-    mask = backend.predict(spec.numpy())
-    return stft_out(model, spec, torch.from_numpy(np.asarray(mask, np.float32)))[..., : part.shape[-1]]
+    spec = stft_in(model, part).numpy()
+    mask = backend.predict(spec)
+    return stft_out(model, spec, mask)[..., : part.shape[-1]]
 
 
 def _traced_input():
