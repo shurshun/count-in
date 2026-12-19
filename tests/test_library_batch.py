@@ -99,3 +99,39 @@ def test_library_click_skips_ready_and_resumes(wave_window, tmp_path, monkeypatc
     assert index.batch is None
     assert d.batch_label.text() == gui._("В кэше: {n} · новых: {m}", n=1, m=0)
     d.reject()
+
+
+@pytest.mark.skipif(gui.sys.platform != "darwin", reason="Core ML setting")
+@pytest.mark.parametrize("dark", [False, True])
+def test_local_precision_switch(wave_window, qt_app, tmp_path, monkeypatch, dark):
+    monkeypatch.setattr(gui, "is_dark", lambda app: dark)
+    monkeypatch.setattr(stemcache, "PRECISION", "fp32")
+    monkeypatch.setattr(stemcache, "LIMIT", 8 * stemcache.GIB)
+    QSettings().setValue(gui.CACHE_LIMIT, 8)
+    QSettings().setValue(gui.LOCAL_PRECISION, "unknown")
+    song = tmp_path / "source.wav"
+    sf.write(song, np.zeros((4410, 2)), 44100)
+    _, keys = stemcache.source_keys(song, lambda: None)
+    dialog = gui.PrefsDialog(wave_window)
+    try:
+        dialog.setStyleSheet(gui.style_sheet(qt_app))
+        dialog.show()
+        page = next(b for b in dialog.menu.buttons() if b.text() == gui._("Разделение и кэш"))
+        QTest.mouseClick(page, Qt.LeftButton)
+        qt_app.processEvents()
+        field = dialog.precision
+        assert field.isVisible() and field.currentData() == "fp32"
+        QTest.keyClick(field, Qt.Key_Down)
+        assert field.currentData() == QSettings().value(gui.LOCAL_PRECISION) == "fp16"
+        assert gui.configure_stem_cache() == 8 and stemcache.PRECISION == "fp16"
+        fast = stemcache.key(song)
+        assert fast not in keys.values()
+        assert separation._local_key(song, keys, stemcache.PRECISION) == fast
+        assert stemcache.key(song, 2) == keys[2]
+        QTest.keyClick(field, Qt.Key_Up)
+        assert stemcache.key(song) == keys[None] != fast
+        assert separation._local_key(song, keys, "fp16") == fast
+    finally:
+        dialog.pool.waitForDone(5000)
+        dialog.close()
+        dialog.deleteLater()

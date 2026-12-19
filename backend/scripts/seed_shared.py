@@ -28,7 +28,7 @@ def inspect(source):
     pcm, info = io.decode(source, stereo_mix=True)
     digests, objects = {}, {}
     for name in NAMES:
-        path = stemcache.folder() / key / (name + ".flac")
+        path = stemcache.folder() / keys[None] / (name + ".flac")
         with sf.SoundFile(path) as audio:
             if not (audio.format == "FLAC" and audio.subtype == "PCM_16" and
                     audio.samplerate == info.sr and audio.channels == pcm.shape[1] and
@@ -42,7 +42,7 @@ def inspect(source):
     entry = dict(verifier=cloud.shared_verifier(source), sr=info.sr, frames=len(pcm), channels=pcm.shape[1],
                  input=hashlib.sha256(flac).hexdigest(), parts=digests,
                  higher={str(n): keys[n] for n in (4, 8)})
-    if key != stemcache.key(source):
+    if key != stemcache.key(source, 2):
         raise ValueError("Source changed during validation")
     return key, entry, objects
 
@@ -121,7 +121,7 @@ if __name__ == "__main__":
     entries, objects = {}, {}
     for line in sys.stdin:
         source = Path(line.rstrip("\n"))
-        if stemcache.key(source) in entries:
+        if stemcache.key(source, 2) in entries:
             continue
         key, entry, files = inspect(source)
         entries[key] = entry

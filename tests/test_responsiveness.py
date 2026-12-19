@@ -308,7 +308,7 @@ def test_tempo_models_and_stem_models_are_independent(tmp_path, monkeypatch):
     from countin.core import assets
 
     monkeypatch.setattr(assets, "search_dirs", lambda: [tmp_path])
-    assert assets.missing("analysis") == ["final0.ckpt"]
+    assert assets.missing("analysis") == ["final0.ckpt", "final1.ckpt"]
     assert all(name.startswith("separator/") for name in assets.missing("separator"))
     assert assets.missing_bytes("analysis") + assets.missing_bytes("separator") == assets.missing_bytes()
 

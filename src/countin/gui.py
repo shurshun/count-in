@@ -467,6 +467,9 @@ def fmt_time(t: float) -> str:
 
 
 NOTES = {
+    "second detector suggests another first beat at": "второй детектор предлагает другую первую долю на",
+    "first beat agrees, check tempo and meter": "первая доля совпала, проверьте темп и размер",
+    "second detector confirms the first beat": "второй детектор подтвердил первую долю",
     "bar length varies between downbeats": "длина такта плавает",
     "later downbeats disagree with the first one; candidate": "следующие сильные доли не сходятся с первой, кандидат",
     "no clear attack at the downbeat, using the beat grid": "на доле нет чёткой атаки, маркер стоит по сетке",
@@ -548,14 +551,18 @@ def preload_song(job, path):
         return path, revision, key, keys, audio, info
 
 
-def _song_key(track, pcm, sr):
-    tonal = an.detect_key(pcm, sr)
+def _cache_analysis(track, pcm, sr, tonal):
     if track.key:
         key = track.key + ("-stereo" if track.info.source_channels else "")
         try:
             songs.save_analysis(key, sr, len(pcm), track.analysis, tonal)
         except (OSError, TypeError, ValueError):
             log.warning("analysis cache not saved", exc_info=True)
+
+
+def _song_key(track, pcm, sr):
+    tonal = an.detect_key(pcm, sr)
+    _cache_analysis(track, pcm, sr, tonal)
     return tonal
 
 
@@ -607,12 +614,17 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, de
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
             track.analysis, track.tonal = cached
+            checked = an.review_first(pcm, sr, track.analysis)
+            if checked is not track.analysis:
+                job.check_cancel()
+                track.analysis = checked
+                _cache_analysis(track, pcm, sr, track.tonal)
         else:
             job.report(_("Анализ: {name}", name=track.path.name))
             raw = an.detect(pcm, sr)
             job.check_cancel()
             try:
-                track.analysis = an.analyze(pcm, sr, raw)
+                track.analysis = an.review_first(pcm, sr, an.analyze(pcm, sr, raw))
             except an.RhythmError:
                 track.analysis = an.Analysis(raw[0], raw[1], track.bpm, track.t0, 0, 0, 0, 0, manual=True)
             job.check_cancel()
@@ -1534,6 +1546,8 @@ class AssetsDialog(QDialog):
         mb = assets.missing_bytes(group) / 1e6
         explanation = (_("Для анализа темпа нужно скачать {mb:.0f} МБ. Модели разделения понадобятся только при локальной обработке.", mb=mb)
                        if group == "analysis" else _("Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.", mb=mb))
+        if group == "analysis" and assets.missing(group) == [assets.REVIEW]:
+            explanation = _("Вторая модель проверяет спорную первую долю. Можно скачать {mb:.0f} МБ или продолжить без неё.", mb=mb)
         text = QLabel(explanation, wordWrap=True, objectName="progWhy")
         v.addWidget(text)
         text.ensurePolished()
@@ -1622,10 +1636,16 @@ class AssetsDialog(QDialog):
 
 def ensure_assets(parent, group="analysis") -> bool:
     """True when the models are in place, after asking for them if needed."""
-    if not assets.missing(group):
+    todo = assets.missing(group)
+    if not todo:
         return True
+    # Offer the optional model only once per session. Offline users can still open songs.
+    if group == "analysis":
+        if todo == [assets.REVIEW] and getattr(parent, "_offered_review", False):
+            return True
+        parent._offered_review = True
     run_dialog(AssetsDialog(parent, group))
-    return not assets.missing(group)
+    return not set(assets.missing(group)).difference({assets.REVIEW})
 
 
 class TapDialog(QDialog):
@@ -2839,6 +2859,7 @@ def default_int(key, fallback, low, high):
 
 
 CACHE_LIMIT = "cache/stemsGiB"
+LOCAL_PRECISION = "separation/localPrecision"
 
 
 def configure_stem_cache():
@@ -2849,6 +2870,8 @@ def configure_stem_cache():
         gb = stemcache.DEFAULT_GIB
     if not 1 <= gb <= 1024:
         gb = stemcache.DEFAULT_GIB
+    requested = QSettings().value(LOCAL_PRECISION, "fp32")
+    stemcache.PRECISION = "fp16" if sys.platform == "darwin" and requested == "fp16" else "fp32"
     stemcache.LIMIT = gb * stemcache.GIB
     return gb
 
@@ -2929,10 +2952,22 @@ class PrefsDialog(CredentialDialog):
 
         # Stems of songs already separated; the size gets counted off the UI thread
         cache, g3 = card(_("Кэш дорожек"))
+        limit = configure_stem_cache()
+        if sys.platform == "darwin":
+            from .core import stemcache
+            self.precision = QComboBox(accessibleName=_("Локальное разделение"))
+            self.precision.addItem(_("Точный · FP32"), "fp32")
+            self.precision.addItem(_("Быстрый · FP16"), "fp16")
+            self.precision.setCurrentIndex(self.precision.findData(stemcache.PRECISION))
+            self.precision.currentIndexChanged.connect(self._precision_changed)
+            row(g3, _("Локальное разделение"), self.precision)
+            hint = QLabel(_("Применяется к новым заданиям на Mac. У каждого режима свои дорожки в общем лимите кэша."),
+                          objectName="field", wordWrap=True)
+            g3.addWidget(hint, g3.rowCount(), 0, 1, 3)
         self.cache_l = QLabel(_("считаю…"), objectName="field", minimumWidth=190)
         self.cache_b = QPushButton(_("Очистить"), objectName="small", clicked=self._clear_cache, enabled=False)
         row(g3, _("Занимает"), self.cache_l, self.cache_b)
-        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=configure_stem_cache(),
+        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=limit,
                                     suffix=_(" ГБ"), keyboardTracking=False, accessibleName=_("Лимит кэша"))
         self.cache_limit.valueChanged.connect(self._limit_changed)
         row(g3, _("Лимит кэша"), self.cache_limit)
@@ -3022,7 +3057,7 @@ class PrefsDialog(CredentialDialog):
         scale.currentIndexChanged.connect(lambda _i: QSettings().setValue(SCALE_KEY, scale.currentData()))
         row(g2, _("Масштаб после перезапуска"), scale)
         page(_("Система"), "threshold", performance)
-        page(_("Кэш"), "file", cache)
+        page(_("Разделение и кэш") if sys.platform == "darwin" else _("Кэш"), "file", cache)
         page(_("Обновления"), "reset", updates)
         from .core import cloud
 
@@ -3163,6 +3198,10 @@ class PrefsDialog(CredentialDialog):
         label, button = self.extra_cache[key]
         label.setText(f"{size / 1e6:.1f} MB" if size else _("пусто"))
         button.setEnabled(size > 0)
+
+    def _precision_changed(self, _index):
+        QSettings().setValue(LOCAL_PRECISION, self.precision.currentData())
+        configure_stem_cache()
 
     def _limit_changed(self, value):
         QSettings().setValue(CACHE_LIMIT, value)
@@ -9547,7 +9586,7 @@ def main() -> int:
                 from .core import worker
                 if Player.streams or w.job or w.sep_job or worker.separator().waiting:
                     QTimer.singleShot(5000, warm_idle)
-                elif not assets.missing("analysis"):
+                elif "final0.ckpt" not in assets.missing("analysis"):
                     threading.Thread(target=an.warm_beats, name="beat-warm", daemon=True).start()
             QTimer.singleShot(8000, warm_idle)
         w.check_updates()

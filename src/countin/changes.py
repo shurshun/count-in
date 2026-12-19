@@ -8,6 +8,14 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.13.dev175", "2026-12-19", [
+        ("**Local separation on Mac.** Choose Precise (FP32, the default) or Fast (FP16) in Settings → Separation and cache. The next job uses your choice. Each mode keeps its own stems within the same cache limit.",
+         "**Разделение на Mac.** В настройках открой «Разделение и кэш» и выбери точный режим FP32 или быстрый FP16. По умолчанию включён FP32. Выбор действует со следующего задания. Дорожки хранятся отдельно для каждого режима в пределах общего лимита."),
+        ("**First beat.** When the first downbeat is uncertain, a second model checks the intro and can suggest another starting point.",
+         "**Первая доля.** Если начало такта определено неуверенно, вторая модель перепроверит вступление и может предложить другую точку старта."),
+        ("**Faster analysis.** Rust now handles more of the work when finding the key, chords and lead guitar.",
+         "**Быстрее анализ песен.** Перенесли часть расчётов для определения тональности, аккордов и соло-гитары на Rust."),
+    ]),
     ("0.12.12", "2026-12-19", [
         ("**Playback.** Start on any count-in beat, switch speed sooner and try 95%. The beat grid follows fills more closely. Trim the intro and the count-in follows the first attack.",
          "**Воспроизведение.** Начинай с любой доли отсчёта, быстрее меняй скорость и попробуй 95%. Метроном точнее следует за сбивками. При обрезке вступления отсчёт подстраивается под первую атаку."),

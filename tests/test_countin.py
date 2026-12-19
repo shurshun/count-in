@@ -319,6 +319,58 @@ def test_stems_sum_back_to_the_mix_without_shift():
         assert lag == 0, (t, lag)
 
 
+def test_stereo_mask_planes_preserve_channels_phase_and_length():
+    from types import SimpleNamespace
+    import torch
+    from countin.core import accel
+
+    model = SimpleNamespace(stft_kwargs=dict(n_fft=256, hop_length=64), stft_window_fn=lambda: torch.hann_window(256))
+    x = torch.randn((1, 2, 4096), generator=torch.Generator().manual_seed(175))
+    spec = accel.stft_in(model, x).numpy()
+    # Two distinct complex gains per stem, with a non-contiguous last axis.
+    rng = np.random.default_rng(175)
+    mask = rng.normal(size=(1, 6, *spec.shape[1:-1], 4)).astype(np.float32)[..., ::2]
+    actual = accel.stft_out(model, spec, mask)
+    assert actual.shape == (6, 2, 4096)
+    for channel in range(2):
+        orig = torch.stft(x[0, channel], **model.stft_kwargs, window=model.stft_window_fn(), return_complex=True)
+        gain = torch.view_as_complex(torch.from_numpy(mask[0, :, channel::2].copy()))
+        expected = torch.istft(orig * gain, **model.stft_kwargs, window=model.stft_window_fn())
+        torch.testing.assert_close(actual[:, channel], expected, atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.slow
+def test_mac_fp32_separator_matches_torch_cpu(monkeypatch):
+    import sys
+    if sys.platform != "darwin":
+        pytest.skip("Core ML requires macOS")
+    import torch
+    from countin.core import accel, stems
+
+    backend = accel.load()
+    if backend is None or not backend.name.startswith("Core ML"):
+        pytest.skip("Core ML unavailable")
+    model, names, chunk = stems._model()
+    audio = np.random.default_rng(42).normal(0, .08, size=(chunk, 2)).astype(np.float32)
+    with torch.no_grad():
+        ref = model.float().cpu()(torch.from_numpy(audio.T.copy())[None])[0].numpy().transpose(0, 2, 1)
+
+    def check():
+        parts = stems.separate(audio, stems.MODEL_SR)
+        result = np.stack([parts[name] for name in names])
+        assert np.linalg.norm(result - ref) < 1e-4 * np.linalg.norm(ref)
+
+    check()
+    assert stems.last[1] == backend.name
+    if stems._device() == "mps":
+        monkeypatch.setattr(accel, "load", lambda precision: None)
+        try:
+            check()
+            assert all(t.dtype == torch.float32 for t in model.parameters())
+        finally:
+            model.cpu()
+
+
 def test_chunks_cover_the_track():
     from countin.core.stems import _chunk_starts
 

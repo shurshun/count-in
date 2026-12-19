@@ -99,7 +99,7 @@ jobs:
         id: coreml-cache
         uses: actions/cache@v6
         with:
-          path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core.mlmodelc
+          path: ~/Library/Application Support/Count-In/assets/separator/BS-Roformer-SW-core-fp32.mlmodelc
           key: coreml-${{ steps.image.outputs.image }}-${{ hashFiles('.ci-dependencies.lock') }}-${{ hashFiles('packaging/countin.spec', 'src/countin/core/accel.py', 'src/countin/core/stems.py', 'src/countin/core/roformer/**') }}
       - name: Core ML export (macOS)
         if: runner.os == 'macOS' && steps.coreml-cache.outputs.cache-hit != 'true'

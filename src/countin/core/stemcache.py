@@ -44,11 +44,21 @@ def folder() -> Path:
 def _stem_digest(overlap: int):
     from . import assets, stems
 
-    # Keep the original namespace for existing local, seeded and automatic cloud entries.
+    # Explicit overlap IDs are also sent to the shared cache. Keep them platform-independent.
     name = stems.MODEL
     if assets.SEPARATOR_REVISION != assets.LEGACY_SEPARATOR:
         name += "@" + assets.SEPARATOR_REVISION
     return hashlib.sha256(f"{name}/{overlap}".encode())
+
+
+PRECISION = "fp32"
+
+
+def local_key(original: str, precision=None) -> str:
+    # Quarantine legacy entries which can be local FP16 or shared cloud results.
+    if sys.platform == "darwin":
+        return hashlib.sha256(f"local-{precision or PRECISION}/{original}".encode()).hexdigest()[:32]
+    return original
 
 
 def key(song: Path, overlap: int | None = None) -> str:
@@ -60,7 +70,8 @@ def key(song: Path, overlap: int | None = None) -> str:
     with open(song, "rb") as f:
         while chunk := f.read(1 << 20):
             h.update(chunk)
-    return h.hexdigest()[:32]
+    result = h.hexdigest()[:32]
+    return local_key(result) if overlap is None else result
 
 
 def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
@@ -76,7 +87,7 @@ def source_keys(song: Path, check_cancel) -> tuple[str, dict[int | None, str]]:
             for h in stem_digests.values():
                 h.update(chunk)
     keys = {n: h.hexdigest()[:32] for n, h in stem_digests.items()}
-    return digest.hexdigest()[:32], {**keys, None: keys[stems.OVERLAP]}
+    return digest.hexdigest()[:32], {None: local_key(keys[stems.OVERLAP]), **keys}
 
 
 class DrumReader:

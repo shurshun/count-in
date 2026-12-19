@@ -412,6 +412,12 @@ EN = {
     "Песни": "Songs",
     "Интерфейс": "Interface",
     "Кэш": "Cache",
+    "Разделение и кэш": "Separation and cache",
+    "Локальное разделение": "Local separation",
+    "Точный · FP32": "Precise · FP32",
+    "Быстрый · FP16": "Fast · FP16",
+    "Применяется к новым заданиям на Mac. У каждого режима свои дорожки в общем лимите кэша.":
+        "Applies to new jobs on this Mac. Both modes store separate stems under one cache limit.",
     "Облако": "Cloud",
     "Новые песни": "New songs",
     "Эта песня": "This song",
@@ -517,6 +523,7 @@ EN = {
     "Выключить выход": "Mute output",
     "Вернуть громкость прослушивания {level}%": "Restore playback volume to {level}%",
     "Выключить звук при прослушивании. Громкость сохранённого файла не изменится.": "Mute playback. The exported file keeps its volume.",
+    'Вторая модель проверяет спорную первую долю. Можно скачать {mb:.0f} МБ или продолжить без неё.': 'A second model checks uncertain downbeats. Download {mb:.0f} MB or continue without it.',
     'Для анализа темпа нужно скачать {mb:.0f} МБ. Модели разделения понадобятся только при локальной обработке.': 'Tempo analysis requires a {mb:.0f} MB download. Separation models are only needed for local processing.',
     'Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.': 'Local separation requires a {mb:.0f} MB download.',
 

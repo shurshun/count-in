@@ -5,7 +5,7 @@ import time
 from PySide6.QtCore import QSettings
 from contextlib import nullcontext
 from pathlib import Path
-from .core import assets, io
+from .core import assets, io, stemcache, stems
 from .i18n import _
 from .jobs import Cancelled, Job
 from .session import Track
@@ -69,15 +69,21 @@ def cloud_overlap() -> int:
     return v if v in (0, *cloud.OVERLAPS) else 8
 
 
+def _local_key(path, keys, precision):
+    base = (keys or {}).get(stems.OVERLAP) or stemcache.key(path, stems.OVERLAP)
+    return stemcache.local_key(base, precision)
+
+
 def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | None = None, *,
-           stem_keys=None, info=None, cache_flac=None) -> tuple[dict[str, np.ndarray], int | None, bool]:
+           stem_keys=None, info=None, cache_flac=None, precision=None) -> tuple[dict[str, np.ndarray], int | None, bool]:
     """Stems from the separation process (core/worker.py), so the interface and the audio keep running. An
     urgent request, a preview excerpt, goes ahead of the whole-song separation. A whole song (song given) goes
     to the cloud when that is on; local fallback follows the user preference."""
     from .core import worker
 
+    precision = precision or stemcache.PRECISION
     if song is not None and cloud_on():
-        from .core import cloud, stemcache
+        from .core import cloud
 
         try:
             began = time.monotonic()
@@ -104,7 +110,7 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
             label = _("Облако недоступно, разделяю на этом компьютере")
             try:
                 with job.local_work(label) if job.stage is None else nullcontext():
-                    local_key = (stem_keys or {}).get(None) or stemcache.key(song)
+                    local_key = _local_key(song, stem_keys, precision)
                     local = stemcache.load(local_key, tuple(p[0] for p in PARTS), len(pcm), parallel=job.work is None)
             except (OSError, RuntimeError):
                 log.warning("local stem cache unreadable", exc_info=True)
@@ -120,7 +126,7 @@ def _stems(job: Job, pcm, sr, label: str, urgent: bool = False, song: Path | Non
     try:
         with job.local_work(label) if job.stage is None else nullcontext():
             st = worker.separator().separate(pcm, sr, lambda d, n: job.report(label, d, n),
-                                            only=tuple(p[0] for p in PARTS), urgent=urgent,
+                                            only=tuple(p[0] for p in PARTS), urgent=urgent, precision=precision,
                                             cancelled=job.cancelled.is_set)
         return st, None, False
     except worker.Cancelled:
@@ -134,7 +140,6 @@ def _covers(cached, i0: int, i1: int) -> bool:
 
 def prepare_library(job, paths):
     """Prepare only local stems. Never open a song in the editor or consult cloud credentials."""
-    from .core import stemcache
     from .export import source_revision
 
     names = tuple(name for name, *_ in PARTS)
@@ -153,7 +158,8 @@ def prepare_library(job, paths):
 
     def prepare(path, label):
         revision = source_revision(path)
-        key = stemcache.source_keys(path, job.check_cancel)[1][None]
+        precision = stemcache.PRECISION
+        key = _local_key(path, stemcache.source_keys(path, job.check_cancel)[1], precision)
         if key in verified:
             return False
         with job.local_work(label):
@@ -161,7 +167,7 @@ def prepare_library(job, paths):
             cached = readable(key, pcm, info.sr)
         job.check_cancel()
         if not cached:
-            parts, _, _ = _stems(job, pcm, info.sr, label)
+            parts, _, _ = _stems(job, pcm, info.sr, label, precision=precision)
             job.check_cancel()
             if source_revision(path) != revision:
                 raise RuntimeError("source changed during separation")
@@ -194,15 +200,21 @@ def prepare_library(job, paths):
 def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False):
     """Separates the whole song in the background right after it opens, or takes the stems from the disk cache
     when the song was separated before. Returns (track, (0, stems), from the cache)."""
-    from .core import stemcache
 
     names = tuple(p[0] for p in PARTS)
     job.report(_("Разделение на дорожки"))
+    precision = stemcache.PRECISION
+
+    def cache_key(overlap):
+        if overlap is None:
+            return _local_key(t.path, t.stem_keys, precision)
+        return t.stem_keys.get(overlap) or stemcache.key(t.path, overlap)
+
     requested_overlap = cloud_overlap() if cloud_on() else None
     try:
         with job.local_work(_("Чтение дорожек из кэша")):
             for quality in ((8, 4, 2) if requested_overlap == 0 else (requested_overlap,)):
-                k = t.stem_keys.get(quality) or stemcache.key(t.path, quality)
+                k = cache_key(quality)
                 st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
                 if st is not None:
                     break
@@ -219,14 +231,14 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False)
     job.signals.cache_miss.emit(t)
     flacs = {}
     st, actual_overlap, cached = _stems(job, pcm, sr, _("Разделение на дорожки"),
-                                       song=t.path, stem_keys=t.stem_keys, info=t.info, cache_flac=flacs)
+                                       song=t.path, stem_keys=t.stem_keys, info=t.info, cache_flac=flacs,
+                                       precision=precision)
     if cached:
         return t, (0, st), True
     if k is not None:
         def keep():
             try:
-                key = k if actual_overlap == requested_overlap else (
-                    t.stem_keys.get(actual_overlap) or stemcache.key(t.path, actual_overlap))
+                key = k if actual_overlap == requested_overlap else cache_key(actual_overlap)
                 with job.local_work(_("Сохранение дорожек в кэш")):
                     stemcache.save(key, st, sr, flacs=flacs if actual_overlap is not None else None,
                                    check_cancel=job.check_cancel)
