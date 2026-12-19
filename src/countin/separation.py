@@ -1,4 +1,5 @@
 import logging
+import sys
 import numpy as np
 import threading
 import time
@@ -51,7 +52,7 @@ def cloud_on() -> bool:
     """Cloud separation is switched on and a key is stored."""
     from .core import cloud
 
-    if not pref_bool(CLOUD_KEY, False):
+    if not cloud.AVAILABLE or not pref_bool(CLOUD_KEY, False):
         return False
     if threading.current_thread() is threading.main_thread():
         # While the initial read is pending, defer the choice to the separation worker.
@@ -138,23 +139,24 @@ def _covers(cached, i0: int, i1: int) -> bool:
     return bool(cached) and cached[0] <= i0 and cached[0] + len(cached[1]["guitar"]) >= i1
 
 
+def _valid_cache(key, names, pcm, sr):
+    import soundfile as sf
+    try:
+        parts = stemcache.load(key, names, len(pcm), parallel=False)
+        return parts is not None and all(
+            parts[name].shape == pcm.shape and sf.info(stemcache.folder() / key / (name + ".flac")).samplerate == sr
+            for name in names)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def prepare_library(job, paths):
     """Prepare only local stems. Never open a song in the editor or consult cloud credentials."""
     from .export import source_revision
 
     names = tuple(name for name, *_ in PARTS)
-    verified, failed = set(), []
+    verified, failed = {}, []
     created = 0
-
-    def readable(key, pcm, sr):
-        import soundfile as sf
-        try:
-            parts = stemcache.load(key, names, len(pcm), parallel=False)
-            return parts is not None and all(
-                parts[name].shape == pcm.shape and sf.info(stemcache.folder() / key / (name + ".flac")).samplerate == sr
-                for name in names)
-        except (OSError, RuntimeError, ValueError):
-            return False
 
     def prepare(path, label):
         revision = source_revision(path)
@@ -164,7 +166,7 @@ def prepare_library(job, paths):
             return False
         with job.local_work(label):
             pcm, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True)
-            cached = readable(key, pcm, info.sr)
+            cached = _valid_cache(key, names, pcm, info.sr)
         job.check_cancel()
         if not cached:
             parts, _, _ = _stems(job, pcm, info.sr, label, precision=precision)
@@ -174,9 +176,10 @@ def prepare_library(job, paths):
             with job.local_work(label):
                 stemcache.save(key, parts, info.sr, check_cancel=job.check_cancel)
                 del parts
-                if not readable(key, pcm, info.sr):
+                if not _valid_cache(key, names, pcm, info.sr):
                     raise RuntimeError("stem cache verification failed")
-        verified.add(key)
+        verified[key] = str(path)
+        job.signals.decoded.emit((str(path), "local"))
         return not cached
 
     for n, path in enumerate(paths, 1):
@@ -191,10 +194,98 @@ def prepare_library(job, paths):
             log.exception("library separation failed on item %d", n)
             failed.append(path.name)
     # Pruning a later song can evict one of the earlier ones.
-    present = sum(all((stemcache.folder() / k / (name + ".flac")).is_file() for name in names) for k in verified)
+    present = 0
+    for k, p in verified.items():
+        if all((stemcache.folder() / k / (name + ".flac")).is_file() for name in names):
+            present += 1
+        else:
+            job.signals.decoded.emit((p, "unknown"))
     log.info("library local stems: %d ready, %d created, %d failed, %d evicted",
              present, created, len(failed), len(verified) - present)
     return present, created, failed, len(verified) - present
+
+
+def _cached_qualities(requested, precision):
+    if requested is None:
+        return (None,)
+    levels = (8, 4, 2) if requested == 0 else (requested,)
+    # Fresh local FP32 and seeded 2x stems use the same model. Never substitute FP16 for cloud results.
+    if stems.OVERLAP in levels and precision == "fp32" and sys.platform == "darwin":
+        return (*levels, None)
+    return levels
+
+
+def library_cache(job, paths, download):
+    """Inspect only on request. The only network route here is the shared catalog."""
+    from .core import cloud
+    from .export import source_revision
+
+    token = cloud.key() if cloud.AVAILABLE and pref_bool(CLOUD_KEY, False) else None
+    if download and not token:
+        return _("Включите облачное разделение в настройках и укажите ключ.")
+    quality = cloud_overlap()
+    precision = stemcache.PRECISION
+    levels = _cached_qualities(quality if token else None, precision)
+    counts = dict(local=0, cloud=0, missing=0, unknown=0, pending=0, error=0)
+    names = tuple(name for name, *_ in PARTS)
+
+    def inspect(path, label):
+        rev = source_revision(path)
+        with job.local_work(label):
+            keys = stemcache.source_keys(path, job.check_cancel)[1]
+            candidates = [keys[level] if level is not None else _local_key(path, keys, precision) for level in levels]
+            root = stemcache.folder()
+            if not token and not any((root / key).is_dir() for key in candidates):
+                return "unknown" if cloud.AVAILABLE else "missing"
+            pcm, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True)
+            if source_revision(path) != rev:
+                return "error"
+            for key in candidates:
+                job.check_cancel()
+                if _valid_cache(key, names, pcm, info.sr):
+                    return "local"
+        if not token:
+            return "unknown" if cloud.AVAILABLE else "missing"
+        state, result = cloud.library_parts(token, path, keys[2], quality, pcm, info.sr,
+                                            lambda _, n, total: job.report(label, n, total),
+                                            job.cancelled.is_set, download=download)
+        job.check_cancel()
+        if source_revision(path) != rev:
+            return "error"
+        if result:
+            parts, chosen, flacs = result
+            with job.local_work(label):
+                stemcache.save(keys[chosen], parts, info.sr, flacs=flacs, check_cancel=job.check_cancel,
+                               allow_eviction=False)
+            return "local"
+        return state
+
+    for n, path in enumerate(paths, 1):
+        label = f"{n}/{len(paths)} · {path.stem}"
+        job.report(label)
+        try:
+            state = inspect(path, label)
+        except (Cancelled, cloud.Cancelled):
+            raise Cancelled
+        except BufferError:
+            return _("Кэш заполнен. Увеличьте лимит и продолжите скачивание.")
+        except (OSError, ValueError, RuntimeError, cloud.CloudError):
+            job.check_cancel()
+            state = "error"
+        counts[state] += 1
+        job.signals.decoded.emit((str(path), state))
+    if token:
+        result = _("На диске: {n} · в облаке: {m} · нет: {k}",
+                   n=counts["local"], m=counts["cloud"], k=counts["missing"])
+    elif cloud.AVAILABLE:
+        result = _("На диске: {n} · облако не подключено", n=counts["local"])
+    else:
+        result = _("На диске: {n} · нужно разделить: {m}", n=counts["local"], m=counts["missing"])
+    if counts["pending"]:
+        result += _(" · в очереди: {n}", n=counts["pending"])
+    if counts["error"]:
+        result += _(" · ошибок: {n}", n=counts["error"])
+    return result
 
 
 def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False):
@@ -213,7 +304,7 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False)
     requested_overlap = cloud_overlap() if cloud_on() else None
     try:
         with job.local_work(_("Чтение дорожек из кэша")):
-            for quality in ((8, 4, 2) if requested_overlap == 0 else (requested_overlap,)):
+            for quality in _cached_qualities(requested_overlap, precision):
                 k = cache_key(quality)
                 st = stemcache.load(k, names, len(pcm), parallel=job.work is None)
                 if st is not None:
@@ -238,7 +329,7 @@ def separate_job(job: Job, t: Track, pcm: np.ndarray, sr: int, cache_only=False)
     if k is not None:
         def keep():
             try:
-                key = k if actual_overlap == requested_overlap else cache_key(actual_overlap)
+                key = cache_key(actual_overlap)
                 with job.local_work(_("Сохранение дорожек в кэш")):
                     stemcache.save(key, st, sr, flacs=flacs if actual_overlap is not None else None,
                                    check_cancel=job.check_cancel)

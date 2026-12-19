@@ -28,6 +28,10 @@ from uuid import uuid4
 import numpy as np
 
 from . import assets
+from .. import update
+
+# A stored Dev key or an override of the update feed must never enable cloud in Stable.
+AVAILABLE = ".dev" in update.current_version()
 
 API = os.environ.get("COUNTIN_API", "https://api.count-in.app")
 
@@ -61,14 +65,16 @@ _cached_key = None
 
 def known_key():
     """Non-blocking UI snapshot. Only workers enter the system credential store."""
-    return _cached_key
+    return _cached_key if AVAILABLE else None
 
 
 def key_pending():
-    return not _key_loaded
+    return AVAILABLE and not _key_loaded
 
 
 def key() -> str | None:
+    if not AVAILABLE:
+        return None
     global _key_loaded, _cached_key
     with _key_lock:
         if not _key_loaded:
@@ -83,6 +89,8 @@ def key() -> str | None:
 
 
 def set_key(value: str | None) -> None:
+    if not AVAILABLE:
+        raise CloudError("Cloud access requires Count-In Dev")
     global _key_loaded, _cached_key
     import keyring
 
@@ -229,7 +237,9 @@ class _SocksHandler(urllib.request.HTTPSHandler):
 
 
 def _open(req: urllib.request.Request, timeout: float):
-    value = proxy_url() if req.type == "https" else ""
+    if not AVAILABLE and not (req.full_url == API + "/v1/report" and req.method == "POST"):
+        raise CloudError("Cloud access requires Count-In Dev")
+    value = proxy_url() if AVAILABLE and req.type == "https" else ""
     if not value:
         return urllib.request.urlopen(req, timeout=timeout, context=_tls())
     try:
@@ -340,8 +350,7 @@ def shared_parts(source, source_id, quality, sr, shape, report, cancelled, cache
                             sr, shape, report, cancelled, cache_flac)
 
 
-def _shared_download(token, proof_key, source_id, quality, sr, shape, report, cancelled, cache_flac):
-    import soundfile as sf
+def _shared_lookup(token, proof_key, source_id, quality, sr, shape, report, cancelled, *, wait=True):
     from ..i18n import _
 
     try:
@@ -352,6 +361,8 @@ def _shared_download(token, proof_key, source_id, quality, sr, shape, report, ca
             info = _call("POST", "/v1/shared", token, payload)
             if not info.get("pending"):
                 break
+            if not wait:
+                return info
             report(_("В очереди на облачный GPU"), 0, 0)
             _wait(POLL_S, cancelled)
     except CloudError as exc:
@@ -363,10 +374,49 @@ def _shared_download(token, proof_key, source_id, quality, sr, shape, report, ca
     chosen = info.get("quality")
     files = info.get("parts", {})
     if (chosen not in OVERLAPS or quality not in (0, chosen)
+            or not isinstance(files, dict)
             or set(files) != {"guitar", "vocals", "bass", "piano", "drums"}
             or (len(source_id) == 32 and ((info.get("frames"), info.get("channels")) != shape
                                          or info.get("sr") != sr))):
         raise CloudError("unexpected shared stem metadata")
+    return info
+
+
+def _shared_download(token, proof_key, source_id, quality, sr, shape, report, cancelled, cache_flac):
+    info = _shared_lookup(token, proof_key, source_id, quality, sr, shape, report, cancelled)
+    if info:
+        return _shared_fetch(token, proof_key, source_id, sr, shape, report, cancelled, cache_flac, info)
+
+
+def library_parts(token, source, source_id, quality, pcm, sr, report, cancelled, *, download):
+    """Probe both catalogs without uploading audio, waiting on a GPU or creating a job."""
+    verifier = shared_verifier(source, cancelled)
+    info = _shared_lookup(token, verifier, source_id, quality, sr, pcm.shape, report, cancelled, wait=False)
+    gain = 1.0
+    if not info:
+        if cancelled():
+            raise Cancelled
+        _, gain, source_id, verifier = _prepare_audio(source_id, pcm, sr)
+        info = _shared_lookup(token, verifier, source_id, quality, sr, pcm.shape, report, cancelled, wait=False)
+    elif info.get("quality") != 2:
+        gain = _upload_gain(pcm)
+    if not info:
+        return "missing", None
+    if info.get("pending"):
+        return "pending", None
+    if not download:
+        return "cloud", None
+    flacs = {}
+    found = _shared_fetch(token, verifier, source_id, sr, pcm.shape, report, cancelled, flacs, info)
+    parts, chosen = _restore_gain(found, gain, flacs)
+    return "cloud", (parts, chosen, flacs)
+
+
+def _shared_fetch(token, proof_key, source_id, sr, shape, report, cancelled, cache_flac, info):
+    import soundfile as sf
+    from ..i18n import _
+
+    chosen, files = info["quality"], info["parts"]
 
     def fetch(name):
         if cancelled():

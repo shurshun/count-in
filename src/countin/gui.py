@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, QBuffer, QIODevice, QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, QByteArray, QDataStream, QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QFontDatabase, QIcon, QImage, QImageReader, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton, QToolButton, QStyle, QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
@@ -63,7 +63,7 @@ from .core.stems import balanced
 from .core import analyze as an
 from .core import io
 from .core import render as rd
-from .core import guitar_pro, songs, tempo, timeline, tone
+from .core import cloud, guitar_pro, songs, tempo, timeline, tone
 from .core import zones as zn
 from .core import assets
 from .core.io import resource
@@ -131,7 +131,7 @@ QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:center rig
                       width:30px; border:none; background:transparent; }
 QComboBox::down-arrow { image:url("@CHEVRON@"); width:12px; height:8px; }
 QPushButton#update { background: #0a84ff; color: white; border: none; border-radius: 10px; font-weight: 700;
-                     min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; padding: 0; }
+                     min-height: 22px; padding: 2px 12px; }
 QPushButton#update:hover { background: #409cff; }
 #title { font-size: 24px; font-weight: 600; }
 #keyBig { font-size: 30px; font-weight: 600; }
@@ -520,10 +520,11 @@ def _album_art(track, check_cancel):
     if index is None:
         return None
     try:
-        buf = QBuffer()
-        buf.setData(io.cover_bytes(track.path, index, check_cancel))
-        buf.open(QIODevice.ReadOnly)
-        reader = QImageReader(buf)
+        # A Python-created QBuffer calls back into Python while image plugins hold
+        # Qt's discovery lock. Menu icon loading on the UI thread takes the locks
+        # in reverse order. QDataStream owns an entirely native read-only QBuffer.
+        stream = QDataStream(QByteArray(io.cover_bytes(track.path, index, check_cancel)))
+        reader = QImageReader(stream.device())
         size = reader.size()
         if size.isEmpty() or size.width() * size.height() > 25_000_000:
             return None
@@ -2436,7 +2437,7 @@ def system_info() -> dict[str, str]:
         _("Память"): f"{_ram_gb():.0f} GB" if _ram_gb() else "?",
         _("Язык"): i18n.language(),
         # The setting alone: reading the key would touch the Keychain and could ask for access.
-        _("Разделение"): _("в облаке") if pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
+        _("Разделение"): _("в облаке") if cloud.AVAILABLE and pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
     }
     if metrics.enabled:
         info[_("Диагностика производительности")] = metrics.report()
@@ -3459,17 +3460,21 @@ class Window(QMainWindow):
         self.music_token = None
         self.music_dialog = None
         self.music_check = None
+        self.recent_m = file.addMenu(_("Открыть недавние"))
+        file.addSeparator()
         self.save_a = file.addAction(_("Сохранить"), QKeySequence.Save, self._save)
         self.close_a = file.addAction(_("Закрыть трек"), QKeySequence.Close, self._close_track)
-        self.recent_m = file.addMenu(_("Открыть недавние"))
-        file.addAction(_("Следующая песня сет-листа") + "\tN", lambda: self._step_setlist(1))
-        file.addAction(_("Предыдущая песня сет-листа") + "\tP", lambda: self._step_setlist(-1))
         self.reveal_a = file.addAction(_("Показать сохранённый файл"), self._reveal)
+        file.addSeparator()
+        sets = file.addMenu(_("Сет-лист"))
+        sets.addAction(_("Следующая песня сет-листа") + "\tN", lambda: self._step_setlist(1))
+        sets.addAction(_("Предыдущая песня сет-листа") + "\tP", lambda: self._step_setlist(-1))
         self.match_a = file.addAction(_("Подогнать мою гитару…"), self._guitar_match)
         file.addSeparator()
-        file.addAction(_("Сохранить настройки как по умолчанию"), self._save_defaults)
-        file.addAction(_("Вернуть настройки по умолчанию"), self._reset_settings)
-        self.reset_song_a = file.addAction(_("Сбросить все настройки песни…"), self._reset_song)
+        defaults = file.addMenu(_("Настройки песни"))
+        defaults.addAction(_("Сохранить настройки как по умолчанию"), self._save_defaults)
+        defaults.addAction(_("Вернуть настройки по умолчанию"), self._reset_settings)
+        self.reset_song_a = defaults.addAction(_("Сбросить все настройки песни…"), self._reset_song)
         prefs = file.addAction(_("Настройки…"), QKeySequence.Preferences, self._prefs)
         prefs.setMenuRole(QAction.PreferencesRole)
         file.addSeparator()
@@ -3489,6 +3494,7 @@ class Window(QMainWindow):
         self.fold_action.triggered.connect(self._fold_cuts)
         self.select_end_a = edit.addAction(_("Выделить до конца песни"), QKeySequence("Shift+End"), self._select_to_end)
         self.select_end_a.setEnabled(False)
+        edit.addSeparator()
         self.import_gp_a = edit.addAction(_("Импортировать темпотрек из Guitar Pro…"), self._import_guitar_pro)
         self.import_gp_a.setEnabled(False)
         self.remove_gp_a = edit.addAction(_("Удалить импорт Guitar Pro…"), self._remove_guitar_pro)
@@ -3498,10 +3504,12 @@ class Window(QMainWindow):
         play.addAction(_("К отсчёту") + "\tHome", self._to_start)
         play.addAction(_("Предыдущая пауза") + "\t←", lambda: self._jump_pause(-1))
         play.addAction(_("Следующая пауза") + "\t→", lambda: self._jump_pause(1))
+        play.addSeparator()
         play.addAction(_("Петля") + "\tL", self._transport_loop)
-        self.trim = play.addAction(_("Обрезать тишину в начале"))
+        trim_menu = play.addMenu(_("Обрезка"))
+        self.trim = trim_menu.addAction(_("Обрезать тишину в начале"))
         self.trim.setCheckable(True)
-        self.attack_trim = play.addAction(_("Обрезать до первой атаки…"), self._trim_to_attack)
+        self.attack_trim = trim_menu.addAction(_("Обрезать до первой атаки…"), self._trim_to_attack)
         self.loop_count_a = play.addAction(_("Отсчёт перед каждым кругом"))
         self.loop_count_a.setCheckable(True)
         self.loop_count_a.toggled.connect(self._apply_loop)
@@ -3509,7 +3517,8 @@ class Window(QMainWindow):
         play.addAction(_("Играть сначала") + "\tPgUp", self._replay)
         play.addAction(_("Добавить метку части") + "\tM", self._add_marker)
         play.addAction(_("Перейти к такту…"), QKeySequence("Ctrl+G"), self._goto_bar)
-        studio.menu(self, file, play)
+        studio.menu(self, sets, play)
+        play.addSeparator()
         self.trainer_a = play.addAction(_("Тренажёр скорости"))
         self.trainer_a.setCheckable(True)
         self.trainer_a.toggled.connect(self._reset_trainer)
@@ -3545,16 +3554,17 @@ class Window(QMainWindow):
         # ApplicationSpecificRole puts it into the app menu on macOS, under Settings, as macOS apps do.
         self.update_a = help_.addAction(_("Проверить обновления…"), self._update_action)
         self.update_a.setMenuRole(QAction.ApplicationSpecificRole)
+        help_.addSeparator()
         help_.addAction(_("Справка Count-In"), QKeySequence.HelpContents, self._help)
         help_.addAction(_("Что нового"), lambda: self._whats_new(None))
         help_.addAction(_("Страница проекта"), lambda: QDesktopServices.openUrl(QUrl(site_url())))
         help_.addSeparator()
         help_.addAction(_("Сообщить о проблеме…"), lambda: run_dialog(ReportDialog(self)))
 
-        # Not in any menu: the cloud key is for people the author gave one to.
-        key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
-        key_a.setShortcutContext(Qt.ApplicationShortcut)
-        self.addAction(key_a)
+        if cloud.AVAILABLE:
+            key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
+            key_a.setShortcutContext(Qt.ApplicationShortcut)
+            self.addAction(key_a)
 
     def _header(self) -> QWidget:
         head = QWidget(objectName="header")
@@ -5077,8 +5087,7 @@ class Window(QMainWindow):
         self.version_l = QLabel(f"v{update.current_version()}")
         self.version_l.setToolTip(_("Версия приложения"))
 
-        # Round blue badge left of the version, shown only when a newer release exists.
-        self.update_b = QPushButton("↓", objectName="update", clicked=self._update_action)
+        self.update_b = QPushButton(objectName="update", clicked=self._update_action)
         self.update_b.setFocusPolicy(Qt.TabFocus)
         self.update_b.setCursor(Qt.PointingHandCursor)
         progress_row = QWidget()
@@ -5110,7 +5119,7 @@ class Window(QMainWindow):
         ver = QWidget()
         h = QHBoxLayout(ver)
         h.setContentsMargins(0, 0, 8, 0)
-        h.setSpacing(0)
+        h.setSpacing(8)
         for x in (self.update_b, self.version_l):
             x.setAttribute(Qt.WA_LayoutUsesWidgetRect)  # macOS style otherwise pads them unevenly
             h.addWidget(x)
@@ -5121,11 +5130,19 @@ class Window(QMainWindow):
     def _show_version(self):
         """The badge shows once an update is ready to install, or when it can only be downloaded by hand."""
         r = self.release
-        self.update_b.setVisible(bool(r) and (self.staged is not None or not update.can_self_update(r)))
+        self.update_b.setVisible(bool(r))
+        if not r:
+            return
         if self.staged:
-            self.update_b.setToolTip(_("Перезапустить и обновить до v{version}", version=r.version))
-        elif r:
-            self.update_b.setToolTip(_("Доступна v{version}, скачать", version=r.version))
+            label = _("Перезапустить и обновить до v{version}", version=r.version)
+        elif update.can_self_update(r) and self._update_busy:
+            label = _("Загрузка обновления…")
+        else:
+            label = _("Скачать v{version}", version=r.version)
+            self._update_menu(label)
+        self.update_b.setEnabled(not self._update_busy)
+        self.update_b.setText(label)
+        self.update_b.setToolTip(label)
 
     # --- dialogs ---
 
@@ -5179,7 +5196,8 @@ class Window(QMainWindow):
     # --- music search: shown once the server confirms the stored key allows it ---
 
     def check_music_access(self):
-        from .core import cloud
+        if not cloud.AVAILABLE:
+            return
 
         self.key_job = Job(lambda _job: cloud.key())
         self.key_job.signals.done.connect(self._key_ready)
@@ -5341,7 +5359,9 @@ class Window(QMainWindow):
         self._emit(self.updateReady, (release, result))
 
     def _update_progress(self, pct: int):
-        self._update_menu(_("Загрузка обновления… {p}%", p=pct), enabled=False)
+        label = _("Загрузка обновления… {p}%", p=pct)
+        self._update_menu(label, enabled=False)
+        self.update_b.setText(label)
 
     def _update_ready(self, response):
         release, result = response
@@ -5373,7 +5393,7 @@ class Window(QMainWindow):
             self.staged = None
             self.close()
         elif self.release and not update.can_self_update(self.release):
-            QDesktopServices.openUrl(QUrl(self.release.url))
+            QDesktopServices.openUrl(QUrl(self.release.installer or self.release.url))
         else:
             self.check_updates(manual=True)
 

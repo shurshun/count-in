@@ -32,13 +32,15 @@ Get the latest version from [Releases](https://github.com/shurshun/count-in/rele
 
 | System | File |
 |---|---|
-| Windows 10/11, x64 | `Count-In-windows-x64.zip` |
-| macOS 14+, Apple Silicon | `Count-In-macos-arm64.zip` |
+| Windows 10/11, x64 | `Count-In-windows-x64.exe` |
+| macOS 14+, Apple Silicon | `Count-In-macos-arm64.dmg` |
 
 The macOS build is signed and notarized by Apple. The Windows build is not signed yet, so Windows warns once.
 
-- **Windows.** Unzip and run `Count-In.exe`. If SmartScreen appears, click "More info" → "Run anyway".
-- **macOS.** Unzip, drag `Count-In.app` to Applications and open it.
+- **Windows.** Run the setup wizard. It adds a Start menu shortcut and installs for your account.
+- **macOS.** Open the DMG, drag Count-In to Applications, then open it from Applications.
+
+ZIP files remain available for automatic updates. **Check stems** shows which songs have local stems. Count-In Dev with cloud access can also download cached stems without using separation credits.
 
 ## How to use
 
@@ -222,13 +224,15 @@ Count-In находит темп и первую сильную долю пес�
 
 | Система | Файл |
 |---|---|
-| Windows 10/11, x64 | `Count-In-windows-x64.zip` |
-| macOS 14+, Apple Silicon | `Count-In-macos-arm64.zip` |
+| Windows 10/11, x64 | `Count-In-windows-x64.exe` |
+| macOS 14+, Apple Silicon | `Count-In-macos-arm64.dmg` |
 
 Сборка для macOS подписана и заверена Apple. Сборка для Windows пока не подписана, поэтому Windows один раз предупредит.
 
-- **Windows.** Распакуйте архив и запустите `Count-In.exe`. Если появится SmartScreen, нажмите «Подробнее» → «Выполнить в любом случае».
-- **macOS.** Распакуйте архив, перетащите `Count-In.app` в «Программы» и откройте.
+- **Windows.** Запустите мастер установки. Он добавит ярлык в меню «Пуск» и установит программу для вашей учётной записи.
+- **macOS.** Откройте DMG, перетащите Count-In в «Программы» и запустите оттуда.
+
+ZIP остаются для автообновлений. В библиотеке нажмите **Проверить дорожки**, чтобы увидеть готовые песни на диске. В Dev с подключённым облаком можно скачать готовые дорожки без расхода лимита.
 
 ### Как пользоваться
 

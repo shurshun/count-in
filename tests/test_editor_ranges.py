@@ -31,7 +31,11 @@ def test_tempo_editor_preview_and_cancel(wave_window, qt_app):
     _press(_button(popup, "×2"))
     assert bpm.value() == 220
     _press(_button(popup, "3/4"))
-    QTest.qWait(120)
+    # The preview is debounced. Let Qt deliver its timer even on a busy CI runner.
+    for _ in range(100):
+        if grid.marks != old_marks and len(grid.marks) > 3 and grid.marks[3][1]:
+            break
+        QTest.qWait(10)
     assert grid.marks != old_marks and grid.marks[3][1]
     assert t.sections == before
     _press(_button(popup, "Вся песня"))
@@ -204,3 +208,47 @@ def test_faded_stems_export(tmp_path):
         np.testing.assert_allclose(data[sr], st[k][sr])
     assert abs(music[0]).max() < .00001
     assert st["guitar"][0, 0] == pytest.approx(.04)
+
+
+def test_desktop_timings(request, tmp_path, monkeypatch):
+    """A fixed workload shared by PR and release builds. Never read a user's library."""
+    filename = request.config.getoption("--timing-report")
+    if not filename:
+        pytest.skip("desktop benchmark")
+    import json
+    from pathlib import Path
+    from statistics import median
+    from time import perf_counter
+    from countin import studio
+    from countin.core import analyze, songs, stemcache
+
+    app = request.getfixturevalue("qt_app")
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    monkeypatch.setattr(stemcache, "folder", lambda: tmp_path / "cache")
+    monkeypatch.setattr(studio, "artwork", lambda path: tmp_path / "cover.jpg")
+    source = tmp_path / "benchmark.wav"
+    sr = 44100
+    pcm = .1 * np.sin(2 * np.pi * 440 * np.arange(12 * sr) / sr)
+    sf.write(source, np.column_stack((pcm, pcm)), sr)
+    beats = np.arange(0., 12., .5)
+    analysis = analyze.Analysis(beats, beats[::4], 120., 0., 1., 1., 1., 4)
+    songs.save_analysis(songs.key(source), sr, len(pcm), analysis, (9, False, 1.))
+    values = {"Cached open": [], "Play to signal": [], "MP3 export": []}
+    for i in range(3):
+        start = perf_counter()
+        track, audio, rate, _ = gui.analyze_job(Job(None), Track(source))
+        values["Cached open"].append(perf_counter() - start)
+        assert not track.error and rate == sr and len(audio) == len(pcm)
+        dest = tmp_path / f"render{i}.mp3"
+        start = perf_counter()
+        export.save_job(Job(None), track, settings(count_enabled=False), None, destination=dest)
+        values["MP3 export"].append(perf_counter() - start)
+        assert dest.stat().st_size and io.probe(dest).duration > 11.9
+        window = gui.Window()
+        try:
+            values["Play to signal"].append(smoke.exercise(app, window, tmp_path / str(i)))
+        finally:
+            window.close()
+            window.deleteLater()
+    report = {name: round(1000 * median(times), 1) for name, times in values.items()}
+    Path(filename).write_text(json.dumps(report), encoding="utf-8")
