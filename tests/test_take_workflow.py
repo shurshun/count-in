@@ -350,3 +350,19 @@ def test_take_mixer_count_in_and_click_solo_across_loop(repeat):
     np.testing.assert_allclose(boundary[256:], .2 if repeat else .1)
     song.solo = {"click"}
     np.testing.assert_allclose(mix.backing(0, len(base)), click)
+
+
+def test_record_spread_fallback_balances_only_the_guitars():
+    from countin.player import Player
+    from countin.take_mix import LiveMix, TakeChannel
+    song = Player()
+    song.pans = {"guitar": 15}
+    channel = TakeChannel(pan=-20)
+    guitar = np.full((2048, 2), .2, "f")
+    wet = np.full((512, 2), .06, "f")
+    mix = LiveMix(song, channel, RATE, guitar+.1, {"guitar": (guitar, 0)})
+    for i, (value, expected) in enumerate([(70, [.318, .22]), (-70, [.22, .318]), (0, [.33, .348])]):
+        channel.spread = value
+        combined = mix.backing(512*i, 512) + mix.guitar(wet)
+        np.testing.assert_allclose(combined[-1], expected, atol=1e-6)
+    assert song.pans == {"guitar": 15} and channel.pan == -20

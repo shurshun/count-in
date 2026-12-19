@@ -43,9 +43,12 @@ def art_color(image):
 
 
 class Pan(QDial):
+    end_preview = Signal()
+
     def __init__(self, title):
         super().__init__()
         self.setRange(-100, 100)
+        self.preview_pan = None
         self.setFixedSize(36, 36)
         self._last = None
         self.setSingleStep(1)
@@ -55,7 +58,14 @@ class Pan(QDial):
         self.valueChanged.connect(self.describe)
         self.describe(0)
 
+    def preview(self, value):
+        self.preview_pan = value
+        self.describe(self.value() if value is None else value)
+        self.update()
+
     def describe(self, value):
+        if self.preview_pan is not None and value != self.preview_pan:
+            self.end_preview.emit()
         side = "L" if value < 0 else "R" if value > 0 else "C"
         self.readout = f"{side} {abs(value)}%" if value else "C"
         self.setToolTip(self.accessibleName() + " · " + self.readout + "\n" +
@@ -65,6 +75,8 @@ class Pan(QDial):
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return event.ignore()
+        if self.preview_pan is not None:
+            self.end_preview.emit()
         if event.modifiers() & Qt.AltModifier:
             self.setValue(0)
             return
@@ -108,7 +120,7 @@ class Pan(QDial):
         p.scale(self.width()/36, self.height()/36)
         box = QRectF(7.5, 7.5, 21, 21)
         p.drawArc(box, -45 * 16, 270 * 16)
-        angle = 1.35 * self.value()
+        angle = 1.35 * (self.value() if self.preview_pan is None else self.preview_pan)
         p.setPen(QPen(accent_color(QApplication.instance()), 2.5))
         p.drawArc(box, 90 * 16, round(-angle * 16))
         if self.hasFocus():
