@@ -4495,9 +4495,9 @@ class Window(QMainWindow):
                 panel.layout().setContentsMargins(10, 1 if short else 6, 10, 1 if short else 6)
                 panel.layout().setSpacing(0 if short else 4)
             self.count_strip.setFixedHeight(20 if short else 34)
-            self.wave.setMinimumHeight(46 if short else 110)
+            # Qt clamps the first resize to the previous layout's minimum, including the footer.
+            self.wave.setMinimumHeight(46 if short else 90)
             self.wave.overview.setFixedHeight(29 if short else 46)
-            # The tall layout must still allow a direct resize to 720p on Windows.
             self.editor_split.widget(0).layout().setSpacing(4 if short else 6)
             self.editor_split.parentWidget().layout().setSpacing(4 if short else 8)
             self._compact_studio()

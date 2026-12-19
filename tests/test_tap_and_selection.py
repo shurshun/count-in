@@ -2306,6 +2306,8 @@ def test_trainer_button_configures_starts_edits_and_stops(wave_window, qt_app, m
 
 @pytest.mark.parametrize("width", [940, 1600])
 def test_footer_keeps_one_line_and_restores_progress(wave_window, qt_app, mixer_theme, width):
+    from PySide6.QtTest import QSignalSpy
+
     w = wave_window
     w.resize(width, 800)
     w.activity_timer.stop()
@@ -2320,8 +2322,11 @@ def test_footer_keeps_one_line_and_restores_progress(wave_window, qt_app, mixer_
     w.activity.show()
     w.reveal_b.show()
     w.release = gui.update.Release("0.12.16.dev179", "https://example.org/")
-    w.staged = (w.release, w.current.path)
-    w._show_version()
+    w.staged = w.current.path
+    try:
+        w._show_version()
+    finally:
+        w.staged = None
     qt_app.processEvents()
     assert w.status.error and w.status.text() == w.status.toolTip() == message
     assert footer.geometry() == before
@@ -2340,16 +2345,17 @@ def test_footer_keeps_one_line_and_restores_progress(wave_window, qt_app, mixer_
     assert cancel.width() >= cancel.minimumSizeHint().width()
     assert cancel.geometry().right() < w.status_stack.width()
     w.notice_timer.setInterval(10)
+    expired = QSignalSpy(w.notice_timer.timeout)
     w._show_output_notice("Output device changed")
     assert w.output_notice.isVisible() and not w.status_stack.isVisible()
-    QTest.qWait(40)
+    assert expired.wait(2000)
     assert cancel.isVisible() and not w.output_notice.isVisible()
     w.status_stack.setCurrentIndex(0)
     w.status.clear()
     qt_app.processEvents()
     assert not w.status.error and not w.status.toolTip() and w.activity.isVisible()
     assert footer.geometry() == before
-    w.staged = w.release = None
+    w.release = None
 
 
 def test_activity_only_reports_work(wave_window, qt_app):
