@@ -8,6 +8,18 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.17.dev179", "2026-12-19", [
+        ("**Dev.** Includes the library and status bar changes from 0.12.16.",
+         "**Dev.** Обновлённая библиотека и строка состояния из 0.12.16."),
+    ]),
+    ("0.12.16", "2026-12-19", [
+        ("**Library.** Hover over a card and click the circle in the top right to select several songs. Right-click a selected song to remove the selection from the library and Recents. Files, takes and song settings stay on disk.",
+         "**Библиотека.** Чтобы выбрать несколько песен, нажимайте на кружки в правом верхнем углу карточек. Щёлкните правой кнопкой по выбранной песне и выберите «Убрать из библиотеки». Песни исчезнут из библиотеки и недавних. Файлы, дубли и настройки останутся на диске."),
+        ("**Selection.** Search and filters no longer select a song automatically when only one result remains.",
+         "**Выделение.** Поиск и фильтры больше не выделяют единственную найденную песню автоматически."),
+        ("**Status bar.** Long messages now fit on one line. Hover to read the full text. The version, update button and Cancel control stay visible in compact windows.",
+         "**Строка состояния.** Длинные сообщения занимают одну строку. Наведите указатель, чтобы прочитать текст целиком. Версия, кнопка обновления и отмена подготовки помещаются и в компактном окне."),
+    ]),
     ("0.12.16.dev178", "2026-12-19", [
         ("**Dev.** Includes Record Spread and the mode switching fixes from 0.12.15.",
          "**Dev.** Разнесение гитар на вкладке «Запись» и исправления переключения режимов из 0.12.15."),

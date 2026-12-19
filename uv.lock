@@ -178,7 +178,7 @@ wheels = [
 
 [[package]]
 name = "countin"
-version = "0.12.15"
+version = "0.12.16"
 source = { editable = "." }
 dependencies = [
     { name = "beartype" },

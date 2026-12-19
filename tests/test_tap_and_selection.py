@@ -2304,6 +2304,54 @@ def test_trainer_button_configures_starts_edits_and_stops(wave_window, qt_app, m
     assert not w.trainer_a.isChecked() and not w.trainer_b.isChecked()
 
 
+@pytest.mark.parametrize("width", [940, 1600])
+def test_footer_keeps_one_line_and_restores_progress(wave_window, qt_app, mixer_theme, width):
+    w = wave_window
+    w.resize(width, 800)
+    w.activity_timer.stop()
+    w.version_l.setText("v0.12.16.dev178+local.1")
+    qt_app.processEvents()
+    footer = w.findChild(gui.QFrame, "footer")
+    before = footer.geometry()
+    assert before.left() > 0 and before.right() < w.width()
+    message = "Audio export failed " * 12 + "\n" + "FFmpeg log\n" * 20
+    w.status.setText(message, error=True)
+    w.activity.setText("Background task " * 8)
+    w.activity.show()
+    w.reveal_b.show()
+    w.release = gui.update.Release("0.12.16.dev179", "https://example.org/")
+    w.staged = (w.release, w.current.path)
+    w._show_version()
+    qt_app.processEvents()
+    assert w.status.error and w.status.text() == w.status.toolTip() == message
+    assert footer.geometry() == before
+    assert w.status.height() <= footer.height()
+    for widget in (w.status, w.reveal_b, w.update_b, w.version_l):
+        center = widget.mapTo(footer, widget.rect().center())
+        assert abs(center.y() - footer.rect().center().y()) <= 1
+        if widget is not w.status:
+            assert widget.width() >= widget.minimumSizeHint().width()
+
+    w.backing_caption.setText("Backing track · 90%")
+    w.status_stack.setCurrentIndex(1)
+    qt_app.processEvents()
+    cancel = w.findChild(gui.QPushButton, "cancelBacking")
+    assert not w.activity.isVisible() and cancel.isVisible()
+    assert cancel.width() >= cancel.minimumSizeHint().width()
+    assert cancel.geometry().right() < w.status_stack.width()
+    w.notice_timer.setInterval(10)
+    w._show_output_notice("Output device changed")
+    assert w.output_notice.isVisible() and not w.status_stack.isVisible()
+    QTest.qWait(40)
+    assert cancel.isVisible() and not w.output_notice.isVisible()
+    w.status_stack.setCurrentIndex(0)
+    w.status.clear()
+    qt_app.processEvents()
+    assert not w.status.error and not w.status.toolTip() and w.activity.isVisible()
+    assert footer.geometry() == before
+    w.staged = w.release = None
+
+
 def test_activity_only_reports_work(wave_window, qt_app):
     w = wave_window
     w.ready_preview = object()
@@ -2388,6 +2436,13 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
                 return d
         pytest.fail("library scan failed")
 
+    def select_download(dialog):
+        _press(dialog.modes.button(5))
+        assert dialog.grid.count() == 1 and not dialog.paths()
+        assert not dialog.resume.isEnabled() and not dialog.load.isEnabled()
+        rect = dialog.grid.visualItemRect(dialog.grid.item(0))
+        QTest.mouseClick(dialog.grid.viewport(), Qt.LeftButton, pos=rect.center())
+
     assert not w.music_token and w.library_b.isEnabled()
     d = show()
     assert set(calls) == {local, track}
@@ -2396,8 +2451,8 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     assert d.grid.item(0).data(Qt.UserRole) == str(local)
     d.sort.setCurrentIndex(3)
     assert d.grid.item(0).data(Qt.UserRole) == str(track)
-    d.modes.button(5).click()
-    assert d.grid.count() == 1 and d.paths() == [str(track)]
+    select_download(d)
+    assert d.paths() == [str(track)]
     assert "FLAC" in d.details.text() and "24" in d.details.text() and "44.1" in d.details.text()
     assert d.resume.isEnabled() and d.star.isEnabled()
     opened = []
@@ -2430,11 +2485,11 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     assert opened == [[track]] and not d.isVisible()
     opened.clear()
     d = show()
-    _press(d.modes.button(5))
+    select_download(d)
     _press(d.resume)
     assert opened == [[track]] and w.resume_library == (track, .5)
     d = show()
-    _press(d.modes.button(5))
+    select_download(d)
     d.study.click()
     d.modes.button(2).click()
     assert d.paths() == [str(track)]
@@ -2444,7 +2499,7 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     assert not calls
     assert d.data(str(track))["star"] and d.data(str(track))["status"] == 2
     assert copy.exists()
-    d.modes.button(5).click()
+    select_download(d)
     d.star.click()
     d.done_b.click()
     d.reject()
@@ -2462,7 +2517,7 @@ def test_library_unifies_imports_and_recent_without_music_key(wave_window, tmp_p
     io.encode(audio[:22050], info, local)
     d = show()
     assert calls == [local]
-    _press(d.modes.button(5))
+    select_download(d)
     _press(d.load)
     assert opened[-1] == [copy] and w.resume_library is None
 
