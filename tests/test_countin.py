@@ -12,6 +12,18 @@ from countin.verify import find_onset
 SR = 44100
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+def test_analysis_mono_matches_frame_mean_without_mutating_source(channels):
+    from countin.core.analyze import _analysis_mono
+
+    pcm = np.random.default_rng(42).standard_normal((8193, channels), dtype=np.float32)
+    pcm.setflags(write=False)
+    for view in (pcm, pcm[::2, ::-1], pcm[:0]):
+        actual = _analysis_mono(view)
+        np.testing.assert_array_equal(actual, view.mean(axis=1))
+        assert actual.dtype == np.float32 and not np.shares_memory(actual, pcm)
+
+
 def impulse_song(t0: float, period: float, seconds: float, lead_silence: float = 0.0) -> np.ndarray:
     """Stereo song: optional silence, then a quiet pad, with a loud burst on every beat from t0."""
     n = int(seconds * SR)
@@ -307,6 +319,58 @@ def test_stems_sum_back_to_the_mix_without_shift():
         assert lag == 0, (t, lag)
 
 
+def test_stereo_mask_planes_preserve_channels_phase_and_length():
+    from types import SimpleNamespace
+    import torch
+    from countin.core import accel
+
+    model = SimpleNamespace(stft_kwargs=dict(n_fft=256, hop_length=64), stft_window_fn=lambda: torch.hann_window(256))
+    x = torch.randn((1, 2, 4096), generator=torch.Generator().manual_seed(175))
+    spec = accel.stft_in(model, x).numpy()
+    # Two distinct complex gains per stem, with a non-contiguous last axis.
+    rng = np.random.default_rng(175)
+    mask = rng.normal(size=(1, 6, *spec.shape[1:-1], 4)).astype(np.float32)[..., ::2]
+    actual = accel.stft_out(model, spec, mask)
+    assert actual.shape == (6, 2, 4096)
+    for channel in range(2):
+        orig = torch.stft(x[0, channel], **model.stft_kwargs, window=model.stft_window_fn(), return_complex=True)
+        gain = torch.view_as_complex(torch.from_numpy(mask[0, :, channel::2].copy()))
+        expected = torch.istft(orig * gain, **model.stft_kwargs, window=model.stft_window_fn())
+        torch.testing.assert_close(actual[:, channel], expected, atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.slow
+def test_mac_fp32_separator_matches_torch_cpu(monkeypatch):
+    import sys
+    if sys.platform != "darwin":
+        pytest.skip("Core ML requires macOS")
+    import torch
+    from countin.core import accel, stems
+
+    backend = accel.load()
+    if backend is None or not backend.name.startswith("Core ML"):
+        pytest.skip("Core ML unavailable")
+    model, names, chunk = stems._model()
+    audio = np.random.default_rng(42).normal(0, .08, size=(chunk, 2)).astype(np.float32)
+    with torch.no_grad():
+        ref = model.float().cpu()(torch.from_numpy(audio.T.copy())[None])[0].numpy().transpose(0, 2, 1)
+
+    def check():
+        parts = stems.separate(audio, stems.MODEL_SR)
+        result = np.stack([parts[name] for name in names])
+        assert np.linalg.norm(result - ref) < 1e-4 * np.linalg.norm(ref)
+
+    check()
+    assert stems.last[1] == backend.name
+    if stems._device() == "mps":
+        monkeypatch.setattr(accel, "load", lambda precision: None)
+        try:
+            check()
+            assert all(t.dtype == torch.float32 for t in model.parameters())
+        finally:
+            model.cpu()
+
+
 def test_chunks_cover_the_track():
     from countin.core.stems import _chunk_starts
 
@@ -404,6 +468,11 @@ def test_update_check_offers_only_newer_releases():
                       {"name": "Count-In-macos-arm64.zip", "browser_download_url": base + "Count-In-macos-arm64.zip"}]}
     found = update.newer_release(rel, "0.1.0")
     assert found.version == "0.2.0" and found.url == base + f"Count-In-{update.asset_suffix()}"
+    assert not found.installer
+    for name in ("Count-In-windows-x64.exe", "Count-In-macos-arm64.dmg"):
+        rel["assets"].append({"name": name, "state": "uploaded", "browser_download_url": base + name})
+    manual = update.newer_release(rel, "0.1.0")
+    assert manual.url == found.url and manual.installer == found.url[:-4] + (".exe" if "windows" in found.url else ".dmg")
     assert update.newer_release(rel, "0.2.0") is None
     assert update.newer_release(rel, "0.10.0") is None
     assert update.newer_release(rel, "0.2.0rc1").version == "0.2.0"
@@ -475,8 +544,19 @@ def test_dev_update_uses_the_newest_platform_archive_and_verifies_it(tmp_path):
         {"name": f"Count-In-dev-0.11.1.dev131-{suffix}", "state": "uploaded"},
         {"name": name, "state": "uploaded", "browser_download_url": page + name, "digest": f"sha256:{digest}"},
         {"name": f"Count-In-dev-0.11.1.dev133-{suffix}", "state": "starter"},
+        {"name": "Count-In-dev-0.11.1.dev133-windows-x64.exe", "state": "uploaded"},
+        {"name": "Count-In-dev-0.11.1.dev133-macos-arm64.dmg", "state": "uploaded"},
     ]}
+    installer = name.removesuffix(".zip") + (".exe" if sys.platform == "win32" else ".dmg")
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate = {"name": installer, "state": "starter", "browser_download_url": page + installer}
+    release["assets"].append(candidate)
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate.update(state="uploaded", browser_download_url=page + installer.replace("dev132", "dev131"))
+    assert not update.newer_dev_release(release, "0.11.1.dev131").installer
+    candidate["browser_download_url"] = page + installer
     found = update.newer_dev_release(release, "0.11.1.dev131")
+    assert found.installer == page + installer
     assert update.newer_dev_release(release, "0.11.1.dev131+local.164").version == found.version
     assert (found.version, found.url, found.sha256) == ("0.11.1.dev132", page + name, digest)
     assert update.newer_dev_release(release, found.version) is None

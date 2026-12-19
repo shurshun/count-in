@@ -6,6 +6,25 @@
 #include <vector>
 #include "signalsmith-stretch.h"
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// Called once on a dedicated producer after a fast pre-roll. Scheduling
+// hints are best effort. The device callback never changes its own priority.
+extern "C" void countin_background_stretch() noexcept {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#elif defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
 namespace {
 using Emit = bool (*)(void *, const float *, int);
 

@@ -33,12 +33,10 @@ def bands(job, samples, sr):
     return np.vstack(result).astype(np.uint8)
 
 
-def chords(job, samples, sr):
-    """Compare pitch-class energy with major/minor templates. Reject silence and ambiguous frames."""
+def _chord_labels_numpy(job, samples, sr, hop):
     templates = np.zeros((24, 12))
     for i in range(24):
         templates[i, [i % 12, (i + (4 if i < 12 else 3)) % 12, (i + 7) % 12]] = [1., .87, .9]
-    hop = round(STEP * sr)
     labels = []
     for start in range(0, len(samples), hop * 12):
         job.check_cancel()
@@ -74,6 +72,18 @@ def chords(job, samples, sr):
     for i in range(1, len(smoothed) - 1):
         if smoothed[i - 1] != smoothed[i] != smoothed[i + 1]:
             smoothed[i] = None
+    return smoothed
+
+
+def chords(job, samples, sr):
+    """Compare pitch-class energy with major/minor templates. Reject silence and ambiguous frames."""
+    from . import tone
+
+    hop = round(STEP * sr)
+    if hasattr(tone.native, "chord_labels") and samples.dtype == np.float32 and 1000 <= sr <= 384000:
+        smoothed = tone.native.chord_labels(samples, sr, hop, job.check_cancel)
+    else:
+        smoothed = _chord_labels_numpy(job, samples, sr, hop)
     return [(i * STEP, key) for i, key in enumerate(smoothed) if not i or key != smoothed[i - 1]]
 
 

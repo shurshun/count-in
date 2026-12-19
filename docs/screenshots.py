@@ -211,7 +211,7 @@ def run(song: Path, lang: str, tmp: Path) -> None:
                 card_of(widget).grab().save(str(GUIDE / f"{name}{sfx}.png"))
             timer.stop()
             library = LibraryDialog(w)
-            library.resize(880, 425)
+            library.resize(880, 510)
 
             def capture_library():
                 if w.library_index.job is not None:

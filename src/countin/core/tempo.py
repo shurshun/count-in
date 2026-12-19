@@ -262,16 +262,37 @@ def _attacks(audio, hop, lag, scale):
     return energy[lag:] - energy[:-lag]
 
 
-def _drum_support(samples, sr, period):
+def _drum_attacks(drums, start, end, step, lag, scale):
+    """Retain small onset vectors only for the life of this drum reader."""
+    cache = getattr(drums, "features", None)
+    key = (start, end, step, lag, scale)
+    if cache is not None and key in cache:
+        drums.check()
+        return cache[key]
+    read = getattr(drums, "pcm_page", drums) if hasattr(tone.native, "attacks_i16") else drums
+    sample = read(start, end)
+    if sample is None:
+        return None
+    audio, sr = sample
+    hop = max(1, round(step * sr))
+    if len(audio) // hop <= lag:
+        return None
+    extractor = tone.native.attacks_i16 if audio.dtype == np.int16 and hasattr(tone.native, "attacks_i16") else _attacks
+    result = extractor(audio, hop, lag, scale), len(audio), sr, hop
+    if cache is not None and len(cache) < 256:
+        cache[key] = result
+    return result
+
+
+def _drum_support(attacks, length, sr, hop, period):
     """Check the pulse and its subdivisions against the drum attack envelope.
 
     Return None for a quiet or inconclusive recording. A strong competing
     rhythm vetoes the merge, but never defines the bar grouping on its own.
     """
-    hop = max(1, round(.005 * sr))
-    if len(samples) < max(3 * sr, 6 * period * sr):
+    if length < max(3 * sr, 6 * period * sr):
         return None
-    onset = np.maximum(0., _attacks(samples, hop, 2, 0.))
+    onset = np.maximum(0., attacks)
     if onset.max() < .1:
         return None
     spectrum = np.abs(np.fft.rfft(onset - onset.mean(), 8192))
@@ -339,13 +360,12 @@ def _resolve_octaves(sections, beats):
     return out
 
 
-def _drum_period(samples, sr, period):
+def _drum_period(attacks, length, sr, hop, period):
     """Find a nearby periodic attack train. Ignore weak peaks and unrelated tempi."""
-    hop = max(1, round(sr * .005))
-    n = len(samples) // hop
+    n = length // hop
     if n * hop < max(3., 7 * period) * sr:
         return None
-    flux = np.maximum(0., _attacks(samples, hop, 2, 1e5))
+    flux = np.maximum(0., attacks)
     if flux.max() < .5:
         return None
     spectrum = np.abs(np.fft.rfft((flux - flux.mean()) * np.hanning(len(flux)), 16384))
@@ -368,7 +388,7 @@ def _refine_from_drums(sections, duration, drums):
             periods = []
             bounds = np.linspace(sec.start, end, math.ceil((end - sec.start) / 8) + 1)
             for a, b in zip(bounds, bounds[1:]):
-                sample = drums(a, b)
+                sample = _drum_attacks(drums, a, b, .005, 2, 1e5)
                 if sample is None:
                     continue
                 p = _drum_period(*sample, sec.period)
@@ -533,7 +553,7 @@ def _refine_pulses(sections, beats, duration, drums):
             continue
         if sec.certain and not (compatible(i, i - 1) or compatible(i, i + 1)):
             continue
-        sample = drums(sec.start, edges[i + 1])
+        sample = _drum_attacks(drums, sec.start, edges[i + 1], .005, 2, 0.)
         if sample is not None and _drum_support(*sample, periods[i]) is False:
             periods[i] = None
 
@@ -774,15 +794,11 @@ def _align_drum_attacks(times, drums):
         start, end = w[0] - radius, w[-1] + radius
         if start < 0 or end - start > 8 or np.any(np.abs(windows[i] / period - 1) > .2):
             continue
-        sample = drums(start, end)
+        sample = _drum_attacks(drums, start, end, .0025, 3, 1e5)
         if sample is None:
             continue
-        audio, sr = sample
-        hop = max(1, round(.0025 * sr))
-        count = len(audio) // hop
-        if count < 4:
-            continue
-        attacks = _attacks(audio, hop, 3, 1e5)
+        attacks, length, sr, hop = sample
+        count = length // hop
         if tone.native is not None:
             fitted = tone.native.drum_line(np.asarray(attacks, dtype=np.float64), w.tolist(),
                                            start, hop, int(sr), period)

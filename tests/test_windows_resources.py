@@ -72,6 +72,8 @@ def test_key_detection_batches_fft_without_changing_the_result(monkeypatch):
         sizes.append(len(frames))
         return fft(frames, *args, **kwargs)
 
+    from countin.core import tone
+    monkeypatch.setattr(tone, "native", None)
     monkeypatch.setattr(np.fft, "rfft", bounded_fft)
     actual = analyze.detect_key(pcm, sr)
     assert actual[:2] == expected[:2]

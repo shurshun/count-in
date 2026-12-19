@@ -1194,6 +1194,25 @@ def test_sidebar_pages_and_device_profile(wave_window, monkeypatch, tmp_path):
     assert not d.isVisible()
 
 
+def test_optional_beat_model_can_be_deferred_offline(wave_window, monkeypatch, tmp_path):
+    monkeypatch.setattr(gui.assets, "search_dirs", lambda: [tmp_path])
+    with (tmp_path / "final0.ckpt").open("wb") as checkpoint:
+        checkpoint.truncate(gui.assets.FILES["final0.ckpt"][0])
+    dialogs = []
+
+    def later(dialog):
+        dialogs.append(dialog)
+        dialog.show()
+        _press(dialog.later_b)
+
+    monkeypatch.setattr(gui, "run_dialog", later)
+    assert gui.ensure_assets(wave_window)
+    assert gui.ensure_assets(wave_window)
+    assert len(dialogs) == 1
+    assert not gui.ensure_assets(wave_window, "separator")
+    assert len(dialogs) == 2
+
+
 def test_assets_retry_and_report_privacy(wave_window, monkeypatch, tmp_path):
     from countin.core import cloud
     d = gui.AssetsDialog(wave_window, "analysis")

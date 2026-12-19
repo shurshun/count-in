@@ -8,6 +8,30 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.14.dev176", "2026-12-19", [
+        ("**Library in Dev.** With cloud separation enabled, check the entire library for available stems and download them in one go. This does not start separation or spend credits.",
+         "**Библиотека в Dev.** Включи облачное разделение, проверь всю библиотеку и скачай готовые дорожки одной кнопкой. Повторное разделение не запускается, лимит сохраняется."),
+    ]),
+    ("0.12.13", "2026-12-19", [
+        ("**Installation.** Run Setup on Windows or drag Count-In to Applications from the DMG on Mac. Existing installations still update automatically.",
+         "**Установка.** В Windows запусти мастер установки. На Mac открой DMG и перетащи Count-In в Applications. Установленные версии по-прежнему обновляются автоматически."),
+        ("**Library.** Check which songs have stems on disk before starting local separation. Stable processes songs locally, even when Dev has a saved cloud key.",
+         "**Библиотека.** Перед разделением проверь, для каких песен уже есть дорожки на диске. Stable обрабатывает песни локально, даже если в Dev сохранён ключ облака."),
+        ("**Updates.** A button in the status bar shows when an update is ready. Related menu commands are grouped on Windows.",
+         "**Обновления.** Когда обновление готово, в строке состояния появляется кнопка. Команды меню в Windows сгруппированы по назначению."),
+        ("**Analysis.** A second model checks uncertain downbeats. More audio processing runs in Rust. On Mac you can choose FP32 or FP16 for local separation.",
+         "**Анализ.** Вторая модель перепроверяет спорную первую долю. Больше расчётов выполняется на Rust. На Mac для локального разделения можно выбрать FP32 или FP16."),
+        ("**Fixes.** Fixed a freeze when opening a menu while album artwork was loading.",
+         "**Исправления.** Устранили зависание при открытии меню во время загрузки обложек."),
+    ]),
+    ("0.12.13.dev175", "2026-12-19", [
+        ("**Local separation on Mac.** Choose Precise (FP32, the default) or Fast (FP16) in Settings → Separation and cache. The next job uses your choice. Each mode keeps its own stems within the same cache limit.",
+         "**Разделение на Mac.** В настройках открой «Разделение и кэш» и выбери точный режим FP32 или быстрый FP16. По умолчанию включён FP32. Выбор действует со следующего задания. Дорожки хранятся отдельно для каждого режима в пределах общего лимита."),
+        ("**First beat.** When the first downbeat is uncertain, a second model checks the intro and can suggest another starting point.",
+         "**Первая доля.** Если начало такта определено неуверенно, вторая модель перепроверит вступление и может предложить другую точку старта."),
+        ("**Faster analysis.** Rust now handles more of the work when finding the key, chords and lead guitar.",
+         "**Быстрее анализ песен.** Перенесли часть расчётов для определения тональности, аккордов и соло-гитары на Rust."),
+    ]),
     ("0.12.12", "2026-12-19", [
         ("**Playback.** Start on any count-in beat, switch speed sooner and try 95%. The beat grid follows fills more closely. Trim the intro and the count-in follows the first attack.",
          "**Воспроизведение.** Начинай с любой доли отсчёта, быстрее меняй скорость и попробуй 95%. Метроном точнее следует за сбивками. При обрезке вступления отсчёт подстраивается под первую атаку."),

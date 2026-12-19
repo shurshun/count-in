@@ -16,9 +16,12 @@
     document.title = r.dataset["title" + r.lang];
   } catch {}
   // This page view is the download click Web Analytics counts; then the browser fetches the file and stays here
-  addEventListener("load", () => setTimeout(() => location.assign("https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.zip"), 300));
+  addEventListener("load", async () => {
+    await Promise.race([releaseInfo, new Promise(resolve => setTimeout(resolve, 1500))]);
+    location.assign(document.querySelector("a[download]").href);
+  });
 </script>
-<meta http-equiv="refresh" content="3; url=https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.zip">
+<meta http-equiv="refresh" content="3; url=https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.dmg">
 <meta name="theme-color" content="#fbfbfd">
 <link rel="stylesheet" href="/site.css">
 <script src="/site.js" defer></script>
@@ -38,15 +41,15 @@
   <div class="check"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
   <h1><span lang="en">Thanks for downloading<br>Count-In for Mac</span><span lang="ru">Спасибо, что скачали<br>Count-In для Mac</span></h1>
   <p class="again">
-    <span lang="en">Download didn’t start? <a href="https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.zip">Click here</a>.</span>
-    <span lang="ru">Загрузка не началась? <a href="https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.zip">Нажмите сюда</a>.</span>
+    <span lang="en">Download didn’t start? <a download href="https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.dmg">Click here</a>.</span>
+    <span lang="ru">Загрузка не началась? <a download href="https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.dmg">Нажмите сюда</a>.</span>
   </p>
   <p class="req"><span id="ver"></span>macOS 14+ · Apple Silicon</p>
 </div>
 
 <div class="steps3">
-  <div><div class="ill"><div class="item"><div class="zip"></div>Count-In-macos-arm64.zip</div><span class="arrow">→</span><div class="item"><img class="app" src="/icon.png" alt="">Count-In.app</div></div><div class="n">1.</div><p lang="en">The zip is in your Downloads folder. Double-click it to unpack <b>Count-In.app</b>.</p><p lang="ru">Архив лежит в «Загрузках». Дважды щёлкните по нему, рядом появится <b>Count-In.app</b>.</p></div>
-  <div><div class="ill"><div class="item"><img class="app" src="/icon.png" alt="">Count-In.app</div><span class="arrow">- - →</span><div class="item"><div class="folder"><span>A</span></div><span lang="en">Applications</span><span lang="ru">Программы</span></div></div><div class="n">2.</div><p lang="en">Drag Count-In into Applications and open it. From Downloads it can't update itself.</p><p lang="ru">Перетащите Count-In в «Программы» и откройте. Из «Загрузок» программа не сможет обновляться.</p></div>
+  <div><div class="ill"><div class="item"><div class="zip"></div>Count-In-macos-arm64.dmg</div><span class="arrow">→</span><div class="item"><img class="app" src="/icon.png" alt="">Count-In.app</div></div><div class="n">1.</div><p lang="en">Double-click the disk image in Downloads to open the installer window.</p><p lang="ru">Дважды нажмите на образ диска в «Загрузках», чтобы открыть окно установки.</p></div>
+  <div><div class="ill"><div class="item"><img class="app" src="/icon.png" alt="">Count-In.app</div><span class="arrow">- - →</span><div class="item"><div class="folder"><span>A</span></div><span lang="en">Applications</span><span lang="ru">Программы</span></div></div><div class="n">2.</div><p lang="en">Drag Count-In to Applications. Eject the disk image, then launch Count-In from Applications to enable updates.</p><p lang="ru">Перетащите Count-In в «Программы». Извлеките образ и запускайте приложение из «Программ», чтобы работали обновления.</p></div>
 </div>
 
 <p class="after">
@@ -67,8 +70,14 @@
 
 <script>
   // Version and size of the latest release; without them the line shows only the requirements
-  fetch("https://api.github.com/repos/shurshun/count-in/releases/latest").then(r => r.json()).then(r => {
-    const a = r.assets.find(a => a.name === "Count-In-macos-arm64.zip");
+  const releaseInfo = fetch("https://api.github.com/repos/shurshun/count-in/releases/latest").then(r => r.json()).then(r => {
+    // During publication the latest stable release may still be ZIP-only.
+    const installer = r.assets.find(a => a.name === "Count-In-macos-arm64.dmg");
+    const zip = "Count-In-macos-arm64.dmg".replace(/\.(exe|dmg)$/, ".zip");
+    const a = installer || r.assets.find(a => a.name === zip);
+    if (a && !installer) document.querySelectorAll("a[download]").forEach(link => {
+      link.href = "https://github.com/shurshun/count-in/releases/latest/download/Count-In-macos-arm64.dmg".replace(/\.(exe|dmg)$/, ".zip");
+    });
     if (a) document.getElementById("ver").textContent = r.tag_name + " · " + Math.round(a.size / 1048576) + (document.documentElement.lang === "ru" ? " МБ · " : " MB · ");
   }).catch(() => {});
 </script>

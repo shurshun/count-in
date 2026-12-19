@@ -61,6 +61,7 @@ class Job(QRunnable):
         failed = Signal(str)
         cancelled = Signal()
         decoded = Signal(object)
+        rhythm_ready = Signal(object)
         artwork = Signal(object, object)
         cache_miss = Signal(object)
         question = Signal(object)

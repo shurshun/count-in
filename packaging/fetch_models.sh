@@ -1,5 +1,5 @@
 #!/bin/sh
-# Downloads model weights into models/ (beat_this final0, BS-RoFormer SW) and checks their sha256.
+# Downloads model weights into models/ (beat_this final0 and final1, BS-RoFormer SW) and checks their sha256.
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p models/separator
@@ -24,6 +24,8 @@ fetch() {
 
 fetch models/final0.ckpt https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt \
   8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331
+fetch models/final1.ckpt https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final1.ckpt \
+  365b553f43750717c907f32fbc42910f3b264d616654583df6e44472c93ead80
 M=https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs
 fetch models/separator/BS-Roformer-SW.ckpt $M/BS-Roformer-SW.ckpt \
   24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916e

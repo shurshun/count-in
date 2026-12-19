@@ -227,3 +227,39 @@ def test_native_clicks_skip_cuts_and_pause_boundaries(monkeypatch):
     native = render()
     monkeypatch.setattr(rd.tone, "native", None)
     assert native == render()
+
+
+@pytest.mark.parametrize("start,speed,edited", [(-.9, .95, False), (.223, 1., False),
+                                                  (-.12, .9, True), (.334, 1., True)])
+def test_block_export_matches_placement(tmp_path, start, speed, edited):
+    import soxr
+    from countin.core import daw
+
+    sr = 96000
+    signals = np.random.default_rng(174).uniform(-.2, .2, (3, 2*sr, 2)).astype("f")
+    clock = timeline.Timeline(2., speed, (timeline.Edit(.65, .7, None),
+                                          timeline.Edit(.82, 1.4, .85))) if edited else None
+    grid = daw.Grid(start, [])
+    tracks = dict(zip(("guitar", "drums", "other"), signals))
+    expected = daw.place(list(tracks.values()), sr, grid, speed, clock=clock)
+    daw.write_parts(tmp_path, tracks, sr, grid, speed, 0., clock, 44100, Job(None))
+    for name, original in zip(tracks, expected):
+        saved, rate = sf.read(tmp_path / (name + ".wav"), dtype="float32")
+        assert rate == 44100
+        np.testing.assert_allclose(saved, soxr.resample(original, sr, rate), atol=2e-6)
+
+
+def test_block_export_cancel_preserves_destination(tmp_path):
+    from countin.core import daw
+
+    (tmp_path / "click.wav").write_bytes(b"previous")
+    calls = 0
+    def check():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise Cancelled
+
+    with pytest.raises(Cancelled), daw.staged_export(tmp_path) as stage:
+        daw.write_wav(stage / "click.wav", np.ones((96000, 1), "f"), 96000, check=check)
+    assert (tmp_path / "click.wav").read_bytes() == b"previous"

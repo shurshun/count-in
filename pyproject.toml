@@ -1,6 +1,6 @@
 [project]
 name = "countin"
-version = "0.12.12"
+version = "0.12.13"
 description = "Insert a drum-stick count-in before the first downbeat of a song"
 authors = [
     { name = "Andrei Korviakov", email = "4lifenet@gmail.com" }
@@ -37,7 +37,7 @@ countin-verify = "countin.verify:main"
 countin-gui = "countin.gui:main"
 
 [build-system]
-requires = ["uv_build>=0.13.17,<0.14.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]

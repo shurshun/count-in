@@ -211,6 +211,15 @@ pub struct Mix {
     pub pulse: Option<(f64, f64, Clip)>,
 }
 impl Mix {
+    // With no master processing or side lanes the scope and output are identical.
+    pub fn music_only(&self) -> bool {
+        self.master.is_none()
+            && self.gain == [1.; 2]
+            && self.after.is_empty()
+            && self.guitar.is_empty()
+            && self.events.is_empty()
+            && self.send.is_empty()
+    }
     pub fn frame(&mut self, pos: i64, initial: bool) -> Frame {
         if pos < 0 {
             return Frame::default();

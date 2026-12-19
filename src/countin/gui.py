@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, QBuffer, QIODevice, QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, QByteArray, QDataStream, QEvent, QLineF, QLocale, QObject, QSettings, QStandardPaths, QUrl, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QFontDatabase, QIcon, QImage, QImageReader, QKeySequence, QColor, QPainter, QPainterPath, QPen, QPalette, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton, QToolButton, QStyle, QSizePolicy, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
@@ -63,7 +63,7 @@ from .core.stems import balanced
 from .core import analyze as an
 from .core import io
 from .core import render as rd
-from .core import guitar_pro, songs, tempo, timeline, tone
+from .core import cloud, guitar_pro, songs, tempo, timeline, tone
 from .core import zones as zn
 from .core import assets
 from .core.io import resource
@@ -131,7 +131,7 @@ QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:center rig
                       width:30px; border:none; background:transparent; }
 QComboBox::down-arrow { image:url("@CHEVRON@"); width:12px; height:8px; }
 QPushButton#update { background: #0a84ff; color: white; border: none; border-radius: 10px; font-weight: 700;
-                     min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; padding: 0; }
+                     min-height: 22px; padding: 2px 12px; }
 QPushButton#update:hover { background: #409cff; }
 #title { font-size: 24px; font-weight: 600; }
 #keyBig { font-size: 30px; font-weight: 600; }
@@ -467,6 +467,9 @@ def fmt_time(t: float) -> str:
 
 
 NOTES = {
+    "second detector suggests another first beat at": "второй детектор предлагает другую первую долю на",
+    "first beat agrees, check tempo and meter": "первая доля совпала, проверьте темп и размер",
+    "second detector confirms the first beat": "второй детектор подтвердил первую долю",
     "bar length varies between downbeats": "длина такта плавает",
     "later downbeats disagree with the first one; candidate": "следующие сильные доли не сходятся с первой, кандидат",
     "no clear attack at the downbeat, using the beat grid": "на доле нет чёткой атаки, маркер стоит по сетке",
@@ -517,10 +520,11 @@ def _album_art(track, check_cancel):
     if index is None:
         return None
     try:
-        buf = QBuffer()
-        buf.setData(io.cover_bytes(track.path, index, check_cancel))
-        buf.open(QIODevice.ReadOnly)
-        reader = QImageReader(buf)
+        # A Python-created QBuffer calls back into Python while image plugins hold
+        # Qt's discovery lock. Menu icon loading on the UI thread takes the locks
+        # in reverse order. QDataStream owns an entirely native read-only QBuffer.
+        stream = QDataStream(QByteArray(io.cover_bytes(track.path, index, check_cancel)))
+        reader = QImageReader(stream.device())
         size = reader.size()
         if size.isEmpty() or size.width() * size.height() > 25_000_000:
             return None
@@ -548,7 +552,36 @@ def preload_song(job, path):
         return path, revision, key, keys, audio, info
 
 
-def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
+def _cache_analysis(track, pcm, sr, tonal):
+    if track.key:
+        key = track.key + ("-stereo" if track.info.source_channels else "")
+        try:
+            songs.save_analysis(key, sr, len(pcm), track.analysis, tonal)
+        except (OSError, TypeError, ValueError):
+            log.warning("analysis cache not saved", exc_info=True)
+
+
+def _song_key(track, pcm, sr):
+    tonal = an.detect_key(pcm, sr)
+    _cache_analysis(track, pcm, sr, tonal)
+    return tonal
+
+
+def _open_song_job(job, track, meter, preload):
+    result = analyze_job(job, track, meter, preload, defer_key=True)
+    job.check_cancel()
+    # Publish a complete rhythm/edit state. Only the UI sets the key after this handoff.
+    pending = replace(track) if not track.error and track.tonal is None else None
+    job.signals.rhythm_ready.emit(result)
+    if pending is not None:
+        job.check_cancel()
+        try:
+            return track, _song_key(pending, result[1], result[2])
+        except (ValueError, RuntimeError, OSError):
+            log.warning("key detection failed", exc_info=True)
+
+
+def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, defer_key=False):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
     job.report(_("Открываю: {name}", name=track.path.name))
@@ -570,7 +603,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
             raise ValueError(_("Исходный файл изменился при открытии. Откройте песню заново."))
         track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
-        job.signals.decoded.emit((track, pcm, sr))
+        env = peaks_per_ms(pcm, sr)
+        job.signals.decoded.emit((track, pcm, sr, env))
         _card, art = library.read_card(track, before, key, job.check_cancel)
         if art is not None:
             job.signals.artwork.emit(track, art)
@@ -581,21 +615,22 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         metrics.record("analysis-hit" if cached is not None else "analysis-miss")
         if cached is not None:
             track.analysis, track.tonal = cached
+            checked = an.review_first(pcm, sr, track.analysis)
+            if checked is not track.analysis:
+                job.check_cancel()
+                track.analysis = checked
+                _cache_analysis(track, pcm, sr, track.tonal)
         else:
             job.report(_("Анализ: {name}", name=track.path.name))
             raw = an.detect(pcm, sr)
             job.check_cancel()
             try:
-                track.analysis = an.analyze(pcm, sr, raw)
+                track.analysis = an.review_first(pcm, sr, an.analyze(pcm, sr, raw))
             except an.RhythmError:
                 track.analysis = an.Analysis(raw[0], raw[1], track.bpm, track.t0, 0, 0, 0, 0, manual=True)
             job.check_cancel()
-            track.tonal = an.detect_key(pcm, sr)
-            if track.key:
-                try:
-                    songs.save_analysis(analysis_key, sr, len(pcm), track.analysis, track.tonal)
-                except (OSError, TypeError, ValueError):
-                    log.warning("analysis cache not saved", exc_info=True)
+            if not defer_key:
+                track.tonal = _song_key(track, pcm, sr)
         job.check_cancel()
         track.bars = zn.bars_from(track.analysis.beats, track.analysis.downbeats, track.duration)
         track.ref_db = zn.level_db(pcm)
@@ -610,7 +645,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None):
         chunks = pcm[:len(pcm) // block * block].reshape(-1, block, pcm.shape[1])
         power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
         track.energy = np.r_[0.0, np.cumsum(power, dtype=float)]
-        env = peaks_per_ms(pcm, sr)
     except Cancelled:
         raise
     except Exception as e:
@@ -1513,6 +1547,8 @@ class AssetsDialog(QDialog):
         mb = assets.missing_bytes(group) / 1e6
         explanation = (_("Для анализа темпа нужно скачать {mb:.0f} МБ. Модели разделения понадобятся только при локальной обработке.", mb=mb)
                        if group == "analysis" else _("Для разделения на этом компьютере нужно скачать {mb:.0f} МБ.", mb=mb))
+        if group == "analysis" and assets.missing(group) == [assets.REVIEW]:
+            explanation = _("Вторая модель проверяет спорную первую долю. Можно скачать {mb:.0f} МБ или продолжить без неё.", mb=mb)
         text = QLabel(explanation, wordWrap=True, objectName="progWhy")
         v.addWidget(text)
         text.ensurePolished()
@@ -1601,10 +1637,16 @@ class AssetsDialog(QDialog):
 
 def ensure_assets(parent, group="analysis") -> bool:
     """True when the models are in place, after asking for them if needed."""
-    if not assets.missing(group):
+    todo = assets.missing(group)
+    if not todo:
         return True
+    # Offer the optional model only once per session. Offline users can still open songs.
+    if group == "analysis":
+        if todo == [assets.REVIEW] and getattr(parent, "_offered_review", False):
+            return True
+        parent._offered_review = True
     run_dialog(AssetsDialog(parent, group))
-    return not assets.missing(group)
+    return not set(assets.missing(group)).difference({assets.REVIEW})
 
 
 class TapDialog(QDialog):
@@ -2395,7 +2437,7 @@ def system_info() -> dict[str, str]:
         _("Память"): f"{_ram_gb():.0f} GB" if _ram_gb() else "?",
         _("Язык"): i18n.language(),
         # The setting alone: reading the key would touch the Keychain and could ask for access.
-        _("Разделение"): _("в облаке") if pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
+        _("Разделение"): _("в облаке") if cloud.AVAILABLE and pref_bool(CLOUD_KEY, False) else _("на этом компьютере"),
     }
     if metrics.enabled:
         info[_("Диагностика производительности")] = metrics.report()
@@ -2818,6 +2860,7 @@ def default_int(key, fallback, low, high):
 
 
 CACHE_LIMIT = "cache/stemsGiB"
+LOCAL_PRECISION = "separation/localPrecision"
 
 
 def configure_stem_cache():
@@ -2828,6 +2871,8 @@ def configure_stem_cache():
         gb = stemcache.DEFAULT_GIB
     if not 1 <= gb <= 1024:
         gb = stemcache.DEFAULT_GIB
+    requested = QSettings().value(LOCAL_PRECISION, "fp32")
+    stemcache.PRECISION = "fp16" if sys.platform == "darwin" and requested == "fp16" else "fp32"
     stemcache.LIMIT = gb * stemcache.GIB
     return gb
 
@@ -2908,10 +2953,22 @@ class PrefsDialog(CredentialDialog):
 
         # Stems of songs already separated; the size gets counted off the UI thread
         cache, g3 = card(_("Кэш дорожек"))
+        limit = configure_stem_cache()
+        if sys.platform == "darwin":
+            from .core import stemcache
+            self.precision = QComboBox(accessibleName=_("Локальное разделение"))
+            self.precision.addItem(_("Точный · FP32"), "fp32")
+            self.precision.addItem(_("Быстрый · FP16"), "fp16")
+            self.precision.setCurrentIndex(self.precision.findData(stemcache.PRECISION))
+            self.precision.currentIndexChanged.connect(self._precision_changed)
+            row(g3, _("Локальное разделение"), self.precision)
+            hint = QLabel(_("Применяется к новым заданиям на Mac. У каждого режима свои дорожки в общем лимите кэша."),
+                          objectName="field", wordWrap=True)
+            g3.addWidget(hint, g3.rowCount(), 0, 1, 3)
         self.cache_l = QLabel(_("считаю…"), objectName="field", minimumWidth=190)
         self.cache_b = QPushButton(_("Очистить"), objectName="small", clicked=self._clear_cache, enabled=False)
         row(g3, _("Занимает"), self.cache_l, self.cache_b)
-        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=configure_stem_cache(),
+        self.cache_limit = QSpinBox(minimum=1, maximum=1024, value=limit,
                                     suffix=_(" ГБ"), keyboardTracking=False, accessibleName=_("Лимит кэша"))
         self.cache_limit.valueChanged.connect(self._limit_changed)
         row(g3, _("Лимит кэша"), self.cache_limit)
@@ -3001,7 +3058,7 @@ class PrefsDialog(CredentialDialog):
         scale.currentIndexChanged.connect(lambda _i: QSettings().setValue(SCALE_KEY, scale.currentData()))
         row(g2, _("Масштаб после перезапуска"), scale)
         page(_("Система"), "threshold", performance)
-        page(_("Кэш"), "file", cache)
+        page(_("Разделение и кэш") if sys.platform == "darwin" else _("Кэш"), "file", cache)
         page(_("Обновления"), "reset", updates)
         from .core import cloud
 
@@ -3027,7 +3084,7 @@ class PrefsDialog(CredentialDialog):
             for n, text in ((0, _("Авто · готовые дорожки")), (2, _("2 · быстрее")), (4, "4"), (8, _("8 · чище"))):
                 self.overlap.addItem(text, n)
             self.overlap.setCurrentIndex(self.overlap.findData(cloud_overlap()))
-            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества."))
+            self.overlap.setToolTip(_("Авто сначала ищет готовые дорожки на компьютере, затем на сервере. Если их нет, запускает разделение 8×. Выбери 2×, 4× или 8× для точного совпадения качества. После облачного разделения другие пользователи с ключом и тем же файлом смогут скачать дорожки без расхода лимита."))
             self.overlap.currentIndexChanged.connect(lambda _i: QSettings().setValue(CLOUD_OVERLAP, self.overlap.currentData()))
             g4.addWidget(self.overlap, 1, 1)
             self.cloud_l = QLabel(_("проверяю ключ…"), objectName="field", wordWrap=True)
@@ -3143,6 +3200,10 @@ class PrefsDialog(CredentialDialog):
         label.setText(f"{size / 1e6:.1f} MB" if size else _("пусто"))
         button.setEnabled(size > 0)
 
+    def _precision_changed(self, _index):
+        QSettings().setValue(LOCAL_PRECISION, self.precision.currentData())
+        configure_stem_cache()
+
     def _limit_changed(self, value):
         QSettings().setValue(CACHE_LIMIT, value)
         configure_stem_cache()  # Eviction runs on the next cache write, never during an edit.
@@ -3238,11 +3299,6 @@ class Window(QMainWindow):
         self.job_pool.setMaxThreadCount(1)
         self.preview_pool = QThreadPool()
         self.preview_pool.setMaxThreadCount(1)
-        if sys.platform == "win32":
-            # Keep CPU-bound background Qt workers below the audio callback and UI.
-            from PySide6.QtCore import QThread
-            for pool in (self.preview_pool, self.analysis_pool):
-                pool.setThreadPriority(QThread.LowPriority)
         self.preview_task: Job | None = None
         self.preview_audio = {}
         self.full_preview_timer = QTimer(self, singleShot=True, interval=SPECULATIVE_DELAY_MS,
@@ -3263,6 +3319,12 @@ class Window(QMainWindow):
         self.click_job: Job | None = None
         self.lead_pool = QThreadPool()
         self.lead_pool.setMaxThreadCount(1)
+        from PySide6.QtCore import QThread
+        for pool in (self.analysis_pool, self.playback_cache_pool, self.sep_pool,
+                     self.mix_pool, self.lead_pool):
+            pool.setThreadPriority(QThread.LowPriority)
+        if sys.platform == "win32":
+            self.preview_pool.setThreadPriority(QThread.LowPriority)
         self.lead_job: Job | None = None
         self.lead_estimate: tuple[np.ndarray, np.ndarray] | None = None
         self.lead_preview: PreviewState | None = None
@@ -3398,17 +3460,21 @@ class Window(QMainWindow):
         self.music_token = None
         self.music_dialog = None
         self.music_check = None
+        self.recent_m = file.addMenu(_("Открыть недавние"))
+        file.addSeparator()
         self.save_a = file.addAction(_("Сохранить"), QKeySequence.Save, self._save)
         self.close_a = file.addAction(_("Закрыть трек"), QKeySequence.Close, self._close_track)
-        self.recent_m = file.addMenu(_("Открыть недавние"))
-        file.addAction(_("Следующая песня сет-листа") + "\tN", lambda: self._step_setlist(1))
-        file.addAction(_("Предыдущая песня сет-листа") + "\tP", lambda: self._step_setlist(-1))
         self.reveal_a = file.addAction(_("Показать сохранённый файл"), self._reveal)
+        file.addSeparator()
+        sets = file.addMenu(_("Сет-лист"))
+        sets.addAction(_("Следующая песня сет-листа") + "\tN", lambda: self._step_setlist(1))
+        sets.addAction(_("Предыдущая песня сет-листа") + "\tP", lambda: self._step_setlist(-1))
         self.match_a = file.addAction(_("Подогнать мою гитару…"), self._guitar_match)
         file.addSeparator()
-        file.addAction(_("Сохранить настройки как по умолчанию"), self._save_defaults)
-        file.addAction(_("Вернуть настройки по умолчанию"), self._reset_settings)
-        self.reset_song_a = file.addAction(_("Сбросить все настройки песни…"), self._reset_song)
+        defaults = file.addMenu(_("Настройки песни"))
+        defaults.addAction(_("Сохранить настройки как по умолчанию"), self._save_defaults)
+        defaults.addAction(_("Вернуть настройки по умолчанию"), self._reset_settings)
+        self.reset_song_a = defaults.addAction(_("Сбросить все настройки песни…"), self._reset_song)
         prefs = file.addAction(_("Настройки…"), QKeySequence.Preferences, self._prefs)
         prefs.setMenuRole(QAction.PreferencesRole)
         file.addSeparator()
@@ -3428,6 +3494,7 @@ class Window(QMainWindow):
         self.fold_action.triggered.connect(self._fold_cuts)
         self.select_end_a = edit.addAction(_("Выделить до конца песни"), QKeySequence("Shift+End"), self._select_to_end)
         self.select_end_a.setEnabled(False)
+        edit.addSeparator()
         self.import_gp_a = edit.addAction(_("Импортировать темпотрек из Guitar Pro…"), self._import_guitar_pro)
         self.import_gp_a.setEnabled(False)
         self.remove_gp_a = edit.addAction(_("Удалить импорт Guitar Pro…"), self._remove_guitar_pro)
@@ -3437,10 +3504,12 @@ class Window(QMainWindow):
         play.addAction(_("К отсчёту") + "\tHome", self._to_start)
         play.addAction(_("Предыдущая пауза") + "\t←", lambda: self._jump_pause(-1))
         play.addAction(_("Следующая пауза") + "\t→", lambda: self._jump_pause(1))
+        play.addSeparator()
         play.addAction(_("Петля") + "\tL", self._transport_loop)
-        self.trim = play.addAction(_("Обрезать тишину в начале"))
+        trim_menu = play.addMenu(_("Обрезка"))
+        self.trim = trim_menu.addAction(_("Обрезать тишину в начале"))
         self.trim.setCheckable(True)
-        self.attack_trim = play.addAction(_("Обрезать до первой атаки…"), self._trim_to_attack)
+        self.attack_trim = trim_menu.addAction(_("Обрезать до первой атаки…"), self._trim_to_attack)
         self.loop_count_a = play.addAction(_("Отсчёт перед каждым кругом"))
         self.loop_count_a.setCheckable(True)
         self.loop_count_a.toggled.connect(self._apply_loop)
@@ -3448,7 +3517,8 @@ class Window(QMainWindow):
         play.addAction(_("Играть сначала") + "\tPgUp", self._replay)
         play.addAction(_("Добавить метку части") + "\tM", self._add_marker)
         play.addAction(_("Перейти к такту…"), QKeySequence("Ctrl+G"), self._goto_bar)
-        studio.menu(self, file, play)
+        studio.menu(self, sets, play)
+        play.addSeparator()
         self.trainer_a = play.addAction(_("Тренажёр скорости"))
         self.trainer_a.setCheckable(True)
         self.trainer_a.toggled.connect(self._reset_trainer)
@@ -3484,16 +3554,17 @@ class Window(QMainWindow):
         # ApplicationSpecificRole puts it into the app menu on macOS, under Settings, as macOS apps do.
         self.update_a = help_.addAction(_("Проверить обновления…"), self._update_action)
         self.update_a.setMenuRole(QAction.ApplicationSpecificRole)
+        help_.addSeparator()
         help_.addAction(_("Справка Count-In"), QKeySequence.HelpContents, self._help)
         help_.addAction(_("Что нового"), lambda: self._whats_new(None))
         help_.addAction(_("Страница проекта"), lambda: QDesktopServices.openUrl(QUrl(site_url())))
         help_.addSeparator()
         help_.addAction(_("Сообщить о проблеме…"), lambda: run_dialog(ReportDialog(self)))
 
-        # Not in any menu: the cloud key is for people the author gave one to.
-        key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
-        key_a.setShortcutContext(Qt.ApplicationShortcut)
-        self.addAction(key_a)
+        if cloud.AVAILABLE:
+            key_a = QAction(self, shortcut=QKeySequence("Ctrl+Alt+K"), triggered=self._cloud_key)
+            key_a.setShortcutContext(Qt.ApplicationShortcut)
+            self.addAction(key_a)
 
     def _header(self) -> QWidget:
         head = QWidget(objectName="header")
@@ -4144,10 +4215,7 @@ class Window(QMainWindow):
         if icon != self.play_b.property("playState"):  # this runs on every playback tick
             self.play_b.setProperty("playState", icon)
             self.play_b.setIcon(glyph(icon, on_accent(QApplication.instance()), self.play_b.iconSize().width()))
-        cursor = round(w.overview.x_of(t) * w.overview.devicePixelRatioF())
-        if cursor != getattr(w.overview, "last_pixel", None):
-            w.overview.last_pixel = cursor
-            w.overview.update()
+        w.overview.follow_cursor(t)
 
     def _jump_pause(self, d: int):
         """Previous (-1) or next (+1) pause from the current one, or from the play position."""
@@ -5019,8 +5087,7 @@ class Window(QMainWindow):
         self.version_l = QLabel(f"v{update.current_version()}")
         self.version_l.setToolTip(_("Версия приложения"))
 
-        # Round blue badge left of the version, shown only when a newer release exists.
-        self.update_b = QPushButton("↓", objectName="update", clicked=self._update_action)
+        self.update_b = QPushButton(objectName="update", clicked=self._update_action)
         self.update_b.setFocusPolicy(Qt.TabFocus)
         self.update_b.setCursor(Qt.PointingHandCursor)
         progress_row = QWidget()
@@ -5052,7 +5119,7 @@ class Window(QMainWindow):
         ver = QWidget()
         h = QHBoxLayout(ver)
         h.setContentsMargins(0, 0, 8, 0)
-        h.setSpacing(0)
+        h.setSpacing(8)
         for x in (self.update_b, self.version_l):
             x.setAttribute(Qt.WA_LayoutUsesWidgetRect)  # macOS style otherwise pads them unevenly
             h.addWidget(x)
@@ -5063,11 +5130,19 @@ class Window(QMainWindow):
     def _show_version(self):
         """The badge shows once an update is ready to install, or when it can only be downloaded by hand."""
         r = self.release
-        self.update_b.setVisible(bool(r) and (self.staged is not None or not update.can_self_update(r)))
+        self.update_b.setVisible(bool(r))
+        if not r:
+            return
         if self.staged:
-            self.update_b.setToolTip(_("Перезапустить и обновить до v{version}", version=r.version))
-        elif r:
-            self.update_b.setToolTip(_("Доступна v{version}, скачать", version=r.version))
+            label = _("Перезапустить и обновить до v{version}", version=r.version)
+        elif update.can_self_update(r) and self._update_busy:
+            label = _("Загрузка обновления…")
+        else:
+            label = _("Скачать v{version}", version=r.version)
+            self._update_menu(label)
+        self.update_b.setEnabled(not self._update_busy)
+        self.update_b.setText(label)
+        self.update_b.setToolTip(label)
 
     # --- dialogs ---
 
@@ -5121,7 +5196,8 @@ class Window(QMainWindow):
     # --- music search: shown once the server confirms the stored key allows it ---
 
     def check_music_access(self):
-        from .core import cloud
+        if not cloud.AVAILABLE:
+            return
 
         self.key_job = Job(lambda _job: cloud.key())
         self.key_job.signals.done.connect(self._key_ready)
@@ -5283,7 +5359,9 @@ class Window(QMainWindow):
         self._emit(self.updateReady, (release, result))
 
     def _update_progress(self, pct: int):
-        self._update_menu(_("Загрузка обновления… {p}%", p=pct), enabled=False)
+        label = _("Загрузка обновления… {p}%", p=pct)
+        self._update_menu(label, enabled=False)
+        self.update_b.setText(label)
 
     def _update_ready(self, response):
         release, result = response
@@ -5315,7 +5393,7 @@ class Window(QMainWindow):
             self.staged = None
             self.close()
         elif self.release and not update.can_self_update(self.release):
-            QDesktopServices.openUrl(QUrl(self.release.url))
+            QDesktopServices.openUrl(QUrl(self.release.installer or self.release.url))
         else:
             self.check_updates(manual=True)
 
@@ -5393,10 +5471,11 @@ class Window(QMainWindow):
         self.bpm_spin.setToolTip(_("Открываю трек…"))
         self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
         upcoming, self.preloaded = self.preloaded, None
-        self.analysis_job = Job(analyze_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
+        self.analysis_job = Job(_open_song_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
         self.analysis_job.signals.decoded.connect(self._decoded)
         self.analysis_job.signals.artwork.connect(self._set_artwork)
-        self.analysis_job.signals.done.connect(self._analyzed)
+        self.analysis_job.signals.rhythm_ready.connect(self._analyzed)
+        self.analysis_job.signals.done.connect(self._tonal_ready)
         self.analysis_pool.start(self.analysis_job)
         self._enable()
 
@@ -5431,9 +5510,18 @@ class Window(QMainWindow):
         self.length_l.setText(fmt_time(i.duration)[:-4])
 
     def _decoded(self, result):
-        t, pcm, sr = result
-        if t is self.current and not self.conserve_resources:
+        t, pcm, sr, env = result
+        if t is not self.current:
+            return
+        self.wave.set_env(env, len(pcm) / sr)
+        self.wave.show_range(0., min(len(pcm) / sr, 12.))
+        if not self.conserve_resources:
             self._start_separation(pcm, sr)
+
+    def _tonal_ready(self, result):
+        if result and result[0] is self.current:
+            self.current.tonal = result[1]
+            self._show_detector()
 
     def _analyzed(self, result):
         t, pcm, sr, env = result
@@ -5456,7 +5544,6 @@ class Window(QMainWindow):
         t.t0 = t.analysis.first_downbeat
         self.pcm, self.sr = pcm, sr
         a = t.analysis
-        self.wave.set_env(env, len(pcm) / sr)
         t.sections = list(t.proposed)
         self._show_detector()
         notes = [translate(n) for n in a.notes]
@@ -7600,7 +7687,8 @@ class Window(QMainWindow):
                 label = '<b style="color:#ff435d">● REC</b>'
         elif bar is not None:
             label = _("такт {n}", n=bar + 1)
-        self.lcd_bar.setText(label)
+        if self.lcd_bar.text() != label:
+            self.lcd_bar.setText(label)
         self.lcd_pulse.follow((beat[0], beat[1] if bar is not None or before else -1, before))
         self.pulse.follow(beat if self.click_all.isChecked() else (beat[0], -1))
         chord = w.chords.follow(t, self.semis) if self.views["chords"].isChecked() else ""
@@ -9518,7 +9606,7 @@ def main() -> int:
                 from .core import worker
                 if Player.streams or w.job or w.sep_job or worker.separator().waiting:
                     QTimer.singleShot(5000, warm_idle)
-                elif not assets.missing("analysis"):
+                elif "final0.ckpt" not in assets.missing("analysis"):
                     threading.Thread(target=an.warm_beats, name="beat-warm", daemon=True).start()
             QTimer.singleShot(8000, warm_idle)
         w.check_updates()

@@ -46,6 +46,10 @@ class Output:
 
 def run(app):
     from .gui import Window, apply_icon, style_sheet
+    from .core import cloud
+    from . import update
+    if cloud.AVAILABLE != (update.app_name(update.current_version()) == "Count-In Dev"):
+        raise RuntimeError("Incorrect cloud access for this build")
     with TemporaryDirectory() as directory:
         QSettings.setDefaultFormat(QSettings.IniFormat)
         QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, directory)
@@ -92,7 +96,7 @@ def test_output():
 
 def exercise(app, w, directory):
     with test_output():
-        _play_stop(app, w, directory)
+        return _play_stop(app, w, directory)
 
 
 def _play_stop(app, w, directory):
@@ -116,8 +120,9 @@ def _play_stop(app, w, directory):
             QTest.mouseClick(switch, Qt.LeftButton)
     if not w.play_b.isVisible() or not w.play_b.isEnabled():
         raise RuntimeError("Play unavailable")
+    pressed = time.monotonic()
     QTest.mouseClick(w.play_b, Qt.LeftButton)
-    deadline = time.monotonic() + 20
+    deadline = pressed + 20
     while w.player.stream is None and w.want_play and time.monotonic() < deadline:
         QTest.qWait(15)
     stream = w.player.stream
@@ -125,8 +130,11 @@ def _play_stop(app, w, directory):
         raise RuntimeError("Play failed: " + w.status.text())
     start = w.lcd_time.text()
     blocks = []
+    first_signal = None
     for _ in range(48):
         blocks.append(stream.read())
+        if first_signal is None and np.max(np.abs(blocks[-1])) > .001:
+            first_signal = time.monotonic() - pressed
         QTest.qWait(6)
     samples = np.concatenate(blocks)[:, 0]
     crossings = np.count_nonzero((samples[:-1] < 0) & (samples[1:] >= 0))
@@ -140,6 +148,7 @@ def _play_stop(app, w, directory):
     if (stream.active or not stream.closed or w.player.stream is not None
             or w.play_timer.isActive() or audio.Route.load() != route):
         raise RuntimeError("Stop failed or playback changed the saved interface")
+    return first_signal
 
 
 def _switch(app, w, directory, song):

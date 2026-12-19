@@ -14,6 +14,7 @@ if sys.platform != "win32":
 
 
 def pytest_addoption(parser):
+    parser.addoption("--timing-report", help="Measure cached open, Play and MP3 export in milliseconds")
     parser.addoption("--button-report", help="Write a Markdown inventory of Qt buttons and their click tests")
 
 

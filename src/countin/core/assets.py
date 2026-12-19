@@ -36,12 +36,22 @@ FILES = {
         "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/BS-Roformer-SW.yaml"),
 }
 
+# Fingerprint of the weights and inference config. All platform exports share this revision.
+LEGACY_SEPARATOR = "24e7d35ee9c64415-b558996f1e25eb48"
+SEPARATOR_REVISION = "-".join(FILES[f"separator/BS-Roformer-SW.{ext}"][1][:16] for ext in ("ckpt", "yaml"))
+
 # Windows separates on the GPU through DirectML with this ONNX export of the RoFormer core (`accel.export_onnx`);
 # a Mac builds its Core ML model from the weights above and needs no download.
 if sys.platform == "win32":
     FILES["separator/BS-Roformer-SW-core.onnx"] = (
         712562453, "09593a8ef0027cd1f281c6a3cf6241a474249c573a665606102de35611b7bccb",
         RELEASE + "BS-Roformer-SW-core.onnx")
+# Optional second opinion. Download last so the primary detector can work offline even
+# if the second checkpoint is unavailable.
+REVIEW = "final1.ckpt"
+FILES[REVIEW] = (
+    81058141, "365b553f43750717c907f32fbc42910f3b264d616654583df6e44472c93ead80",
+    "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final1.ckpt")
 TOTAL = sum(size for size, _sha, _url in FILES.values())
 
 
@@ -118,7 +128,8 @@ def download(progress=None, cancelled=lambda: False, group=None) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         errors = []
-        for url in (RELEASE + name.split("/")[-1], fallback):
+        urls = (fallback,) if name == REVIEW else (RELEASE + name.split("/")[-1], fallback)
+        for url in urls:
             h = hashlib.sha256()
             got = 0
             try:
