@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QRect, QSize, QSettings, QSignalBlocker, QThreadP
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QStyle,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSlider, QStyle, QStyleOptionButton,
     QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
@@ -75,7 +75,7 @@ def read_card(track, revision, digest, check_cancel):
     return data, image
 
 
-def scan(job, paths, directory):
+def scan(job, paths, directory, removed=frozenset()):
     from .gui import AUDIO_EXT
 
     def yield_to_audio():
@@ -94,6 +94,8 @@ def scan(job, paths, directory):
     revisions = {}
     for path in dict.fromkeys([*map(Path, paths), *downloads]):
         job.check_cancel()
+        if str(path) in removed:
+            continue
         try:
             revisions[path] = source_revision(path)
         except OSError:
@@ -189,7 +191,8 @@ class SongCard(QStyledItemDelegate):
         painter.setBrush(fill)
         painter.setPen(accent if selected else Qt.NoPen)
         painter.drawRoundedRect(box, 11, 11)
-        art = QRect(box.center().x()-53, box.top()+9, 106, 106)
+        size = box.height()-79
+        art = QRect(box.center().x()-size//2, box.top()+9, size, size)
         icon = index.data(Qt.DecorationRole)
         if icon and not icon.isNull():
             paint_cover(painter, art, icon)
@@ -202,6 +205,11 @@ class SongCard(QStyledItemDelegate):
             painter.setFont(font)
             painter.setPen(accent)
             painter.drawText(art, Qt.AlignCenter, "♫")
+        if isinstance(self.parent(), LibraryGrid):
+            check = QStyleOptionButton()
+            check.rect = self.parent().check_rect(option.rect)
+            check.state = QStyle.State_Enabled | (QStyle.State_On if selected else QStyle.State_Off)
+            self.parent().style().drawControl(QStyle.CE_CheckBox, check, painter, self.parent())
         caption = index.data(Qt.UserRole + 1)
         if caption:
             state = index.data(Qt.UserRole + 2)
@@ -298,7 +306,7 @@ class LibraryIndex(QObject):
         # Choose the most recently opened copy as the representative.
         paths = tuple(dict.fromkeys([p for p in recent if isinstance(p, str)]
                                     + sorted(db, key=lambda p: -db[p].get("opened", 0))))
-        args = (paths, songs.imports_dir())
+        args = (paths, songs.imports_dir(), frozenset(studio.stored("library_removed", [])))
         if self.job and self.job.args == args:
             if foreground:
                 self.job.work = None
@@ -344,7 +352,8 @@ class LibraryIndex(QObject):
             self.changed.emit(None)
         elif batch:
             for p, data in batch.items():
-                self.files[p].update(data)
+                if p in self.files:
+                    self.files[p].update(data)
             self.changed.emit(batch)
 
     def complete(self, result):
@@ -358,8 +367,32 @@ class LibraryIndex(QObject):
             self.failed.emit(error)
 
 
-def card_grid():
-    grid = QListWidget(viewMode=QListWidget.IconMode, movement=QListWidget.Static,
+class LibraryGrid(QListWidget):
+    """The checkbox toggles just one card. The rest keeps normal keyboard and range selection."""
+    @staticmethod
+    def check_rect(rect):
+        return QRect(rect.left()+10, rect.top()+11, 24, 24)
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if item and event.button() == Qt.LeftButton and self.check_rect(self.visualItemRect(item)).contains(pos):
+            item.setSelected(not item.isSelected())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if item and self.check_rect(self.visualItemRect(item)).contains(pos):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+def card_grid(kind=QListWidget):
+    grid = kind(viewMode=QListWidget.IconMode, movement=QListWidget.Static,
                        resizeMode=QListWidget.Adjust, gridSize=QSize(199, 191))
     grid.setItemDelegate(SongCard(grid))
     grid.setUniformItemSizes(True)
@@ -485,8 +518,15 @@ class LibraryDialog(QDialog):
         for group in (0, 4, 5, 1, 2, 3):
             tabs.addWidget(self.modes.button(group))
         self.modes.button(4 if recent else 0).setChecked(True)
-        self.grid = card_grid()
+        self.grid = card_grid(LibraryGrid)
         self.grid.setMinimumHeight(200)
+        self.cover_size = QSlider(Qt.Horizontal, minimum=64, maximum=200, accessibleName=_("Размер обложек"))
+        self.cover_size.setFixedWidth(126)
+        self.cover_size.setValue(QSettings().value("library/coverSize", 106, type=int))
+        self.cover_size.valueChanged.connect(self.resize_cards)
+        self.resize_cards(self.cover_size.value())
+        self.remove = QPushButton(_("Убрать из библиотеки"), clicked=self.remove_selected)
+        self.remove.setToolTip(_("Файлы, дубли и настройки песен останутся на диске."))
         self.grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.pages = QStackedWidget()
@@ -499,7 +539,7 @@ class LibraryDialog(QDialog):
         self.details.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.details.setFixedHeight(44)
         self.count = QLabel(objectName="secondary")
-        studio.row(layout, self.details, None, self.count).setStretch(0, 1)
+        studio.row(layout, self.details, self.count, self.remove, QLabel(_("Обложки")), self.cover_size).setStretch(0, 1)
         self.prepare = QPushButton(_("Разделить все локально"), clicked=lambda: self._batch_click("local"))
         self.prepare.setMinimumWidth(self.prepare.sizeHint().width())
         self.inspect_cache = QPushButton(_("Проверить дорожки"), clicked=lambda: self._batch_click("check"))
@@ -547,6 +587,44 @@ class LibraryDialog(QDialog):
         if index.start(foreground=True) and index.files:
             self.updated(None)
 
+    def resize_cards(self, size):
+        dimensions = QSize(size+93, size+85)
+        self.grid.setGridSize(dimensions)
+        for row in range(self.grid.count()):
+            self.grid.item(row).setSizeHint(dimensions)
+        self.grid.doItemsLayout()
+        if self.grid.currentItem():
+            self.grid.scrollToItem(self.grid.currentItem())
+        if self.sender() is self.cover_size:
+            QSettings().setValue("library/coverSize", size)
+
+    def remove_selected(self):
+        paths = self.paths()
+        if not paths or self.owner.library_index.batch:
+            return
+        message = _("Убрать выбранные песни из библиотеки и недавних? Выбрано: {n}.", n=len(paths))
+        message += "\n" + _("Файлы, дубли и настройки песен останутся на диске.")
+        message += "\n" + _("Чтобы вернуть песню, откройте её файл снова.")
+        if QMessageBox.question(self, _("Убрать из библиотеки"), message,
+                                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        # Imports are discovered on every scan, including aliases of a single card.
+        removed = set(studio.stored("library_removed", []))
+        for p in paths:
+            removed.add(p)
+            removed.update(self.files.get(p, {}).get("copies", []))
+        studio.save("library_removed", sorted(removed))
+        self.recent = {p: i for p, i in self.recent.items() if p not in removed}
+        QSettings().setValue("recent/files", list(self.recent))
+        self.owner._show_recent()
+        index = self.owner.library_index
+        index.stop()
+        index.files = {p: data for p, data in index.files.items() if p not in removed}
+        index.imported = index.imported - removed
+        index.batch_status = ""
+        index.changed.emit(None)
+        index.start(foreground=True)
+
     def _batch_click(self, mode):
         from .gui import ensure_assets
         index = self.owner.library_index
@@ -567,6 +645,7 @@ class LibraryDialog(QDialog):
                                 any(not meta.get("missing") for meta in self.files.values()))
         self.inspect_cache.setEnabled(not job and self.prepare.isEnabled())
         self.download.setEnabled(self.inspect_cache.isEnabled())
+        self.remove.setEnabled(not job and bool(self.paths()))
         self.batch_label.setText(index.batch_status)
         self.batch_label.setToolTip(index.batch_status)
 
@@ -607,6 +686,9 @@ class LibraryDialog(QDialog):
         for b in (self.star, self.study, self.done_b, self.create, self.load):
             b.setEnabled(bool(selected))
         self.folder.setEnabled(bool(selected) or self.modes.checkedId() == 5)
+        self.remove.setEnabled(bool(selected) and not self.owner.library_index.batch)
+        self.count.setText(_("Выбрано: {n} из {total}", n=len(selected), total=self.grid.count())
+                           if selected else _("Песен: {n}", n=self.grid.count()))
         data = self.data(selected[0]) if selected else {}
         self.resume.setEnabled(len(selected) == 1 and "position" in data)
         if not selected:
@@ -637,7 +719,7 @@ class LibraryDialog(QDialog):
             technical.append(_("Не удалось прочитать файл"))
         line = "  ·  ".join(filter(None, meta))
         tech = "  ·  ".join(technical)
-        self.details.setText(self.details.fontMetrics().elidedText(line, Qt.ElideRight, self.width()-155) + "\n" + tech)
+        self.details.setText(self.details.fontMetrics().elidedText(line, Qt.ElideRight, max(100, self.details.width())) + "\n" + tech)
         self.details.setToolTip(f"{line}\n{tech}\n{p}")
 
     def refresh(self, *, changed=None):
@@ -686,7 +768,7 @@ class LibraryDialog(QDialog):
                 for p in paths:
                     item = add_card(self.grid, p, entries[p], self.icons)
                     item.setSelected(p in selected)
-            if entries and not self.grid.selectedItems():
+            if len(entries) == 1 and not self.grid.selectedItems():
                 self.grid.setCurrentRow(0)
         self.pages.setCurrentWidget(self.grid if entries else self.empty)
         self.empty.setText(_("Нет подходящих песен") if needle or group != 5 else _("Скачанных песен пока нет."))

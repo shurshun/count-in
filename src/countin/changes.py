@@ -8,6 +8,20 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.15.dev177", "2026-12-19", [
+        ("**Dev.** Includes the Guitar Match, Library, Record and playback speed changes from 0.12.14.",
+         "**Dev.** Все изменения Guitar Match, библиотеки, записи и скорости воспроизведения из 0.12.14."),
+    ]),
+    ("0.12.14", "2026-12-19", [
+        ("**Library.** Tick songs to remove them from the library and recents. Files, takes and settings stay on disk. Adjust cover size with the slider.",
+         "**Библиотека.** Отмечай песни галочками и убирай их из библиотеки и недавних. Файлы, дубли и настройки останутся на диске. Размер обложек меняется ползунком."),
+        ("**Playback.** Added an 80% speed preset between 75% and 85%.",
+         "**Воспроизведение.** Между 75% и 85% добавили кнопку 80%."),
+        ("**Record.** Reuses prepared playback audio and prepares the backing at the interface sample rate in the background.",
+         "**Запись.** На вкладке Record минусовка готовится в фоне с учётом частоты интерфейса. Готовый звук из кэша воспроизведения используется повторно."),
+        ("**Fixes.** Guitar Match now analyses Wet · USB with direct monitoring. To hear the EQ, turn off direct monitoring on the interface and listen through Count-In.",
+         "**Исправления.** Guitar Match теперь анализирует Wet · USB при прямом мониторинге. Чтобы услышать EQ, отключи прямой мониторинг на интерфейсе и включи прослушивание через Count-In."),
+    ]),
     ("0.12.14.dev176", "2026-12-19", [
         ("**Library in Dev.** With cloud separation enabled, check the entire library for available stems and download them in one go. This does not start separation or spend credits.",
          "**Библиотека в Dev.** Включи облачное разделение, проверь всю библиотеку и скачай готовые дорожки одной кнопкой. Повторное разделение не запускается, лимит сохраняется."),
