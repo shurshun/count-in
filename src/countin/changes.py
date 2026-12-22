@@ -8,6 +8,18 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.19.dev181", "2026-12-22", [
+        ("**Dev.** All metronome improvements from 0.12.18 with cloud features enabled.",
+         "**Dev.** Все улучшения метронома из версии 0.12.18 с поддержкой облачных функций."),
+    ]),
+    ("0.12.18", "2026-12-22", [
+        ("**Cowbell.** Choose Hi-hat, Sticks or Cowbell on the metronome panel. Songs saved with Ping keep it. Right-click for all sounds.",
+         "**Ковбелл.** На панели метронома теперь есть хай-хэт, палочки и ковбелл. В песнях с выбранным пингом звук сохранился. Все звуки доступны по правому щелчку."),
+        ("**Live changes.** Switch sounds while playing and hear the new click on the next beat. Playback continues from the same position.",
+         "**Смена звука.** Переключайте звук во время игры. Новый клик слышен со следующей доли, песня продолжает играть с того же места."),
+        ("**Rhythm practice.** The waveform and the click now follow changes to silent bars and downbeats immediately during playback.",
+         "**Внутренний ритм.** При изменении пропусков и включении режима «Только первая доля» клик и метки на волне обновляются сразу во время игры."),
+    ]),
     ("0.12.18.dev180", "2026-12-22", [
         ("**Dev.** All desktop improvements from 0.12.17 with cloud features enabled.",
          "**Dev.** Все изменения версии 0.12.17 с поддержкой облачных функций."),
