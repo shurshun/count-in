@@ -48,7 +48,21 @@ def delay(signal, received, rate):
     return 1000*best[1]/rate
 
 
-def test(job, route, loopback):
+def choose_buffer(job, route, loopback=False):
+    from dataclasses import replace
+    for frames in (64, 128, 256, 512, 1024, 2048):
+        candidate = replace(route, buffer=frames)
+        try:
+            for _pass in range(2):
+                job.check_cancel()
+                test(job, candidate, False, silent=True)
+            return frames
+        except (ValueError, RuntimeError, OSError, audio.driver().PortAudioError):
+            continue
+    raise ValueError(_("Аудиопоток остановлен. Проверьте интерфейс."))
+
+
+def test(job, route, loopback, *, silent=False):
     sd = audio.driver()
     src, out = route.validate(audio.devices())
     if not out or (loopback and not (src and src.instrument and route.send and route.wet)):
@@ -60,8 +74,9 @@ def test(job, route, loopback):
     impulse = probe(rate)
     output = np.zeros((rate, width), np.float32)
     start = rate//5
-    for c in slots:
-        output[start:start+len(impulse), c] = impulse
+    if not silent:
+        for c in slots:
+            output[start:start+len(impulse), c] = impulse
     if loopback:
         channels, inputs, source = audio.mapping(sd, src, route.wet, True)
         captured = np.zeros((rate, len(inputs)), np.float32)

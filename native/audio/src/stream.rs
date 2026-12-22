@@ -62,14 +62,36 @@ impl Tape {
     }
 }
 impl Storage {
-    fn write(&self, i: i64, x: &[f32], ports: &[usize]) {
-        if i < 0 || i as usize >= self.data.len() / self.width {
+    fn write_block(&self, first: i64, input: &[f32], stride: usize, ports: &[usize]) {
+        if stride == 0 {
             return;
         }
-        for (c, &port) in ports.iter().enumerate() {
-            self.data[i as usize * self.width + c].store(x[port].to_bits(), Relaxed)
+        let skip = first.saturating_neg().max(0) as usize;
+        let at = first.max(0) as usize;
+        let count = (input.len() / stride)
+            .saturating_sub(skip)
+            .min((self.data.len() / self.width).saturating_sub(at));
+        if count == 0 {
+            return;
         }
-        self.written.store((i + 1) as u64, Release);
+        let target = &self.data[at * self.width..(at + count) * self.width];
+        let source = &input[skip * stride..(skip + count) * stride];
+        if self.width == stride && ports.iter().copied().eq(0..stride) {
+            for (sample, value) in target.iter().zip(source) {
+                sample.store(value.to_bits(), Relaxed);
+            }
+        } else {
+            for (dst, x) in target
+                .chunks_exact(self.width)
+                .zip(source.chunks_exact(stride))
+            {
+                for (sample, &port) in dst.iter().zip(ports) {
+                    sample.store(x[port].to_bits(), Relaxed);
+                }
+            }
+        }
+        // Publish once, after all channels of the block are visible to the UI.
+        self.written.store((at + count) as u64, Release);
     }
 }
 
@@ -328,6 +350,7 @@ struct Runtime {
     origin: Option<i64>,
     delay: Option<i64>,
     clip_until: [i64; 3],
+    previous_start: Option<Instant>,
 }
 #[derive(Default)]
 struct Status {
@@ -353,6 +376,8 @@ pub struct DeviceCallback {
     load: AtomicU64,
     calls: AtomicU64,
     late: AtomicU64,
+    long_intervals: AtomicU64,
+    max_interval_ns: AtomicU64,
     underflows: AtomicU64,
     overflows: AtomicU64,
     max_ns: AtomicU64,
@@ -401,6 +426,8 @@ impl DeviceCallback {
             load: 0.into(),
             calls: 0.into(),
             late: 0.into(),
+            long_intervals: 0.into(),
+            max_interval_ns: 0.into(),
             underflows: 0.into(),
             overflows: 0.into(),
             max_ns: 0.into(),
@@ -418,6 +445,14 @@ impl DeviceCallback {
             self.overflows.load(Relaxed),
             self.max_ns.load(Relaxed),
             self.errors.load(Relaxed),
+        )
+    }
+    // Start-to-start spacing includes driver batching and scheduler delays.
+    // A long interval by itself is not a PortAudio underflow.
+    fn intervals(&self) -> (u64, u64) {
+        (
+            self.long_intervals.load(Relaxed),
+            self.max_interval_ns.load(Relaxed),
         )
     }
     fn cpu(&self) -> f64 {
@@ -518,7 +553,9 @@ impl DeviceCallback {
             } else {
                 start.max(0)
             };
-            mix.frame((pos - 15).max(0), true);
+            // At unity rate there is no sinc history. Priming the preceding
+            // hop would leave the first FFT of an aligned seek on the device.
+            mix.frame(if step == 1. { pos } else { (pos - 15).max(0) }, true);
         });
         let clock = Clock {
             pos: start.max(0) as f64,
@@ -575,10 +612,25 @@ impl DeviceCallback {
 }
 
 impl DeviceCallback {
-    fn process(&self, samples: &[f32], out: &mut [f32], times: &Times) -> Option<bool> {
+    fn process(
+        &self,
+        samples: &[f32],
+        out: &mut [f32],
+        times: &Times,
+        start: Instant,
+    ) -> Option<bool> {
         // Only PortAudio touches this state. Reject reentrant callbacks immediately.
         let mut guard = self.rt.try_lock().ok()?;
         let r = &mut *guard;
+        if let Some(previous) = r.previous_start.replace(start) {
+            let interval = start.saturating_duration_since(previous).as_nanos() as u64;
+            if interval > self.max_interval_ns.load(Relaxed) {
+                self.max_interval_ns.store(interval, Relaxed);
+            }
+            if interval >= self.budget_ns.saturating_mul(2) {
+                self.long_intervals.fetch_add(1, Relaxed);
+            }
+        }
         if r.previous.is_none() && self.retired.load(Acquire).is_null() {
             if let Some(mut next) = take(&self.pending) {
                 if let Some(old) = r.current.take() {
@@ -649,19 +701,23 @@ impl DeviceCallback {
                 0.
             }
         };
+        if let (Some(t), Some(start)) = (&g.tape, r.origin) {
+            t.write_block(pos - start, samples, self.inputs, &g.ins);
+        }
+        if g.wet {
+            if let Some((start, t)) = &g.probe {
+                t.write_block(
+                    pos.saturating_sub(*start).saturating_sub(delay),
+                    samples,
+                    self.inputs,
+                    &g.ins,
+                );
+            }
+        }
         out.fill(0.);
         let scope = self.calls.load(Relaxed) as usize * self.frames;
         for (k, y) in out.chunks_exact_mut(self.outputs).enumerate() {
             let x = &samples[k * self.inputs..(k + 1) * self.inputs];
-            let i = pos + k as i64;
-            if let (Some(t), Some(start)) = (&g.tape, r.origin) {
-                t.write(i - start, x, &g.ins)
-            }
-            if g.wet {
-                if let Some((start, t)) = &g.probe {
-                    t.write(i - start - delay, x, &g.ins)
-                }
-            }
             let mut f = g.render(k, x, r.origin);
             if r.fade > 0 {
                 let old = r.previous.as_mut()?.render(k, x, r.origin);
@@ -795,8 +851,9 @@ unsafe extern "C" fn callback(
     if flags & 2 != 0 {
         q.overflows.fetch_add(1, Relaxed);
     }
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| q.process(samples, out, t)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        q.process(samples, out, t, start)
+    }));
     let elapsed = start.elapsed().as_nanos() as u64;
     q.load
         .store((q.load.load(Relaxed) * 19 + elapsed) / 20, Relaxed);

@@ -611,6 +611,48 @@ fn drum_line(
     Some(fitted)
 }
 
+/// Symmetric RGBA waveform. Avoid a second full-sized comparison mask.
+#[pyfunction]
+fn wave_pixels<'p>(
+    py: Python<'p>,
+    half: PyReadonlyArray1<'_, f32>,
+    colors: PyReadonlyArray1<'_, u32>,
+    height: usize,
+) -> PyResult<Bound<'p, PyArray2<u32>>> {
+    let half = half.as_slice()?;
+    let colors = colors.as_slice()?;
+    let w = half.len();
+    if w == 0
+        || height == 0
+        || !(colors.len() == 1 || colors.len() == w)
+        || w.saturating_mul(height) > isize::MAX as usize / 4
+    {
+        return Err(PyValueError::new_err("invalid waveform dimensions"));
+    }
+    let pixels = py.detach(|| {
+        let mut buf = vec![0u32; w * height];
+        let solid = colors[0];
+        for y in 0..height.div_ceil(2) {
+            let d = (height - 1 - 2 * y) as f32 * 0.5;
+            let row = &mut buf[y * w..(y + 1) * w];
+            if colors.len() == 1 {
+                for (px, &amplitude) in row.iter_mut().zip(half) {
+                    *px = if amplitude >= d { solid } else { 0 };
+                }
+            } else {
+                for ((px, &amplitude), &color) in row.iter_mut().zip(half).zip(colors) {
+                    *px = if amplitude >= d { color } else { 0 };
+                }
+            }
+            if y != height - 1 - y {
+                buf.copy_within(y * w..(y + 1) * w, (height - 1 - y) * w);
+            }
+        }
+        Array2::from_shape_vec((height, w), buf).unwrap()
+    });
+    Ok(pixels.into_pyarray(py))
+}
+
 #[pyfunction]
 fn peaks_ms<'p>(py: Python<'p>, audio: Samples, sr: usize) -> PyResult<Bound<'p, PyArray1<f32>>> {
     let channels = audio.as_array().ncols();
@@ -639,6 +681,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     detection::register(m)?;
     edits::register(m)?;
     m.add_function(wrap_pyfunction!(peaks_ms, m)?)?;
+    m.add_function(wrap_pyfunction!(wave_pixels, m)?)?;
     m.add_function(wrap_pyfunction!(grid_differences, m)?)?;
     m.add_function(wrap_pyfunction!(grid_line, m)?)?;
     m.add_function(wrap_pyfunction!(fit_pulse, m)?)?;

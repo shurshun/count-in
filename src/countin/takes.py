@@ -12,9 +12,9 @@ import soundfile as sf
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QFileDialog, QLabel, QPushButton, QSpinBox)
 
-from . import audio_devices as audio
+from . import audio_devices as audio, reliability
 from . import take_playback as cue
-from .core import songs, tone
+from .core import render, songs, tone
 from .i18n import _
 from .player import Player
 
@@ -309,7 +309,8 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
         n = min(len(dry), len(music))
         if n < rate//10 or not np.isfinite(dry).all():
             raise ValueError(_("Проверьте файл дубля"))
-        dry, music = dry[:n], music[:n]
+        dry = dry[:n]
+        music = music.window(slice(n)) if isinstance(music, render.StreamTrack) else music[:n]
     if not len(music):
         raise ValueError(_("Проверьте файл дубля"))
     intro = round(intro*rate/song_rate)
@@ -320,7 +321,12 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
         trim += correction(route, rate)
     elif passes > 1 and len(music)*passes > min(rate*600, 32_000_000):
         raise ValueError(_("Сократите фрагмент или число повторов."))
-    headroom = .89/max(.89, float(music.max()), -float(music.min()))
+    if isinstance(music, (render.Preroll, render.StreamTrack)):
+        # A full peak scan would stall the duplex start. Reserve monitor headroom
+        # for a full-scale source. The DI send and recorded inputs bypass this gain.
+        headroom = .89
+    else:
+        headroom = .89/max(.89, float(music.max()), -float(music.min()))
     music, starts, lap = cue.passes(music if configure else music*headroom, intro, passes, repeat_count)
     cap = Capture(music, rate, trim, volume, inputs=ins, outputs=outs, dry=dry, send_db=send_db)
     cap.wet_only = dry is None and not route.di
@@ -365,15 +371,16 @@ def open_session(route, backing, song_rate, volume, trim, dry=None, send_db=-12,
 
 def log_session(cap, stream, frames):
     native = getattr(stream, "native_callback", None)
+    gaps, interval = native.intervals() if hasattr(native, "intervals") else (0, 0)
     if native is not None:
         calls, late, underruns, drops, peak, errors = native.stats()
     else:
         calls, late, underruns, drops, peak, errors = cap.calls, cap.late, cap.underruns, cap.drops, cap.max_ns, 0
     logging.getLogger("countin").info(
         "%s audio engine=%s rate=%s frames=%s inputs=%d calls=%d input_overflows=%d "
-        "output_underflows=%d late=%d max_ms=%.3f errors=%d",
+        "output_underflows=%d late=%d max_ms=%.3f errors=%d gap_2x=%d max_interval_ms=%.3f",
         "Record" if cap.dry is None else "Reamp", "Rust" if native is not None else "Python",
-        cap.sr, frames, len(cap.inputs), calls, drops, underruns, late, peak/1e6, errors)
+        cap.sr, frames, len(cap.inputs), calls, drops, underruns, late, peak/1e6, errors, gaps, interval/1e6)
 
 
 def record_panel(w, initial_mode):
@@ -450,6 +457,8 @@ def record_panel(w, initial_mode):
     larger = QPushButton("+")
     entire = QPushButton("1×")
     compare_button = QPushButton(_("Сравнить"))
+    tools_button = QPushButton(_("Дубли…"))
+    punch = None
     track_title.setMinimumWidth(94)
     track_title.setMinimumHeight(24)
     track_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -588,7 +597,7 @@ def record_panel(w, initial_mode):
     extra.setContentsMargins(0, 0, 0, 0)
     extra.setSpacing(3)
     add_row(extra, latency, trim, send_label, send_gain, pass_label, passes, each, None, take_level, volume)
-    add_row(extra, details, bin_button, compare_button, None, apply_eq, export)
+    add_row(extra, details, bin_button, compare_button, tools_button, None, apply_eq, export)
     layout.addWidget(extras)
     extras.hide()
     footer = add_row(layout, routing, status, capture_button, smaller, entire, larger)
@@ -625,7 +634,7 @@ def record_panel(w, initial_mode):
     eq = take_eq.GuitarEQ(w, update_audio, lambda: auto_match())
     eq.hide()
     stream = capture = None
-    timer = QTimer(dialog, interval=60)
+    timer = QTimer(dialog, interval=60, objectName="takeTransport")
     player = take_mix.TakePlayer()
     channel = take_mix.TakeChannel()
     strip, meter_take, clear_mix, exclusive_mix = take_mix.strip(w, channel, volume, eq)
@@ -979,7 +988,7 @@ def record_panel(w, initial_mode):
             widget.setEnabled(valid)
         for widget in (audio_button, trim, takes, send_gain, volume, apply_eq, filters, bin_button, passes):
             widget.setEnabled(not busy)
-        for button in (star, details, compare_button, smaller, larger, entire):
+        for button in (star, details, compare_button, tools_button, smaller, larger, entire):
             button.setEnabled(valid)
         rec.setEnabled(writing or (bool(route.input) and not busy and pending is None))
         rec.setIcon(glyph("stop" if writing else "record", rec.ink, 26))
@@ -1373,7 +1382,7 @@ def record_panel(w, initial_mode):
                 cancel_prepare()
                 status.setText(message)
 
-    def prepare(pct, bounds, resume, recording=None, *, warm=False):
+    def prepare(pct, bounds, resume, recording=None, *, warm=False, usb=None):
         from .preview import stretch_preview, audio_key, playback_entry, audible_edits
         from .core import playback_cache
         from .core.timeline import fade_tracks
@@ -1399,6 +1408,14 @@ def record_panel(w, initial_mode):
         fades = track.fades
         key = (pct, bounds, state, id(pcm), tuple((k, id(v)) for k, v in st.items()), id(lead), metro_record, fades, rate)
         cached = backing if backing_key == key else None
+        # Only device monitoring streams. A WAV export reads the selected range in full.
+        realtime = warm or resume is not None
+        single = passes.value() == 1
+        cursor = 0. if recording else max(0., (position-interval()[0])/wave.rate)
+        if cached and isinstance(cached[0], render.StreamTrack):
+            batch = cached[0].batch
+            if batch.ready < min(len(cached[0]), round((cursor+.25)*rate)):
+                cached = None
         if warming is not None and warming.key == key and recording:
             if not warm:
                 # Join the running render. Build the click track with the settings at button press.
@@ -1409,7 +1426,7 @@ def record_panel(w, initial_mode):
                 dialog.setEnabled(False)
             return None
         cancel_warmup()
-        if cached is not None and (not recording or warm):
+        if cached is not None and not usb and (not recording or warm):
             return cached
 
         def reuse_playback(job):
@@ -1420,12 +1437,20 @@ def record_panel(w, initial_mode):
                 return entry[1:3]
             if not track.key or fades or (settings.speed == 1 and not edits and not settings.semis):
                 return None
+            # Don't hash hundreds of MB of in-memory stems just to check for a disk hit.
+            if cache and not hasattr(cache[1], "generation") and "stem_digest" not in memo and realtime:
+                return None
             names = tuple(sorted(st))
             path, length = playback_entry(track, sr, *bounds, settings, edits, names,
                                           timeline if edits else None, cache, memo, job.check_cancel)
             return playback_cache.read(path, names, pcm.shape[1], length)
 
+        queued = time.monotonic()
+
         def render_mix(job):
+            from .diagnostics import metrics
+            metrics.record("studio-queue", queued)
+            device_ready = False
             left, right = bounds
             start, end = left/sr, right/sr
             if cached is not None:
@@ -1441,23 +1466,55 @@ def record_panel(w, initial_mode):
                     parts["lead"] = lead[left:right]
                 music, parts = fade_tracks(pcm[left:right], parts, sr, left, fades)
                 if state.get("speed", pct/100) != 1 or state.get("edits") or state.get("semis"):
-                    music, parts = stretch_preview(music, parts, timeline, sr, start, end,
-                                                   pct/100, state.get("semis", 0), job.check_cancel)
-            if cached is None and not metro_record and rate != sr:
-                music = resample(music, sr, rate)
-                parts = parts.copy()
-                for name, data in parts.items():
-                    job.check_cancel()
-                    parts[name] = resample(data, sr, rate)
+                    pair = None
+                    if realtime and single:
+                        pair = render.studio_stream(music, parts, sr, rate, state.get("semis", 0),
+                                                    list(timeline.stretch_regions(sr, start, end)),
+                                                    job.check_cancel, cursor)
+                    if pair is not None:
+                        music, parts = pair
+                        device_ready = True
+                    else:
+                        music, parts = stretch_preview(music, parts, timeline, sr, start, end,
+                                                       pct/100, state.get("semis", 0), job.check_cancel,
+                                                       urgent=realtime, stream_at=cursor if realtime else None,
+                                                       device_rate=rate if realtime else 0)
+            if cached is None and not device_ready and not metro_record and rate != sr:
+                streaming = render.studio_convert(music, parts, sr, rate, job.check_cancel) if realtime else None
+                if streaming is not None:
+                    music, parts = streaming
+                else:
+                    music = resample(music, sr, rate)
+                    parts = parts.copy()
+                    for name, data in parts.items():
+                        job.check_cancel()
+                        parts[name] = resample(data, sr, rate)
             clean = (music, parts, 0)
+            if usb:
+                cut, origin, target = usb
+                music, parts = take_section(clean, cut, True)
+                parts["pulse"] = cue.pulse(music, sr, track, settings, timeline, origin)
+                if target != sr:
+                    converted_mix = render.studio_convert(music, parts, sr, target, job.check_cancel, cursor)
+                    if converted_mix is not None:
+                        return clean, (*converted_mix, target)
+                    music = resample(music, sr, target)
+                    for name, data in parts.items():
+                        job.check_cancel()
+                        parts[name] = resample(data, sr, target)
+                return clean, (music, parts, target)
             if not recording or warm:
                 return clean, clean
             # Click settings can change independently of the expensive, time-aligned music.
-            clicks, intro = cue.monitor(np.zeros_like(music), rate, track,
+            paged = single and isinstance(music, render.StreamTrack)
+            clicks, intro = cue.monitor(music if paged else np.zeros(music.shape, np.float32), rate, track,
                                         cue.metronome(settings) if metro_record else settings,
                                         timeline, start, 1.)
-            result = clicks.copy()
-            result[intro:] += music
+            if paged:
+                result = render.Preroll(music, intro)
+            else:
+                result = clicks.copy()
+                result[intro:] += music
             return clean, (result, {**parts, "click": clicks}, intro, rate)
 
         if cached is None:
@@ -1479,37 +1536,65 @@ def record_panel(w, initial_mode):
         return None
 
     def run_job(job, message):
-        progress = QProgressDialog(message, _("Отмена"), 0, 0, dialog)
-        progress.setMinimumDuration(0)
-        result, errors = [], []
-        job.signals.done.connect(result.append)
-        job.signals.done.connect(progress.accept)
-        job.signals.failed.connect(errors.append)
-        job.signals.failed.connect(progress.reject)
-        job.signals.cancelled.connect(progress.reject)
-        progress.canceled.connect(job.cancelled.set)
-        QThreadPool.globalInstance().start(job)
-        accepted = progress.exec()
-        progress.deleteLater()
-        if not accepted or not result:
-            job.cancelled.set()
-            raise ValueError(errors[0] if errors else _("Отмена"))
-        return result[0]
+        class Progress(QProgressDialog):
+            error = ""
 
-    def selected_mix(resume, prepared):
+            @Slot(object)
+            def completed(self, value):
+                self.value_out = value
+                self.accept()
+
+            @Slot(str)
+            def failed(self, message):
+                self.error = message
+                self.reject()
+
+            @Slot()
+            def stop_job(self):
+                job.cancelled.set()
+                self.reject()
+
+        progress = Progress(message, _("Отмена"), 0, 0, dialog)
+        progress.setMinimumDuration(0)
+        # Deliver the result and close the dialog in a single GUI-thread slot.
+        # Destroying the receiver also disconnects late completions after a cancel.
+        job.signals.done.connect(progress.completed)
+        job.signals.failed.connect(progress.failed)
+        job.signals.cancelled.connect(progress.reject)
+        progress.canceled.connect(progress.stop_job)
+        QThreadPool.globalInstance().start(job)
+        try:
+            if not progress.exec() or not hasattr(progress, "value_out"):
+                job.cancelled.set()
+                raise ValueError(progress.error or _("Отмена"))
+            return progress.value_out
+        finally:
+            progress.deleteLater()
+
+    def take_section(prepared, cut, realtime):
+        def section(x):
+            return x.window(cut) if realtime and isinstance(x, render.StreamTrack) else x[cut]
+
+        base, parts, _intro = prepared
+        return section(base), {name: section(part) for name, part in parts.items()}
+
+    def selected_mix(resume, prepared, device_rate=0):
         lo, hi = interval()
         bounds, cut = mix_window(take_clock, passage, sr, offset, lo, hi, wave.rate)
+        if device_rate:
+            if prepared is not None:
+                return prepared
+            origin = take_clock.output_at(passage[0]/sr)+offset+lo/wave.rate
+            return prepare(take_speed, bounds, resume, usb=(cut, origin, device_rate))
         if prepared is None:
             prepared = prepare(take_speed, bounds, resume)
             if prepared is None:
                 return None
-        base, parts, _intro = prepared
-        music = base[cut]
-        layers = {name: part[cut] for name, part in parts.items()}
+        music, layers = take_section(prepared, cut, resume is not None)
         if reamping:
             origin = take_clock.output_at(passage[0]/sr)+offset+lo/wave.rate
             layers["pulse"] = cue.pulse(music, sr, track, w.settings(), take_clock, origin)
-        return music, layers
+        return music, layers, sr
 
     def make_bus(music, parts, rate, intro=0, source_rate=sr):
         def convert(key, data):
@@ -1588,8 +1673,11 @@ def record_panel(w, initial_mode):
             reading.setStyleSheet("")
         refresh()
 
+    journal = None
+
     def finish():
-        nonlocal capture, detect_next
+        nonlocal capture, detect_next, journal, punch
+        armed_patch, punch = punch, None
         cancel_prepare()
         idle()
         if capture is None:
@@ -1620,14 +1708,23 @@ def record_panel(w, initial_mode):
                 continue
             try:
                 fields = {"source": editor.notes(origin).get("source", origin.name), "guitar_eq": eq.state()} if origin else {}
-                editor.save_notes(path, timeline=take_state if was_reamp else record_state, **fields)
+                from dataclasses import asdict
+                editor.save_notes(path, timeline=take_state if was_reamp else record_state,
+                                  chain=dict(route=asdict(route), send_db=send_gain.value(), trim_ms=trim.value()), **fields)
             except OSError as exc:
                 status.setText(str(exc))
             intervals.pop(0)
-            append_take(path, select=not intervals)
+            append_take(path, select=not intervals and not armed_patch)
+            if armed_patch and not was_reamp:
+                parent, bounds = armed_patch
+                merge_take(parent, path, bounds)
             detect_next = not was_reamp
             if cap.overrun:
                 status.setText(_("Есть пропуски звука. Проверьте дубль."))
+
+        if journal:
+            journal.close()
+            journal = None
 
     def tick():
         nonlocal position, live_pass
@@ -1638,6 +1735,11 @@ def record_panel(w, initial_mode):
                 active = False
             if hasattr(stream, "control"):
                 stream.control.poll()
+            reliability.sample(capture.pos/capture.sr)
+            if journal:
+                journal.checkpoint(capture)
+                if journal.failed:
+                    status.setText(_("Аварийная копия недоступна. Запись продолжается."))
             if capture.dry is not None:
                 collect_probe(capture)
             if not active:
@@ -1714,6 +1816,7 @@ def record_panel(w, initial_mode):
                 update_clock()
 
     def start(loop=False, prepared=None, after=None):
+        nonlocal journal
         nonlocal stream, capture, start_offset, speed, a, b, folder, route, record_state, record_clock, live_pass, span
         if stream is not None or pending is not None or (loop and player.wet_only):
             return
@@ -1728,7 +1831,9 @@ def record_panel(w, initial_mode):
 
         def configure(cap):
             prefix = cap.starts[0]
-            base = cap.backing[:prefix+cap.lap]
+            base = cap.backing
+            if len(base) > prefix+cap.lap:
+                base = base[:prefix+cap.lap]
             cap.mix = make_bus(base, parts, cap.sr, prefix, source_rate)
             if not loop:
                 cap.mix.channel = take_mix.TakeChannel()
@@ -1749,10 +1854,11 @@ def record_panel(w, initial_mode):
             dry = None
             start_offset = 0.
             if loop:
-                mix = selected_mix(lambda result: start(True, result, after), prepared)
+                target = route.rate or next((d.rate for d in audio.devices(refresh=False) if d.key == route.output), sr)
+                mix = selected_mix(lambda result: start(True, result, after), prepared, target)
                 if mix is None:
                     return
-                music, parts = mix
+                music, parts, source_rate = mix
                 lo, hi = interval()
                 dry = clip[lo:hi, 0], wave.rate
                 start_offset = offset+lo/wave.rate
@@ -1768,7 +1874,6 @@ def record_panel(w, initial_mode):
                 prepared = prepare(speed, (a, b), lambda result: start(False, result), recording=settings)
                 if prepared is None:
                     return
-            source_rate = sr
             if not loop:
                 music, parts, intro, source_rate = prepared
             stream, capture = open_session(route, music, source_rate, w.player.volume, trim.value(),
@@ -1783,6 +1888,7 @@ def record_panel(w, initial_mode):
         rate_text.setText(f"{clock(capture.lap/capture.sr)}  ·  {take_speed if loop else speed}%")
         if not loop:
             track_title.setText(_("Новая запись"))
+            journal = reliability.Journal(folder, speed, record_state)
             wave.start_recording(capture.lap, capture.sr, route.record_label)
             info.setText(f"{route.record_label}  ·  {speed}%")
         meters[0][0].setText("Send" if loop else "DI")
@@ -1838,10 +1944,10 @@ def record_panel(w, initial_mode):
                 source = selected_mix(None if save else lambda result: play(prepared=result), prepared)
                 if source is None:
                     return
-                music, parts = source
+                music, parts, source_rate = source
                 if music.shape[1] == 1:
                     music = np.repeat(music, 2, axis=1)
-                bus = make_bus(music, parts, sr)
+                bus = make_bus(music, parts, sr, source_rate=source_rate)
                 bus.with_mix = mix
             key = "wet" if use_return else "di"
             if save:
@@ -1863,7 +1969,7 @@ def record_panel(w, initial_mode):
                 return
             # Keep DI and the saved return sample-aligned through a single resampling pass.
             take = resample(clip[lo:hi], wave.rate, sr)
-            result = music[:len(take)]
+            result = music.window(slice(len(take))) if isinstance(music, render.StreamTrack) else music[:len(take)]
             if not len(result):
                 raise ValueError(_("Проверьте файл дубля"))
             player.select_voice(use_return, eq.processor(sr, sample.shape[1], key), initial=True)
@@ -2011,6 +2117,73 @@ def record_panel(w, initial_mode):
             except OSError as exc:
                 status.setText(str(exc))
 
+    from . import take_tools
+    from PySide6.QtWidgets import QMenu
+
+    def merge_take(base, donor, bounds, double=False, spread=100):
+        try:
+            path = run_job(Job(take_tools.compose, base, donor, bounds, double, spread), "Double" if double else "Comp")
+            append_take(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            status.setText(str(exc))
+
+    def take_action(op):
+        nonlocal punch
+        if stream or clip is None or pending or preparation or not takes.currentItem():
+            return
+        pause()
+        w._stop()
+        path = takes.currentItem().data(Qt.UserRole)
+        bounds = tuple(wave.span)
+        if op == "punch":
+            _, left, right = record_span()
+            if (path.parent != group/f"{sr}-{left}-{right}" or passes.value() != 1
+                    or not route.input or editor.timing(path)[1] or bounds == (0, len(clip))):
+                status.setText(_("Выберите тот же фрагмент песни, один проход и границы замены в дубле."))
+                return
+            punch = path, bounds
+            start(False)
+            if stream is None and preparation is None:
+                punch = None
+            return
+        if op == "batch":
+            from .studio import stored
+            config = stored("midi-output", {})
+            if not reamping or not config.get("port") or not route.wet or not route.send or editor.wet_only(path):
+                status.setText(_("Проверьте MIDI-выход, DI, Send и возврат Wet."))
+                return
+            text, ok = QInputDialog.getText(dialog, "Reamp · " + config["port"],
+                                           _("Номера PC через запятую. Будут переключены пресеты и записан Wet."))
+            if not ok:
+                return
+            try:
+                numbers = [int(n.strip()) for n in text.split(",")]
+                job = Job(take_tools.batch, path, numbers, config, route, send_gain.value(), trim.value(), interval())
+                for saved in run_job(job, "Reamp · "+text):
+                    append_take(saved)
+            except (ValueError, OSError, RuntimeError) as exc:
+                status.setText(str(exc))
+            return
+        files = [takes.item(i).data(Qt.UserRole) for i in range(takes.count())]
+        same = [p for p in files if p != path and p.parent == path.parent and editor.timing(p) == editor.timing(path)]
+        if not same:
+            status.setText(_("Нужны разные дубли одного фрагмента с одинаковой скоростью."))
+            return
+        names = [f"{files.index(p)+1} · {editor.notes(p).get('name') or p.stem}" for p in same]
+        name, ok = QInputDialog.getItem(dialog, op, _("Второй дубль"), names, 0, False)
+        if ok:
+            width = 100
+            if op == "Double":
+                width, ok = QInputDialog.getInt(dialog, op, "L / R   %", 100, -100, 100)
+            if ok:
+                merge_take(path, same[names.index(name)], bounds, op == "Double", width)
+
+    tools_menu = QMenu(tools_button)
+    tools_button.setMenu(tools_menu)
+    for op, text in [("Comp", _("Заменить выделение из другого дубля")), ("Double", _("Две гитары L / R")),
+                     ("punch", _("Записать замену выделения")), ("batch", _("Реампинг по списку пресетов"))]:
+        tools_menu.addAction(text, lambda checked=False, k=op: take_action(k))
+
     def audition_variants():
         from . import take_compare
         pause()
@@ -2058,7 +2231,14 @@ def record_panel(w, initial_mode):
     entire.clicked.connect(lambda: wave.magnify(0))
     timer.timeout.connect(tick)
     audio_button.clicked.connect(edit_route)
-    rec.clicked.connect(lambda: finish() if stream else start(False))
+    def regular_record():
+        nonlocal punch
+        if stream:
+            finish()
+        else:
+            punch = None
+            start(False)
+    rec.clicked.connect(regular_record)
     # Qt unchecks a checkable button before clicked. Reselecting the same
     # source must not change EQ, reset the transport or restart a live probe.
     def select_source(button):
@@ -2108,6 +2288,7 @@ def record_panel(w, initial_mode):
     wave.seek.connect(seek)
     wave.changed.connect(change_range)
     def scan(job):
+        reliability.recover(group)
         items, removed = [], []
         for path in group.glob("*/*"):
             job.check_cancel()
@@ -2160,7 +2341,7 @@ def record_panel(w, initial_mode):
     initial_mode = None
 
     def shutdown():
-        nonlocal pending, scan_job
+        nonlocal pending, scan_job, backing, backing_key
         if scan_job is not None:
             scan_job.cancelled.set()
             scan_job = None
@@ -2179,6 +2360,8 @@ def record_panel(w, initial_mode):
             pending.cancelled.set()
             pending = None
         previews.clear()
+        converted.clear()
+        backing = backing_key = None
 
     def set_mode(value):
         nonlocal route, reamping

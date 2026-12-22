@@ -104,8 +104,13 @@ def song_clicks_for(t: Track, s: Settings, clock: timeline.Timeline | None = Non
         ticks = rd.tone.native.metronome([(b.beats, bool(b.accent)) for b in t.bars], spans,
                                          clock.pieces if clock else None, clock.speed if clock else 1.)
         gain = 10 ** (s.click_db / 20)
-        return [rd.Click(at, accent, gain, s.click_voice, "metronome") for at, accent in ticks] + fills
-    return [c for c in place(song_clicks) if not any(a - 1e-8 <= c.time < b - 1e-8 for a, b in spans)] + fills
+        result = [rd.Click(at, accent, gain, s.click_voice, "metronome") for at, accent in ticks]
+    else:
+        result = [c for c in place(song_clicks) if not any(a - 1e-8 <= c.time < b - 1e-8 for a, b in spans)]
+    if s.gap:
+        from .rhythm_practice import gated
+        result = gated(result, t, s, clock)
+    return result + fills
 
 
 def clicks_for(t: Track, s: Settings) -> list[rd.Click]:

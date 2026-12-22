@@ -571,8 +571,49 @@ def _song_key(track, pcm, sr):
     return tonal
 
 
-def _open_song_job(job, track, meter, preload):
-    result = analyze_job(job, track, meter, preload, defer_key=True)
+def _source_audio(job, path, revision, preload, recent):
+    """One immutable source per window. The serial analysis pool owns this cache."""
+    from .core import stemcache, stems
+
+    if recent is not None:
+        identity = (path, revision, path.stat().st_ctime_ns, stemcache.PRECISION, stems.OVERLAP)
+        if identity in recent:
+            key, keys, pcm, info, env, ref, energy = recent[identity]
+            metrics.record("reopen-hit")
+            return key, keys.copy(), pcm, replace(info, tags=info.tags.copy()), env, ref, energy
+        recent.clear()
+    if preload and preload[:2] == (path, revision):
+        key, keys, pcm, info = preload[2:]
+        metrics.record("setlist-hit")
+    elif revision[3] >= 8 << 20 and (os.cpu_count() or 1) > 2 and not rd._limited_dsp.get():
+        # Large sources spend a second pass computing the library and stem keys.
+        # Both readers share the filesystem cache and obey the same cancellation.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(1, "countin-source") as pool:
+            digest = pool.submit(stemcache.source_keys, path, job.check_cancel)
+            workers, budget = rd._dsp_budget(False, False)
+            parallel = workers >= 5 and budget >= 384 << 20 and (os.cpu_count() or 1) >= 8
+            pcm, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True,
+                                  workers=workers if parallel else 1)
+            key, keys = digest.result()
+    else:
+        key, keys = stemcache.source_keys(path, job.check_cancel)
+        pcm, info = io.decode(path, check_cancel=job.check_cancel, stereo_mix=True)
+    job.check_cancel()
+    env = peaks_per_ms(pcm, info.sr)
+    ref = zn.level_db(pcm)
+    block = max(1, info.sr // 100)
+    chunks = pcm[:len(pcm) // block * block].reshape(-1, block, pcm.shape[1])
+    power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
+    energy = np.r_[0.0, np.cumsum(power, dtype=float)]
+    if recent is not None and not pcm.flags.writeable and pcm.nbytes <= 256 << 20:
+        env.flags.writeable = energy.flags.writeable = False
+        recent[identity] = key, keys.copy(), pcm, replace(info, tags=info.tags.copy()), env, ref, energy
+    return key, keys, pcm, info, env, ref, energy
+
+
+def _open_song_job(job, track, meter, preload, recent=None):
+    result = analyze_job(job, track, meter, preload, defer_key=True, recent=recent)
     job.check_cancel()
     # Publish a complete rhythm/edit state. Only the UI sets the key after this handoff.
     pending = replace(track) if not track.error and track.tonal is None else None
@@ -585,7 +626,7 @@ def _open_song_job(job, track, meter, preload):
             log.warning("key detection failed", exc_info=True)
 
 
-def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, defer_key=False):
+def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, defer_key=False, recent=None):
     """Returns (track, pcm, sr, waveform peaks); the UI keeps the PCM, so the file is decoded once and never on
     the UI thread, and the waveform peaks get made here too."""
     job.report(_("Открываю: {name}", name=track.path.name))
@@ -594,12 +635,8 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, de
         before = source_revision(track.path)
         from .core import stemcache
 
-        if preload and preload[:2] == (track.path, before):
-            key, stem_keys, pcm, info = preload[2:]
-            metrics.record("setlist-hit")
-        else:
-            key, stem_keys = stemcache.source_keys(track.path, job.check_cancel)
-            pcm, info = io.decode(track.path, check_cancel=job.check_cancel, stereo_mix=True)
+        key, stem_keys, pcm, info, env, track.ref_db, track.energy = _source_audio(
+            job, track.path, before, preload, recent)
         track.info = info
         sr = info.sr
         track.duration = len(pcm) / sr
@@ -607,7 +644,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, de
             raise ValueError(_("Исходный файл изменился при открытии. Откройте песню заново."))
         track.source_revision, track.key, track.stem_keys = before, key, stem_keys
         job.check_cancel()
-        env = peaks_per_ms(pcm, sr)
         job.signals.decoded.emit((track, pcm, sr, env))
         _card, art = library.read_card(track, before, key, job.check_cancel)
         if art is not None:
@@ -637,7 +673,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, de
                 track.tonal = _song_key(track, pcm, sr)
         job.check_cancel()
         track.bars = zn.bars_from(track.analysis.beats, track.analysis.downbeats, track.duration)
-        track.ref_db = zn.level_db(pcm)
 
         a = track.analysis
         track.legacy_proposed = tempo.candidates(a.beats, a.downbeats, track.duration, a.first_downbeat, default_meter)
@@ -645,10 +680,6 @@ def analyze_job(job: Job, track: Track, default_meter="4/4", preload=None, *, de
             track.key, a, sr, len(pcm), default_meter, stemcache.DrumReader(stem_keys, sr, len(pcm), job.check_cancel),
             track.legacy_proposed)
         job.check_cancel()
-        block = max(1, sr // 100)
-        chunks = pcm[:len(pcm) // block * block].reshape(-1, block, pcm.shape[1])
-        power = np.einsum("ijk,ijk->i", chunks, chunks) / (block * pcm.shape[1])
-        track.energy = np.r_[0.0, np.cumsum(power, dtype=float)]
     except Cancelled:
         raise
     except Exception as e:
@@ -3343,6 +3374,7 @@ class Window(QMainWindow):
         self.stem_cache = None  # (first sample, stems) of the current track
         self.job: Job | None = None
         self.analysis_job: Job | None = None
+        self.recent_source = {}
         self.analysis_pool = QThreadPool()
         self.analysis_pool.setMaxThreadCount(1)
         self.job_pool = QThreadPool()
@@ -4462,6 +4494,8 @@ class Window(QMainWindow):
             tight = event.size().width() < 1420
             if tight != getattr(self, "_compact_edits", None):
                 self._compact_edits = tight
+                margin = 2 if tight else 4
+                self.edit_tools.layout().setContentsMargins(6, margin, 6, margin)
                 self.edit_tools.setStyleSheet(
                     "QWidget#editTools QPushButton#tool {padding:5px 4px;}" if tight else "")
             if compact != getattr(self, "_compact_footer", False):
@@ -4728,6 +4762,10 @@ class Window(QMainWindow):
         self.mix_shortcut.setEnabled(False)
         self.mix_shortcut.toggled.connect(self._show_console)
         edit_tools.addWidget(self.mix_shortcut)
+        from . import stage
+        self.live_button = QPushButton("Live", objectName="tool", clicked=lambda: stage.open_live(self))
+        self.live_button.setStyleSheet(mode_style)
+        edit_tools.addWidget(self.live_button)
         self.session_status = None
         edit_tools.addStretch()
         for b in (glyph_button("minus", _("Отдалить"), lambda: self._zoom(2.0)),
@@ -4803,7 +4841,11 @@ class Window(QMainWindow):
                    self._icon_button("reset", _("Сбросить метроном"), self._reset_metro))
         self.click_voice = MetronomeVoice()
         v.addStretch(1)
-        v.addWidget(QLabel(_("Звук клика"), objectName="field"))
+        from . import rhythm_practice
+        self.gap = None
+        self.gap_b = QPushButton(_("Ритм…"), objectName="small", checkable=True,
+                                 clicked=lambda: rhythm_practice.edit(self))
+        studio.row(v, QLabel(_("Звук клика"), objectName="field"), None, self.gap_b)
         v.addWidget(self.click_voice)
         self.click_voice.setAccessibleName(_("Звук клика"))
         self.click_db = GainSlider(Qt.Horizontal, minimum=-12, maximum=12, minimumWidth=90, tracking=False)
@@ -5116,6 +5158,14 @@ class Window(QMainWindow):
         v.addWidget(self.editor_split, 1)
         return page
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.activity_timer.start()
+
+    def hideEvent(self, event):
+        self.activity_timer.stop()
+        super().hideEvent(event)
+
     def _activity(self):
         if self.analysis_job:
             label = _("Анализ темпа")
@@ -5150,7 +5200,6 @@ class Window(QMainWindow):
         self.activity.setMaximumWidth(190)
         self.activity.hide()
         self.activity_timer = QTimer(self, interval=450, timeout=self._activity)
-        self.activity_timer.start()
         self.reveal_b = QPushButton(objectName="small", clicked=self._reveal)
         self.reveal_b.setAccessibleName(_("Показать в Finder") if sys.platform == "darwin" else _("Показать в папке"))
         self.reveal_b.setIcon(glyph("folder", QColor("#428ee8"), 16))
@@ -5231,6 +5280,7 @@ class Window(QMainWindow):
         self.check_music_access()
 
     def _change_resource_mode(self, enabled):
+        self.recent_source = {}
         self.preloaded = None
         self._stop()
         self.conserve_resources = enabled
@@ -5555,7 +5605,8 @@ class Window(QMainWindow):
         self.bpm_spin.setToolTip(_("Открываю трек…"))
         self.show_busy(_("Открываю трек…"), _(BUSY_WHY["analysis"]), None, _("Пожалуйста, подождите…"))
         upcoming, self.preloaded = self.preloaded, None
-        self.analysis_job = Job(_open_song_job, t, self.meter_seg.value(), upcoming if upcoming and upcoming[0]==path else None)
+        self.analysis_job = Job(_open_song_job, t, self.meter_seg.value(),
+                                upcoming if upcoming and upcoming[0] == path else None, self.recent_source)
         self.analysis_job.signals.decoded.connect(self._decoded)
         self.analysis_job.signals.artwork.connect(self._set_artwork)
         self.analysis_job.signals.rhythm_ready.connect(self._analyzed)
@@ -5800,6 +5851,11 @@ class Window(QMainWindow):
         elif not t.legacy_guitar_import:
             # Explicit null distinguishes known manual edits from untracked legacy imports.
             state["guitar_import"] = None
+        from . import projects
+        try:
+            projects.archive(t.key, songs.load(t.key), automatic=True)
+        except (OSError, ValueError):
+            log.warning("Could not back up song settings")
         try:
             songs.save(t.key, state)
         except OSError:
@@ -6611,7 +6667,7 @@ class Window(QMainWindow):
         # controls retain their internal state, including a manual MIDI choice.
         for panel, switch in zip(self.click_panels, (self.count_enabled, self.click_all, self.fill), strict=True):
             for control in panel.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
-                if control is not switch and control is not self.bars_seg:
+                if control not in (switch, self.bars_seg, self.gap_b):
                     control.setEnabled(switch.isChecked())
         self.bars_seg.setEnabled(self.count_enabled.isChecked() and self.style_seg.value() != "midi")
 
@@ -6622,6 +6678,8 @@ class Window(QMainWindow):
             self._restart_preview()
 
     def _reset_metro(self):
+        self.gap = None
+        self.gap_b.setChecked(False)
         st = QSettings()
         with QSignalBlocker(self.click_voice), QSignalBlocker(self.click_db), QSignalBlocker(self.click_all):
             self.click_all.setChecked(pref_bool(DEFAULTS + "click_all", False))
@@ -6746,6 +6804,7 @@ class Window(QMainWindow):
 
     def _playback_settings(self) -> Settings:
         s = self.settings()
+        s.gap = self.gap
         if self.loop_on and self.loop and self.audition_end is None:
             s.loop_span = self.loop
             if self.loop_rate is not None:
@@ -7145,6 +7204,10 @@ class Window(QMainWindow):
         self.job = self.analysis_job = None
         if not self.sep_job:
             self.tip_timer.stop()
+        # While open, the editor already owns this PCM. On Close, retain only
+        # what fits comfortably in the current memory budget.
+        if self.pcm is None or self.pcm.nbytes > rd._dsp_budget(False, False)[1] // 2:
+            self.recent_source = {}
         self._reset_track()
         self.warning.hide()
         self.cover.icon = QIcon()
@@ -7611,6 +7674,7 @@ class Window(QMainWindow):
         self._dry_at_check = self._late_frames = 0
         self._frame_at = time.monotonic()
         self.play_timer.start(80 if self.isMinimized() and self.audition_end is None else 16)
+        self.midi_out.start()
         self._prefetch_next()
         self._enable()
         self._prepare_lead()
@@ -7905,8 +7969,16 @@ class Window(QMainWindow):
             meter.show_level(peaks, now)
 
     def _tick(self):
+        from . import reliability
+        pos = self.wave.cursor_t if self.wave.cursor_t is not None else self.wave.play_t or 0.
+        reliability.sample(pos)
         if self.player.disconnected:
             self._stop()
+            self.wave.play_t = pos
+            key = audio_devices.Route.load().output
+            if key:
+                t = self.current
+                QTimer.singleShot(1500, self, lambda: reliability.retry(self, t, pos, key))
             self.status.setText(_("Аудиопоток остановлен. Проверьте интерфейс."), error=True)
             return
         if self.isMinimized():
@@ -8007,6 +8079,7 @@ class Window(QMainWindow):
                 self._end_routine()
             return
         self._clear_output_notice()
+        self.midi_out.stop()
         self.player.stop()
         self._release_audio()
         self.play_start = None
@@ -9518,6 +9591,8 @@ class Window(QMainWindow):
             reveal(self.last_saved)
 
     def closeEvent(self, e):
+        if hasattr(self, "remote_panel"):
+            self.remote_panel.shutdown()
         self._close_studio()
         self.library_index.cancel_batch()
         self.library_index.stop()
@@ -9540,6 +9615,7 @@ class Window(QMainWindow):
         if self.analysis_job:
             self.analysis_job.cancelled.set()
         self.analysis_pool.clear()
+        self.recent_source = {}
         self.job_pool.clear()
         self.sep_pool.clear()
         self.mix_pool.clear()

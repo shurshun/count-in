@@ -253,7 +253,34 @@ jobs:
       - name: Build and test the Rust audio engine and NumPy fallback
         run: |
           uv run python packaging/build_dsp.py
-          PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md --timing-report=timing.json tests experiments/rust_audio/parity.py
+          touch "$RUNNER_TEMP/pytest-start"
+          PYTHONFAULTHANDLER=1 PYTHONPATH=build/dsp uv run python -m pytest -m 'not slow' -q --button-report=buttons.md --timing-report=timing.json tests experiments/rust_audio/parity.py
+
+      - name: Extract the crashing macOS thread after a failed test
+        if: failure() && runner.os == 'macOS'
+        run: |
+          test -f "$RUNNER_TEMP/pytest-start" || exit 0
+          uv run --no-sync python - <<'PY'
+          import json, os, time
+          from pathlib import Path
+          start = (Path(os.environ["RUNNER_TEMP"]) / "pytest-start").stat().st_mtime
+          folder = Path.home() / "Library/Logs/DiagnosticReports"
+          for attempt in range(5):
+              for path in folder.glob("[Pp]ython*.ips"):
+                  if path.stat().st_mtime < start:
+                      continue
+                  try:
+                      report = json.loads(path.read_text().split("\n", 1)[1])
+                      thread = report["threads"][report["faultingThread"]]
+                  except (ValueError, IndexError, KeyError, OSError):
+                      continue
+                  print("Native exception", report.get("exception", {}).get("type"))
+                  for frame in thread.get("frames", [])[:60]:
+                      image = report["usedImages"][frame["imageIndex"]]
+                      print(image.get("name"), frame.get("symbol"), frame.get("imageOffset"))
+                  raise SystemExit
+              time.sleep(1)
+          PY
 
       - uses: actions/cache/restore@v6
         with:

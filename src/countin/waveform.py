@@ -565,7 +565,6 @@ class Wave(QWidget):
         if self._cache[0] == key:
             return self._cache[1]
         W, H = max(int(w * dpr), 1), max(int(h * dpr), 1)
-        img = np.zeros((H, W), np.uint32)
         if self.env is not None and w > 1:
             # One peak per device pixel column, painted straight into the image: building a polygon point by
             # point in Python took 70 ms per zoom step on a six-minute song, this takes a few.
@@ -586,15 +585,20 @@ class Wave(QWidget):
             mid = H / 2
             half = np.maximum(peaks * mid * 0.92, 0.5)
             half[peaks == 0] = 0
-            rows = np.abs(np.arange(H) + 0.5 - mid)[:, None]
-            rgba = np.array([color.red(), color.green(), color.blue(), 236], np.uint8).view(np.uint32)[0]
+            rgba = np.array([color.red(), color.green(), color.blue(), 236], np.uint8).view(np.uint32)
             if self.spectrum is not None and len(self.spectrum):
                 bins = np.clip((ts[:-1] * 25).astype(int), 0, len(self.spectrum) - 1)
                 colors = np.empty((W, 4), np.uint8)
                 colors[:, :3], colors[:, 3] = self.spectrum[bins], 236
                 rgba = colors.view(np.uint32).reshape(W)
-            np.copyto(img, rgba, where=rows <= half[None, :])
-        pixels = np.ascontiguousarray(img)
+            if tone.native is not None:
+                pixels = tone.native.wave_pixels(np.ascontiguousarray(half, dtype=np.float32), rgba, H)
+            else:
+                pixels = np.zeros((H, W), np.uint32)
+                rows = np.abs(np.arange(H) + 0.5 - mid)[:, None]
+                np.copyto(pixels, rgba, where=rows <= half[None, :])
+        else:
+            pixels = np.zeros((H, W), np.uint32)
         q = QImage(pixels.data, W, H, 4 * W, QImage.Format_RGBA8888)
         pix = QPixmap.fromImage(q)
         pix.setDevicePixelRatio(dpr)

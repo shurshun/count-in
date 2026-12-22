@@ -100,7 +100,9 @@ impl Eq {
         if start != self.begin {
             let count = self.response.len();
             let steps = (start - self.begin) / hop;
-            let reset = steps <= 0 || steps >= count as i64;
+            // Exactly one history length still shares the boundary block.
+            // This includes every consecutive hop of a single-partition EQ.
+            let reset = steps <= 0 || steps > count as i64;
             let hops = if reset { count } else { steps as usize };
             let p = &mut self.plan;
             // Feed the master in increasing source order. Read the shared half
@@ -229,12 +231,31 @@ impl Mix {
         } else {
             pos
         };
+        if self.music_only() && self.pulse.is_none() {
+            let music = sum(&mut self.tracks, i, self.span);
+            return Frame {
+                music,
+                dry: music,
+                ..Frame::default()
+            };
+        }
         let mut music = if let Some(eq) = &mut self.master {
             eq.sample(i, |s| sum(&mut self.tracks, s, self.span))
         } else {
             sum(&mut self.tracks, i, self.span)
         };
         let dry = self.master.as_ref().map_or(music, |eq| eq.dry(i));
+        if self.after.is_empty()
+            && self.events.is_empty()
+            && self.guitar.is_empty()
+            && self.send.is_empty()
+        {
+            return Frame {
+                dry,
+                music: [music[0] * self.gain[0], music[1] * self.gain[1]],
+                ..Frame::default()
+            };
+        }
         let extra = sum(&mut self.after, i, self.span);
         for c in 0..2 {
             music[c] = music[c] * self.gain[c] + extra[c]
@@ -403,6 +424,7 @@ impl Offline {
     fn render(&mut self, n: usize) -> numpy::ndarray::Array2<f32> {
         let end = self.pos + n as i64;
         let start = self.next;
+        self.pending.reserve(n.saturating_sub(self.pending.len()));
         let mut until = end;
         while let Some((at, clip, _)) = self.hits.get(self.next) {
             if *at >= end {
@@ -457,17 +479,19 @@ impl Offline {
             }
         }
         let cols = if self.split { 2 } else { self.channels };
-        let mut out = Vec::with_capacity(n * cols);
-        for (j, row) in self.pending.drain(..n).enumerate() {
-            if self.split {
-                out.extend([self.click[j], (row[0] + row[1]) * 0.5]);
-            } else {
-                out.extend_from_slice(&row[..cols]);
+        let out = if self.split {
+            let mut data = Vec::with_capacity(n * 2);
+            for (click, row) in self.click.drain(..n).zip(self.pending.drain(..n)) {
+                data.extend([click, (row[0] + row[1]) * 0.5]);
             }
-        }
-        if self.split {
-            self.click.drain(..n);
-        }
+            data
+        } else if cols == 2 {
+            let data = self.pending[..n].as_flattened().to_vec();
+            self.pending.drain(..n);
+            data
+        } else {
+            self.pending.drain(..n).map(|row| row[0]).collect()
+        };
         self.pos = end;
         numpy::ndarray::Array2::from_shape_vec((n, cols), out).unwrap()
     }

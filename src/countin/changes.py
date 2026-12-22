@@ -8,6 +8,26 @@ import html
 import re
 
 RELEASES = [
+    ("0.12.18.dev180", "2026-12-22", [
+        ("**Dev.** All desktop improvements from 0.12.17 with cloud features enabled.",
+         "**Dev.** Все изменения версии 0.12.17 с поддержкой облачных функций."),
+    ]),
+    ("0.12.17", "2026-12-22", [
+        ("**Rhythm practice.** Alternate bars with and without the click. Try downbeats only or lengthen the silent part each round.",
+         "**Внутренний ритм.** Чередуйте такты с кликом и без него. Можно оставить только первую долю или увеличивать число тихих тактов с каждым повтором."),
+        ("**Library.** Filter songs by tags, tempo or key. Save versions of song settings and move audio and notes in a .countin project.",
+         "**Библиотека.** Ищите песни по тегам, темпу и тональности. Сохраняйте версии настроек и переносите аудио и заметки в проекте .countin."),
+        ("**Recording.** Compare takes blind, replace a passage from another take or pan two performances apart. Recover an interrupted recording from a checkpoint.",
+         "**Запись.** Сравнивайте дубли вслепую, заменяйте фрагмент из другого дубля или разводите две записи по панораме. После сбоя можно восстановить запись из аварийной копии."),
+        ("**Live.** Prepare a set in advance, route the click and cues separately from the main mix and follow timed lyrics in full screen.",
+         "**Live.** Подготовьте сет заранее, направьте клик и подсказки отдельно от основного микса и откройте текст песни на весь экран."),
+        ("**Control.** Schedule MIDI preset and scene changes by bar and control playback from a phone on your local network.",
+         "**Управление.** Назначайте смену MIDI-пресетов и сцен по тактам. Управляйте воспроизведением с телефона в локальной сети."),
+        ("**Effects.** Render VST3 effects and, on Mac, Audio Units before playback or export. The optional plug-in host requires separate installation.",
+         "**Эффекты.** Обрабатывайте дорожки перед прослушиванием и экспортом через VST3, а на Mac также через Audio Units. Обработчик плагинов устанавливается отдельно."),
+        ("**Audio.** Improved playback preparation and added buffer tests and diagnostics for dropouts.",
+         "**Звук.** Ускорили подготовку воспроизведения, добавили проверку размера буфера и диагностику пропусков звука."),
+    ]),
     ("0.12.17.dev179", "2026-12-19", [
         ("**Dev.** Includes the library and status bar changes from 0.12.16.",
          "**Dev.** Обновлённая библиотека и строка состояния из 0.12.16."),

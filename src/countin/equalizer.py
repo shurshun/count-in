@@ -657,7 +657,6 @@ class Equalizer(QDialog):
         self.graph.setFocus()
         self.change_track()
         self.timer = QTimer(self, interval=60, timeout=self.tick)
-        self.timer.start()
         self.finished.connect(self.finish)
         if take:
             for button in (self.spec, self.freeze, self.match):
@@ -1062,6 +1061,14 @@ class Equalizer(QDialog):
             self.temporary = False
         self.graph.update()
         self.tick()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     def tick(self):
         w = self.w

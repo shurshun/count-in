@@ -270,6 +270,8 @@ def write_parts(stage, tracks, sr, g, speed, semis, clock, output_rate, job):
         elif (frames and footprint <= budget and rd._native_tracks(xs, sr)
               and all(0 <= a <= b <= len(xs[0]) for a, b, *_ in regions)):
             batch = rd.tone.native.Stretch(xs, sr, semis, regions, workers)
+            if rd._live_streams:
+                batch.background()
             output = [rd.StreamTrack(batch, i, frames, source.shape[1]) for i in range(len(xs))]
             del batch
         elif clock:

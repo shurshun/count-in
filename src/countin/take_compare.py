@@ -98,6 +98,10 @@ def show(parent, path, guitar, sr, volume):
     label = QLabel(_("Загрузка…"), wordWrap=True)
     layout.addWidget(label)
     files = variants(path)
+    import secrets
+    secrets.SystemRandom().shuffle(files)
+    blind = QPushButton(_("Скрыть названия и спектр"), checkable=True, checked=True)
+    layout.addWidget(blind)
     keys = [QPushButton(name, checkable=True) for name in [_("Оригинал"), *"ABC"[:len(files)]]]
     play = QPushButton(_("Играть"), checkable=True, objectName="go")
     row(layout, close_button(dialog), None, *keys, None, play)
@@ -115,7 +119,10 @@ def show(parent, path, guitar, sr, volume):
         current = index
         for i, button in enumerate(keys):
             button.setChecked(i == index)
-        if index:
+        graph.setVisible(not blind.isChecked())
+        if blind.isChecked() or not index:
+            label.setText(keys[index].text())
+        elif index:
             graph.match = matches[index-1]
             graph.update()
             moves = "   ·   ".join(f"{m.kind} {m.freq:.0f} Hz {m.gain_db:+.1f} dB Q {m.q:.1f}"
@@ -146,8 +153,11 @@ def show(parent, path, guitar, sr, volume):
             button.setEnabled(True)
             button.clicked.connect(lambda checked, k=i: choose(k))
         choose(1)
+        blind.setEnabled(True)
         play.setEnabled(True)
 
+    blind.setEnabled(False)
+    blind.clicked.connect(lambda: choose(current))
     play.clicked.connect(toggle)
     task = Job(prepare, files, guitar, sr)
     task.signals.done.connect(ready, Qt.QueuedConnection)

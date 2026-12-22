@@ -62,7 +62,7 @@ class Control:
 
     def clip(self, data):
         if isinstance(data, render.StreamTrack):
-            return data.batch.clip(data.lane)
+            return data.clip()
         x = np.asarray(data)
         key = (x.ctypes.data, x.strides, x.shape, x.dtype)
         if key not in self.clips:
@@ -120,7 +120,8 @@ class Control:
                     and not any(c.solo for c in (scene.backing, scene.reference, bus.channel))):
                 plan.add("post", self.clip(bus.pulse), 0, stereo(gains.get("click", 1.)*factor, source.click_pan, channels))
         elif bus and audible and bus.click is not None and (original or not selected or "click" in selected):
-            plan.add("post", self.clip(bus.click), 0, click)
+            if len(bus.click):
+                plan.add("post", self.clip(bus.click), 0, click)
         if not audible or (bus and not scene and not original and selected == {"click"}):
             return plan
         if listen and listen != tone.MIX:
@@ -311,5 +312,12 @@ class Control:
         if self.player is not None and self.player._control is self:
             self.player._control = None
         self.poll()
+        if self.player is not None and hasattr(self.owner, "intervals"):
+            gaps, peak = self.owner.intervals()
+            calls, late, underruns, drops, maximum, errors = self.stats
+            logging.getLogger("countin").info(
+                "Play audio engine=Rust calls=%d input_overflows=%d output_underflows=%d "
+                "late=%d max_ms=%.3f errors=%d gap_2x=%d max_interval_ms=%.3f",
+                calls, drops, underruns, late, maximum / 1e6, errors, gaps, peak / 1e6)
         self.clips.clear()
         self.tapes.clear()
