@@ -86,19 +86,33 @@ class AudioSetup(QFrame):
         row(layout, close_button(dialog), None, reset, check, calibrate)
         monitor = audio.monitor
 
+        from . import reliability
+        chart = reliability.graph(dialog)
+        layout.insertWidget(2, chart)
+        log = QLabel(wordWrap=True)
+        layout.insertWidget(3, log)
+        tune = QPushButton(_("Подобрать буфер выхода"))
+        layout.insertWidget(4, tune)
+
         def show():
+            chart.update()
+            log.setText("\n".join(f"{sec//60:.0f}:{sec%60:05.2f}   IN +{i}   OUT +{o}"
+                                  for sec, i, o in list(reliability.events)[-4:]))
             stats.setText((monitor.info or "—") + f"   ·   CPU {monitor.cpu:.1%}\n" +
                           _("Пропуски на выходе {a}  ·  Потери входа {b}", a=monitor.underruns, b=monitor.drops))
 
         def clear():
             monitor.reset()
+            reliability.events.clear()
+            reliability.history.clear()
+            reliability.previous = None
             for dev in self.items:
                 if dev.key == route.output:
                     QSettings().remove(audio_probe.key(route, route.rate or dev.rate))
             message.clear()
             show()
 
-        def run(loopback):
+        def run(loopback, auto=False):
             if Player.streams:
                 message.setText(_("Остановите воспроизведение перед тестом."))
                 return
@@ -109,7 +123,7 @@ class AudioSetup(QFrame):
                                         QMessageBox.No) != QMessageBox.Yes:
                     return
             from PySide6.QtCore import QEventLoop
-            task = Job(audio_probe.test, route, loopback)
+            task = Job(audio_probe.choose_buffer if auto else audio_probe.test, route, loopback)
             loop = QEventLoop()
             result, errors = [], []
             task.signals.done.connect(result.append)
@@ -126,6 +140,10 @@ class AudioSetup(QFrame):
                 dialog.setEnabled(True)
             if errors:
                 message.setText(errors[0])
+            elif auto and result:
+                self.buffer.setCurrentIndex(self.buffer.findData(result[0]))
+                self.pending()
+                message.setText(_("Проверено без сигнала. Буфер {n}. Нажмите «Применить».", n=result[0]))
             elif result and result[0]:
                 rate, total, extra = result[0]
                 QSettings().setValue(audio_probe.key(route, rate), extra)
@@ -139,6 +157,7 @@ class AudioSetup(QFrame):
                 message.setText(f"Wet {ms:+.2f} ms")
         reset.setToolTip(_("Сбросить счётчики и поправку Wet этого маршрута"))
         reset.clicked.connect(clear)
+        tune.clicked.connect(lambda: run(False, True))
         check.clicked.connect(lambda: run(False))
         calibrate.setEnabled(bool(route.input and route.wet and route.send))
         calibrate.clicked.connect(lambda: run(True))

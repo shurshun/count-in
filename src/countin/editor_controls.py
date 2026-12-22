@@ -264,8 +264,18 @@ class Meter(QWidget):
 
     def _display(self, level, held):
         if (level, held) != (self.level, self.held):
+            for i, (old, new, peak, mark) in enumerate(zip(self.level, level, self.held, held)):
+                if (old, peak) == (new, mark) or not self.isVisible():
+                    continue
+                step = self.width() / self.SEGMENTS
+                if old != new:
+                    left, right = sorted((old, new))
+                    self.update(int(left*step), 4*i, math.ceil(right*step)-int(left*step), 3)
+                if peak != mark:
+                    for at in (peak, mark):
+                        if at:
+                            self.update(int((at-1)*step), 4*i, math.ceil(step)+1, 3)
             self.level, self.held = level, held
-            self.update()
 
     def show_level(self, peaks, now):
         if self.muted:

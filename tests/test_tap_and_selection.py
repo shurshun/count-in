@@ -1877,7 +1877,9 @@ def test_switches_keep_controls_and_wave_in_place(wave_window):
             for panel, toggle in zip(w.click_panels, switches):
                 assert toggle.isEnabled()
                 for child in panel.findChildren(gui.QWidget, options=Qt.FindDirectChildrenOnly):
-                    if child is not toggle:
+                    if child is w.gap_b:
+                        assert child.isEnabled()  # Can start a drill with the metronome off.
+                    elif child is not toggle:
                         assert child.isEnabled() == toggle.isChecked()
             assert w.settings().click_voice == "stick" and w.click_db.value() == -7
         assert all(toggle.isChecked() for toggle in switches)
@@ -3314,7 +3316,9 @@ def test_take_source_switch_preserves_audio_clock(wave_window, tmp_path, monkeyp
         stream = output.current
         for _ in range(5):
             stream.read()
-        QTest.qWait(90)
+        from PySide6.QtTest import QSignalSpy
+        tick = QSignalSpy(panel.findChild(QTimer, "takeTransport").timeout)
+        assert tick.wait(2000)
         for button in (wet, di, di, wet, wet, di):
             before = player.pos, player.frames_played, player._transport_revision
             _press(button)
@@ -3568,10 +3572,8 @@ def test_studio_controls(wave_window, reamp_deck, monkeypatch, tmp_path):
                lambda d: _press(_button(d, "Отмена")))
         assert not export.exists()
     _press(_button(panel, "Экспорт WAV"))
-    for _ in range(200):
-        QTest.qWait(10)
-        if export.exists():
-            break
+    # The modal export accepts only after publishing the complete file.
+    assert export.exists()
     import soundfile as sf
     assert sf.info(export).frames == wave.frames
     _press(_button(panel, "Только дубль"))
@@ -4327,3 +4329,34 @@ def test_record_wet_spread_stereo_and_restore(wave_window, tmp_path, monkeypatch
         w._set_mode("play")
         assert not spread.isChecked() and w.pans["guitar"].preview_pan is None
         assert w.pans["guitar"].value() == 15 and mine.value() == 32
+
+
+def test_local_pro_panels(wave_window, mixer_theme, qt_app, tmp_path, monkeypatch):
+    from countin import audio_setup, remote, projects, fx_rack, midi_out
+    from PySide6.QtCore import QTimer
+    w = wave_window
+    monkeypatch.setattr(songs,"folder",lambda:tmp_path/"songs")
+    w.current.key = "a"*32
+    w.resize(1280,720)
+    QTest.qWait(35)
+    setup = audio_setup.AudioSetup(w)
+    visited = []
+
+    def close_active():
+        dialog = qt_app.activeModalWidget()
+        if dialog:
+            visited.append(dialog.windowTitle())
+            dialog.reject()
+    for fn in [w.gap_b.click, setup.diagnostics, lambda: projects.versions(w),
+               lambda: midi_out.edit(w), lambda: fx_rack.edit(w), w.live_button.click]:
+        QTimer.singleShot(50, close_active)
+        fn()
+        qt_app.processEvents()
+    assert len(visited)==6
+    assert not w.gap_b.isChecked()
+    remote.open_panel(w)
+    w.remote_panel.close()
+    QTest.qWait(5)
+    remote.open_panel(w)
+    assert w.remote_panel.isVisible()
+    w.remote_panel.close()

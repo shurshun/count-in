@@ -63,6 +63,10 @@ The app follows the system appearance and has a dark theme too.
 
 The app remembers what you set for each song and brings it back when the song opens again. Several songs opened at once make a set list.
 
+### PluginHost (optional)
+
+For offline VST3 effects on Windows or macOS and Audio Units on macOS, install [uv](https://docs.astral.sh/uv/), download [setup_fx.py](https://github.com/shurshun/count-in/blob/v0.12.17/packaging/setup_fx.py) and run `uv run setup_fx.py` from the download folder. This creates a separate Python 3.12 environment for your account. Install only trusted plug-ins. Open Practice → FX · VST3 / AU and apply the chain before playback or export.
+
 ### Keys
 
 | Key | What it does |
@@ -161,6 +165,8 @@ uv run countin-verify out.mp3 --last-click 2.22526   # where the last click actu
 ### Tests
 
 ```bash
+uv run python packaging/build_dsp.py  # incremental Rust build
+PYTHONPATH=build/dsp uv run pytest -q tests/test_audio_devices.py tests/test_tap_and_selection.py -k 'studio or record or reamp or take_source_switch'
 uv run pytest -m 'not slow'    # fast
 uv run pytest                  # including a neural network run
 ```
@@ -254,6 +260,10 @@ ZIP остаются для автообновлений. В библиотек�
 8. Нажмите «Сохранить» или ⌘S. По умолчанию файл ложится рядом с исходником, а Finder или Проводник открывается с ним; это отключается в настройках. Окно сохранения предлагает бэктрек одним файлом или мультитрек для DAW. Один файл пишется в формате исходника, MP3, FLAC, ALAC или WAV, по желанию с ровной громкостью −14 LUFS или как микс для сцены с кликом слева и музыкой справа. В мультитреке лежат дорожки в WAV, сетка кликов и темповая карта в MIDI и по желанию клик отдельным WAV, все с первого такта. Имя файла или папки видно до сохранения.
 
 Программа помнит, что вы настроили в каждой песне, и возвращает это при следующем открытии. Несколько песен, открытых сразу, становятся сет-листом.
+
+#### PluginHost (по желанию)
+
+Для предварительной обработки эффектами VST3 на Windows и macOS или Audio Units на Mac установите [uv](https://docs.astral.sh/uv/), скачайте [setup_fx.py](https://github.com/shurshun/count-in/blob/v0.12.17/packaging/setup_fx.py) и выполните `uv run setup_fx.py` в папке загрузки. Скрипт создаст отдельное окружение Python 3.12 для вашей учётной записи. Используйте только доверенные плагины. В меню «Репетиция → FX · VST3 / AU» примените цепочку перед прослушиванием или экспортом.
 
 #### Клавиши
 
@@ -353,6 +363,8 @@ uv run countin-verify out.mp3 --last-click 2.22526   # проверка, где 
 #### Тесты
 
 ```bash
+uv run python packaging/build_dsp.py  # пересобирает только изменения
+PYTHONPATH=build/dsp uv run pytest -q tests/test_audio_devices.py tests/test_tap_and_selection.py -k 'studio or record or reamp or take_source_switch'
 uv run pytest -m 'not slow'    # быстрые
 uv run pytest                  # вместе с прогоном нейросети
 ```

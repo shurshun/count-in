@@ -179,6 +179,10 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     stem cache, clipped samples, preview state). Output time runs at s.speed.
     """
     clicks = clicks_for(track, s)
+    layer = getattr(track, "fx", None)
+    if layer:
+        pcm = layer[0]
+        original_only = False
     dur = len(pcm) / sr
     edits = audible_edits(track, s)
     clock = timeline.Timeline(dur, s.speed, edits, track.cut_fade_ms) if edits else None
@@ -214,7 +218,7 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     if memo is not None and memo[0] == full_key:
         full_audio = memo[1:3]
         metrics.record("audio-ram-hit")
-    if stretch and full_audio is None and track.key and not track.fades and track.extra is None and not separate:
+    if stretch and full_audio is None and track.key and not layer and not track.fades and track.extra is None and not separate:
         # Prefix and full render must use the same floating-point contract.
         disk, length = playback_entry(track, sr, i0, i1, s, edits, names, clock, cached, audio_memo, job.check_cancel)
         if audio_memo.get("miss") != disk:
@@ -283,6 +287,8 @@ def preview_job(job: Job, track: Track, s: Settings, pcm: np.ndarray, sr: int, c
     else:
         win = [replace(c, time=(c.time - lo_t) / s.speed) for c in clicks if first - 0.35 <= c.time < end]
     song, part = pcm[i0:i1], dict(part or {})
+    if layer:
+        part.update({k: x[i0:i1] for k, x in layer[1].items()})
     if track.extra is not None:
         song = song + track.extra[i0:i1]
     if full_audio is None and short_audio is None:
@@ -426,7 +432,8 @@ def _render_to_cache(job, path, length, song, parts, clock, sr, start, end, sett
         return playback_cache.read(path, names, song.shape[1], length)
 
 
-def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cancel=None, *, urgent=False, stream_at=None):
+def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cancel=None, *,
+                    urgent=False, stream_at=None, device_rate=0, offline=False):
     # Stretch phases separately and rebuild the result so live stem subtraction still cancels.
     tracks = [*part.values(), song]
     native = (bool(part) and hasattr(tone.native, "stem_sum") and rd._native_tracks(tracks, sr)
@@ -438,7 +445,8 @@ def stretch_preview(song, part, clock, sr, start, end, speed, semis, check_cance
     if urgent and stream_at is not None:
         regions = (list(clock.stretch_regions(sr, start, end)) if clock else
                    [(0, len(song), speed, round(len(song) / speed), 0, 0)])
-        streaming = rd.stream_preview(tracks, sr, semis, regions, stream_at, check_cancel, subtract_stems=native)
+        streaming = rd.stream_preview(tracks, sr, semis, regions, stream_at, check_cancel,
+                                      subtract_stems=native, device_rate=device_rate, offline=offline)
         if streaming is not None:
             return streaming[0], dict(zip(part, streaming[1]))
     if native:

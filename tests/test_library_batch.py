@@ -365,7 +365,13 @@ def test_library_selection_menu_and_resize(wave_window, tmp_path, monkeypatch, m
     assert d.grid.count() == 1 and not d.paths() and not d.load.isEnabled()
     d.search.clear()
     assert d.grid.count() == 3 and not d.paths()
-    d.cover_size.setValue(150)
+    d.cover_size.setValue(140)
+    d.cover_size.setSliderDown(True)
+    for size in range(141, 151):
+        d.cover_size.setValue(size)
+    assert d.grid.gridSize().width() == 233 and d.cover_timer.isActive()
+    d.cover_size.setSliderDown(False)
+    assert not d.cover_timer.isActive()
     assert QSettings().value("library/coverSize", type=int) == 150
     assert d.grid.gridSize().width() == 243
 

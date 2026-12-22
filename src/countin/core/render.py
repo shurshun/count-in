@@ -276,13 +276,23 @@ class StreamTrack:
     dtype = np.dtype("float32")
     ndim = 2
 
-    def __init__(self, batch, lane, frames, channels):
+    def __init__(self, batch, lane, frames, channels, offset=0):
+        self.offset = offset
         self.batch, self.lane = batch, lane
         self.shape = frames, channels
         self.nbytes = frames * channels * self.dtype.itemsize
 
     def __len__(self):
         return self.shape[0]
+
+    def window(self, span):
+        a, b, step = span.indices(len(self))
+        if step != 1:
+            raise ValueError("non-contiguous audio window")
+        return StreamTrack(self.batch, self.lane, max(0, b-a), self.shape[1], self.offset+a)
+
+    def clip(self):
+        return self.batch.clip(self.lane, self.offset, self.offset + len(self))
 
     def __array__(self, dtype=None, copy=None):
         data = self[:]
@@ -298,6 +308,7 @@ class StreamTrack:
             rest = (slice(None), *index[1:]) if isinstance(index, tuple) else slice(None)
         else:
             a, b, rest = 0, len(self), index
+        a, b = a + self.offset, b + self.offset
         _wait_stretch(self.batch, b, None)
         return self.batch.read(self.lane, a, b)[rest]
 
@@ -316,24 +327,32 @@ def _native_tracks(parts, sr):
             and all(x.shape == parts[0].shape and x.dtype == np.float32 for x in parts))
 
 
-def stream_preview(parts, sr, semis, regions, cursor, check_cancel, *, subtract_stems=False):
+def stream_preview(parts, sr, semis, regions, cursor, check_cancel, *, subtract_stems=False, device_rate=0,
+                   offline=False):
     frames = sum(region[3] for region in regions)
     if (not frames or not _native_tracks(parts, sr)
             or not semis and all(region[2] == 1 for region in regions)):
         return None
-    workers, budget = _dsp_budget(_limited_dsp.get(), True)
+    workers, budget = _dsp_budget(_limited_dsp.get(), True, bool(device_rate), not device_rate and not offline)
     channels = parts[0].shape[1]
-    if (parts[0].nbytes + frames * channels * 4) * len(parts) > budget:
+    required = (parts[0].nbytes + frames * channels * 4) * len(parts)
+    if device_rate and device_rate != sr:
+        required += round(frames * device_rate / sr) * channels * 4 * len(parts)
+    if required > budget:
         return None
     batch = (tone.native.Stretch(parts, sr, semis, regions, workers, subtract_stems=True)
              if subtract_stems else tone.native.Stretch(parts, sr, semis, regions, workers))
-    # Resource-saving mode keeps the full lead even if the initial burst is fast.
-    at = round(cursor * sr)
-    if _limited_dsp.get() or workers == 1:
-        _wait_stretch(batch, min(frames, at + sr * 7 // 4), check_cancel)
-    while not batch.prime(at):
-        if check_cancel:
-            check_cancel()
+    # FileMix waits for the exact pages of each block. It can open the encoder
+    # and build the click bus while the first block is still being stretched.
+    if not offline:
+        at = round(cursor * sr)
+        # Playback promises a third of a second at the new cursor, even if
+        # the producer's first throughput probe succeeds earlier.
+        lead = sr * 7 // 4 if _limited_dsp.get() or workers == 1 else sr // 3
+        _wait_stretch(batch, min(frames, at + lead), check_cancel)
+        while not batch.prime(at):
+            if check_cancel:
+                check_cancel()
     if check_cancel:
         check_cancel()
     # The extra lane sums the residual and the stems in their original order.
@@ -341,11 +360,106 @@ def stream_preview(parts, sr, semis, regions, cursor, check_cancel, *, subtract_
     return song, [StreamTrack(batch, i, frames, channels) for i in range(len(parts)-1)]
 
 
+def _pump_studio(sink, tracks, sr, rate, semis, regions, workers):
+    # One continuous HQ filter per lane. No Python work on the device thread.
+    filters = ([soxr.ResampleStream(sr, rate, tracks[0].shape[1], dtype="float32")
+                for _ in tracks] if sr != rate else None)
+
+    def convert(i, page, last):
+        return filters[i].resample_chunk(page, last=last) if filters else page
+
+    try:
+        sink.pump(tracks, sr, semis, regions, workers, convert)
+    except Exception:
+        import logging
+        logging.getLogger("countin").exception("Studio audio preparation failed")
+
+
+def studio_stream(song, parts, sr, rate, semis, regions, check_cancel, cursor=0.):
+    """Render immutable input views directly into a single device-rate cache."""
+    import logging
+    import time
+    from ..diagnostics import metrics
+
+    tracks = [*parts.values(), song]
+    if (sr < 8000 or not _native_tracks(tracks, sr) or song.shape[1] > 2
+            or not all(x.flags.c_contiguous for x in tracks)):
+        return None
+    n = sum(piece[3] for piece in regions)
+    if n < 3 * sr:
+        return None
+    frames = int(n * rate / sr + .5)
+    workers, budget = _dsp_budget(_limited_dsp.get(), True, True)
+    required = frames * song.shape[1] * 4 * len(tracks)
+    # Even the serial fallback keeps every output lane. Bound scratch space
+    # separately so memory pressure cannot force a larger double render.
+    label = f"studio {sr}->{rate}Hz {len(tracks)} lanes {workers} workers {required>>20}/{budget>>20}MiB"
+    if required > max(budget, 768 << 20):
+        logging.getLogger("countin").info("%s full render", label)
+        metrics.record("studio-full")
+        return None
+    if check_cancel:
+        check_cancel()
+    begin = time.monotonic()
+    batch, sink = tone.native.Stretch.converted(song.shape[1], rate, frames, len(tracks))
+    threading.Thread(target=_pump_studio, args=(sink, tracks, sr, rate, semis, regions, workers),
+                     name="countin-studio").start()
+    del sink
+    while not batch.prime(round(cursor*rate)):
+        if check_cancel:
+            check_cancel()
+    if check_cancel:
+        check_cancel()
+    metrics.record("studio-prime", begin)
+    logging.getLogger("countin").info("%s streaming %.1fms", label, (time.monotonic()-begin)*1000)
+    converted = [StreamTrack(batch, i, frames, song.shape[1]) for i in range(len(tracks))]
+    return converted[0], dict(zip(parts, converted[1:]))
+
+
+def _convert_pages(sink, tracks, sr, rate):
+    # The converters retain their filter histories across page boundaries.
+    # The Rust reader only exposes complete pages shared by all tracks.
+    converters = [soxr.ResampleStream(sr, rate, x.shape[1], dtype="float32") for x in tracks]
+    for start in range(0, len(tracks[0]), 32768):
+        stop = min(start + 32768, len(tracks[0]))
+        for lane, (x, converter) in enumerate(zip(tracks, converters)):
+            if sink.cancelled:
+                return
+            block = converter.resample_chunk(x[start:stop], last=stop == len(x))
+            sink.push(lane, block)
+
+
+def studio_convert(music, parts, sr, rate, check_cancel, cursor=0):
+    """Feed device-rate pages ahead of the duplex cursor, off the audio thread."""
+    tracks = [music, *parts.values()]
+    frames = int(len(music) * rate / sr + .5)
+    channels = music.shape[1]
+    if (sr == rate or sr < 8000 or channels > 2 or len(music) < sr * 3
+            or not hasattr(getattr(tone.native, "Stretch", None), "converted")
+            or not _native_tracks(tracks, sr)):
+        return None
+    _, budget = _dsp_budget(_limited_dsp.get(), True, True)
+    if frames * channels * 4 * len(tracks) > budget:
+        return None
+    batch, sink = tone.native.Stretch.converted(channels, rate, frames, len(tracks))
+    threading.Thread(target=_convert_pages, args=(sink, tracks, sr, rate),
+                     name="countin-device-rate", daemon=True).start()
+    del sink
+    while not batch.prime(round(cursor*rate)):
+        if check_cancel:
+            check_cancel()
+    if check_cancel:
+        check_cancel()
+    converted = [StreamTrack(batch, i, frames, channels) for i in range(len(tracks))]
+    return converted[0], dict(zip(parts, converted[1:]))
+
+
 class Preroll:
     """A long playback buffer with implicit leading silence, read in callback-sized slices."""
 
     def __init__(self, song, pad):
         self.song, self.pad = song, pad
+        self.dtype = song.dtype
         self.shape = (len(song) + pad, song.shape[1])
 
     def __len__(self):
@@ -493,14 +607,19 @@ def _stretch_storage(parts, speed, check_cancel, urgent):
 _live_streams = set()
 
 
-def _dsp_budget(limited, urgent):
+def _dsp_budget(limited, urgent, studio=False, preview=False):
     """Reserve capacity for audio/UI. Constrain the number of live processes on small machines."""
     import os
 
     cores = os.cpu_count() or 2
     workers = min(3 if urgent else 6, max(1, cores - 1))
+    # During a Play switch each stem needs the same prefix at the new speed.
+    # Reserve three cores and let Stretch.prime throttle after the initial lead.
+    if preview and not limited and cores >= 8:
+        workers = min(6, cores - 3)
     if not urgent and _live_streams:
-        workers = min(workers, max(1, min(2, cores // 4)))
+        workers = 1
+    studio = studio and not limited and not _stretch_memory_in_use
     budget = 384
     if limited:
         workers = min(workers, 1 if cores <= 4 else 2)
@@ -515,11 +634,13 @@ def _dsp_budget(limited, urgent):
             status = MemoryStatus()
             status.length = c.sizeof(status)
             if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(status)):
+                if studio:
+                    budget = min(2048, status.total // (8 * 1024**2))
                 budget = min(budget, status.available // (4 * 1024**2))
                 workers = min(workers, max(1, status.available // (768 * 1024**2)))
         elif (sys.platform == "darwin" and cores >= 8 and
               os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >= 16 * 1024**3):
-            budget = 512
+            budget = 2048 if studio else 512
         elif os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 8 * 1024**3:
             workers, budget = min(workers, 2), 192
     except (OSError, AttributeError, ValueError):
@@ -601,6 +722,8 @@ def stretch_many(parts: list[np.ndarray], sr: int, speed: float, semis: float = 
         if check_cancel:
             check_cancel()
         batch = tone.native.Stretch(parts, sr, semis, [(0, len(parts[0]), speed, frames, 0, 0)], workers)
+        if not urgent and _live_streams:
+            batch.background()
         _wait_stretch(batch, frames, check_cancel)
         return [batch.read(i, 0, frames) for i in range(len(parts))]
 
