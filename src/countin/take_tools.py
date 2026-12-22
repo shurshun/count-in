@@ -28,14 +28,23 @@ def combine(base, donor, left, right, rate, *, double=False, spread=100):
     return out
 
 
+def read_aligned(path):
+    from .takes import aligned
+    audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    shift = int(editor.notes(path).get("shift", 0))
+    if shift:
+        audio = aligned(audio, -round(shift*rate/1000), len(audio))
+    return audio, rate
+
+
 def compose(job, base, donor, bounds, double=False, spread=100):
     speed, offset = editor.timing(base)
     if (base == donor or base.parent != donor.parent or editor.timing(donor) != (speed, offset)
             or editor.notes(base).get("timeline") != editor.notes(donor).get("timeline")):
         raise ValueError(_("Нужны разные дубли одного фрагмента с одинаковой скоростью."))
-    x, sr = sf.read(base, dtype="float32", always_2d=True)
+    x, sr = read_aligned(base)
     job.check_cancel()
-    y, rate = sf.read(donor, dtype="float32", always_2d=True)
+    y, rate = read_aligned(donor)
     if sr != rate or editor.wet_only(base) != editor.wet_only(donor) or x.shape != y.shape:
         raise ValueError(_("Длина, входы и частота дублей должны совпадать."))
     if double and not editor.wet_only(base) and x.shape[1] > 1:
@@ -58,7 +67,7 @@ def compose(job, base, donor, bounds, double=False, spread=100):
         tmp.unlink(missing_ok=True)
 
 
-def batch(job, path, programs, config, route, gain, trim, bounds):
+def batch(job, path, programs, config, route, gain, trim, bounds, completed=None):
     import rtmidi
     from .takes import open_session, save_take
     if not (route.wet and route.send and config.get("port")) or editor.wet_only(path):
@@ -67,12 +76,13 @@ def batch(job, path, programs, config, route, gain, trim, bounds):
         raise ValueError("PC 0…127")
     speed, offset = editor.timing(path)
     lo, hi = bounds
-    audio, rate = sf.read(path, start=lo, stop=hi, dtype="float32", always_2d=True)
-    dry = audio[:,0].copy()
+    audio, rate = read_aligned(path)
+    dry = audio[lo:hi,0].copy()
+    del audio
     music = np.zeros((len(dry),2), np.float32)
     port = rtmidi.MidiOut()
     port.open_port(port.get_ports().index(config["port"]))
-    results = []
+    results = [] if completed is None else completed
     try:
         for program in programs:
             job.check_cancel()

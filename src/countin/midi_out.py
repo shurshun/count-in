@@ -22,7 +22,11 @@ def grid(bars):
             tick += step
     if times and bars[-1].end > times[-1]:
         times.append(bars[-1].end)
-        pulses.append(tick)
+        period = bars[-1].pulse
+        if not period and len(bars[-1].beats) >= 2:
+            period = bars[-1].beats[-1] - bars[-1].beats[-2]
+        fraction = min(1., (times[-1]-times[-2])/period) if period and period > 0 else 1.
+        pulses.append(pulses[-1] + fraction*step)
     return times, pulses
 
 
@@ -47,6 +51,9 @@ class Sequence:
             return []
         self.last = pos
         packets = []
+        if self.tick is not None and pos < self.times[0]:
+            packets.append([0xfc])
+            self.tick = None
         index = bisect_right(self.cues, (pos, 128, 128))
         if jump or index != self.current:
             self.current = index

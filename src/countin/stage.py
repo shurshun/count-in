@@ -67,7 +67,20 @@ def prepare(job, t, pcm, sr, s, stems, target, destination, words, voices, midi)
     if not np.isfinite(data).all() or not len(data):
         raise ValueError("Live · invalid audio")
     times, ticks = midi_out.grid(t.bars)
-    mapped = [(at(sec), tick) for sec, tick in zip(times,ticks) if clock.contains(sec)]
+    # Carry only the ticks in audible source intervals across a cut.
+    mapped = []
+    kept = 0.
+    if len(times) > 1:
+        for a, b, _rate, _start, _end in clock.pieces:
+            a, b = max(a, times[0]), min(b, times[-1])
+            if a >= b:
+                continue
+            points = [a, *times[bisect_right(times,a):bisect_right(times,b)], b]
+            values = np.interp(points, times, ticks)
+            for sec, value in zip(points, values):
+                if not mapped or at(sec) > mapped[-1][0]:
+                    mapped.append((at(sec), float(kept + value - values[0])))
+            kept += values[-1]-values[0]
     seq = midi_out.Sequence(t.bars, midi, 1, True)
     meta = dict(title=t.path.stem, key=t.key, rate=target, frames=len(data), markers=markers,
                 words=[(at(sec), line) for sec,line in words if clock.contains(sec)],
@@ -116,6 +129,12 @@ class Set:
     def location(self):
         i = min(len(self.clips)-1, bisect_right(self.ends,self.position))
         return i, (self.position-self.start(i))/self.rate
+
+    def audible(self, lag):
+        pos, span = self.position, self.loop
+        if span and span[0] <= pos <= span[1] and span[1] > span[0]:
+            return span[0] + (pos - lag - span[0]) % (span[1]-span[0])
+        return max(0, pos-lag)
 
     def read(self, frames):
         pos = self.position
@@ -380,7 +399,7 @@ def open_live(w):
             end()
             return
         playlist = running.playlist
-        audible = max(0, playlist.position-round(running.delay*playlist.rate))
+        audible = playlist.audible(round(running.delay*playlist.rate))
         index = min(len(playlist.meta)-1, bisect_right(playlist.ends, audible))
         sec = (audible-playlist.start(index))/playlist.rate
         meta = playlist.meta[index]
@@ -428,7 +447,7 @@ def open_live(w):
             send = preferred.send if dev.key==preferred.output else 0
             active = routes(buses, selected, send)
             sd = audio.driver()
-            width, _, mapping = audio.mapping(sd,selected,active)
+            width, _slots, mapping = audio.mapping(sd,selected,active)
             sd.check_output_settings(device=selected.index, channels=width, samplerate=hz,
                                      dtype="float32", extra_settings=mapping)
             playlist = Set(paths(),hz)

@@ -17,3 +17,12 @@ def test_midi_output_seek_and_loop():
 def test_midi_compound_meter():
     seq = Sequence([Bar(0, 1.5, [0, .75], "6/8")], [], 1, True)
     assert sum(p == [248] for i in range(150) for p in seq.messages(i*.01)) == 72
+
+
+def test_partial_tail_and_seek_to_preroll():
+    seq = Sequence([Bar(1, 2.25, [1, 1.5, 2], pulse=.5)], [], 1, True)
+    assert seq.pulses == [0, 24, 48, 60]
+    assert seq.messages(1) == [[242, 0, 0], [250], [248]]
+    assert seq.messages(.99) == []
+    assert seq.messages(.3) == [[252]]
+    assert seq.messages(1) == [[242, 0, 0], [250], [248]]
