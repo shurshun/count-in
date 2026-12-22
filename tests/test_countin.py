@@ -516,7 +516,8 @@ def test_update_helper_swaps_the_bundle_after_the_app_exits(tmp_path):
     assert (root / "lib" / "v").read_text() == "old"  # still waiting for the app
     app.wait()
     for _ in range(100):
-        if (root / "lib" / "v").read_text() == "new" and not stage.exists():
+        # The helper renames root twice before deleting the staging directory.
+        if not stage.exists() and (root / "lib" / "v").is_file() and (root / "lib" / "v").read_text() == "new":
             break
         time.sleep(0.2)
     log = update.HELPER_LOG.read_text(errors="replace") if update.HELPER_LOG.exists() else ""

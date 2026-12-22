@@ -57,6 +57,28 @@ def test_device_transport(frames, inputs):
     assert elapsed > 0
 
 
+def test_master_eq_from_aligned_seek_across_single_partition_hops():
+    import sounddevice as sd
+
+    ffi = sd._ffi
+    x = np.random.default_rng(182).uniform(-.25, .25, (8192, 2)).astype("f")
+    h = np.hanning(129)
+    h /= h.sum()
+    plan = _countin_dsp.MixPlan(len(x), 0, (.5, .75), (1., 1.))
+    plan.add("music", _countin_dsp.Clip(x), 0, (1., 1.))
+    plan.master(h)
+    device = _countin_dsp.DeviceCallback(128, 0, 2, RATE)
+    device.publish(plan, len(x), RATE, [0, 1], 1., transport=(1, 1024, 0, 0, False))
+    fn, data = device.address()
+    callback = ffi.cast("PaStreamCallback*", fn)
+    times = ffi.new("PaStreamCallbackTimeInfo*")
+    result = np.empty((6144, 2), "f")
+    for block in np.split(result, 48):
+        assert callback(ffi.NULL, ffi.from_buffer(block), 128, times, 0, ffi.cast("void *", data)) == 0
+    reference = np.stack([np.convolve(lane, h, "same") for lane in x.T], axis=1)
+    np.testing.assert_allclose(result, reference[1024:7168] * [.5, .75], atol=1e-7)
+
+
 def test_device_rejects_invalid_buffers():
     import sounddevice as sd
     ffi = sd._ffi
@@ -250,6 +272,40 @@ class Port:
         assert self.callback(ffi.NULL if x is None else ffi.from_buffer(x), ffi.from_buffer(self.out),
                              self.frames, self.time, 0, self.data) == int(final)
         return self.out.copy()
+
+
+def test_device_gap_is_not_an_underflow(caplog):
+    import time
+
+    p = Player()
+    p.sr, p.src = RATE, (np.full((2048, 2), .1, "f"), {})
+    port = Port(128, 0, 2, player=p)
+    try:
+        port.read()
+        assert port.owner.intervals() == (0, 0)
+        time.sleep(.018)
+        port.read()
+        gaps, maximum = port.owner.intervals()
+        assert gaps == 1 and maximum >= 10_000_000
+        assert port.owner.stats()[2:4] == (0, 0)
+    finally:
+        with caplog.at_level("INFO", logger="countin"):
+            port.control.close()
+    assert "gap_2x=1 max_interval_ms=" in caplog.text
+
+
+def test_six_lane_speed_switch_matches_offline():
+    from countin.preview import stretch_preview
+
+    x = np.random.default_rng(182).normal(0., .05, (5 * RATE + 31, 2)).astype("f")
+    parts = {str(i): x * (.025 * i) for i in range(1, 6)}
+    mix, lanes = stretch_preview(x, parts, None, RATE, 0., len(x)/RATE, .9, 0.,
+                                 urgent=True, stream_at=1.75)
+    assert mix.batch.ready >= round(1.75 * RATE) + RATE // 3
+    expected, offline = stretch_preview(x, parts, None, RATE, 0., len(x)/RATE, .9, 0.)
+    np.testing.assert_array_equal(mix[:], expected)
+    for name, lane in lanes.items():
+        np.testing.assert_array_equal(lane[:], offline[name])
 
 
 @pytest.mark.parametrize("frames", [128, 256])

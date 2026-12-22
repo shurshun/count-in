@@ -351,3 +351,119 @@ def test_rate_conversion_drains_the_last_note():
         if p.finished:
             break
     assert p.finished and out[4780, 0] > .2 and not out[-256:].any()
+
+
+@pytest.mark.parametrize("source,device", [(44100, 48000), (96000, 44100), (48000, 44100)])
+def test_studio_pages_match_soxr_and_native_window(source, device):
+    import soxr
+    from countin.core import render, tone
+    from countin import preview
+
+    if tone.native is None:
+        pytest.skip("native mixer")
+    n = 4*source + 311
+    x = np.random.default_rng(180).uniform(-.1, .1, (n, 2)).astype("f")
+    song, parts = preview.stretch_preview(x, {"guitar": x*.25}, None, source, 0.,
+                                          n/source, .9, 0., urgent=True, stream_at=0., device_rate=device)
+    assert isinstance(song, render.StreamTrack)
+    y, layers = render.studio_convert(song, parts, source, device, None)
+    for lane, original in [(y, song), (layers["guitar"], parts["guitar"])]:
+        expected = soxr.resample(original[:], source, device)
+        np.testing.assert_allclose(lane[:], expected, atol=1e-6)
+        region = lane.window(slice(123, -99)).window(slice(40, 20040))
+        np.testing.assert_array_equal(region[:], lane[163:20163])
+        plan = tone.native.MixPlan(len(region), 0, (1., 1.), (0., 0.))
+        plan.add("music", region.clip(), 0, (1., 1.))
+        out = tone.native.Offline(plan, 2, False, .98, 1.).read(len(region))
+        np.testing.assert_allclose(out, expected[163:20163], atol=1e-6)
+
+
+def test_incomplete_conversion_cancels_without_blocking_reader():
+    from countin.core import tone
+
+    if tone.native is None:
+        pytest.skip("native mixer")
+    batch, sink = tone.native.Stretch.converted(2, 48000, 8192, 2)
+    block = np.ones((4096, 2), "f")
+    sink.push(0, block)
+    assert batch.ready == 0
+    sink.push(1, block)
+    assert batch.ready == 4096
+    with pytest.raises(ValueError):
+        batch.clip(0, 0, 8193)
+    del sink
+    with pytest.raises(RuntimeError):
+        batch.wait(8192)
+    batch, sink = tone.native.Stretch.converted(2, 48000, 8192, 2)
+    clip = batch.clip(0)
+    del batch
+    assert not sink.cancelled
+    del clip
+    assert sink.cancelled
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_studio_count_in_matches_full_audio_without_silent_tail(tmp_path, enabled):
+    from countin import take_mix, take_playback as cue
+    from countin.session import Track, Settings
+    from countin.core import render, tone
+
+    if tone.native is None:
+        pytest.skip("native mixer")
+    x = np.zeros((44100*5, 2), "f")
+    x[100:200] = .4
+    music, parts = render.studio_convert(x, {}, 44100, 48000, None)
+    t = Track(tmp_path / "count.wav", duration=5., bpm=120., t0=0.)
+    s = Settings("even", 1, "4/4", None, 0., count_enabled=enabled, fill=False)
+    clock = cue.mapping(t.duration, 100, {})
+    reference, pad = cue.monitor(music[:], 48000, t, s, clock, 0., 1.)
+    clicks, intro = cue.monitor(music, 48000, t, s, clock, 0., 1.)
+    assert pad == intro and len(clicks) <= pad
+    base = render.Preroll(music, pad)
+    bus = take_mix.LiveMix(Player(), take_mix.TakeChannel(), 48000, base,
+                           {"click": (clicks, 0)}, intro=pad)
+    bus.prime(0, False)
+    rendered = np.concatenate([bus.backing(i, min(4096, len(base)-i)) for i in range(0, len(base), 4096)])
+    np.testing.assert_allclose(rendered, reference, atol=1.e-6)
+
+
+@pytest.mark.parametrize("sr,rate,workers", [(44100, 48000, 1), (96000, 44100, 3), (44100, 44100, 2)])
+def test_studio_queue_preserves_stems_and_timing(monkeypatch, sr, rate, workers):
+    import soxr
+    from countin import preview
+    from countin.core import render, tone
+
+    if tone.native is None:
+        pytest.skip("native mixer")
+    n = sr * 4 + 311
+    x = np.random.default_rng(181).uniform(-.2, .2, (n, 2)).astype("f")
+    layers = {"bass": x*.1, "guitar": x*.3}
+    original, parts = preview.stretch_preview(x, layers, None, sr, 0., n/sr, .9, 0.,
+                                               urgent=True, stream_at=0., device_rate=rate)
+    monkeypatch.setattr(render, "_dsp_budget", lambda *_: (workers, 192 << 20))
+    actual, stems = render.studio_stream(x, layers, sr, rate, 0., [(0, n, .9, round(n/.9), 0, 0)], None)
+    for before, after in [(original, actual)] + [(parts[k], stems[k]) for k in layers]:
+        target = soxr.resample(before[:], sr, rate) if sr != rate else before[:]
+        np.testing.assert_allclose(after[:], target, atol=1e-6)
+
+
+def test_studio_queue_stops_workers_on_error_or_cancel():
+    from countin.core import tone
+
+    if tone.native is None:
+        pytest.skip("native mixer")
+    n = 44100 * 5
+    pcm = np.zeros((n, 2), "f")
+    batch, sink = tone.native.Stretch.converted(2, 44100, n, 3)
+
+    def fail(*_):
+        raise ValueError("conversion failed")
+
+    regions = [(0, n, 1., n, 0, 0)]
+    with pytest.raises(ValueError, match="invalid stretch plan"):
+        sink.pump([pcm, pcm, pcm[1:]], 44100, 0., regions, 1, fail)
+    with pytest.raises(ValueError, match="conversion failed"):
+        sink.pump([pcm]*3, 44100, 0., regions, 1, fail)
+    del batch
+    assert sink.cancelled
+    sink.pump([pcm]*3, 44100, 0., regions, 1, fail)

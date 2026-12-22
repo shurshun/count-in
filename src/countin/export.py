@@ -86,7 +86,7 @@ class FileMix:
 
         def clip(x):
             if isinstance(x, rd.StreamTrack):
-                return x.batch.clip(x.lane)
+                return x.clip()
             return dsp.Clip(x)
 
         silent = all(s.levels.get(k) == -np.inf for k in PART_NAMES)
@@ -167,7 +167,7 @@ def _file_mix(t, s, mix, parts, sr, clock, start, end, span, cached, memo, check
         mix, parts = timeline.fade_tracks(mix, parts, sr, round(start * sr), t.fades)
         if clock or s.speed != 1 or s.semis:
             mix, parts = stretch_preview(mix, dict(sorted(parts.items())), clock, sr, start, end,
-                                         s.speed, s.semis, check, urgent=True, stream_at=0.)
+                                         s.speed, s.semis, check, urgent=True, stream_at=0., offline=True)
     if s.pre_roll == "trim" and not span and clock:
         cut = min(int(rd.leading_silence(mix, sr)*sr), int(edited_downbeat(t, clock)*sr))
         if cut > 0:
@@ -187,6 +187,11 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         full = cached if _covers(cached, 0, len(pcm)) else (0, _stems(job, pcm, info.sr,
             _("{name}: разделение", name=t.path.name), song=t.path, info=info, stem_keys=t.stem_keys)[0])
         st = full[1]
+    if layer := getattr(t, "fx", None):
+        pcm = layer[0]
+        if st is not None:
+            st = {**st, **layer[1]}
+        memo = None
     export_zones(t, pcm, info.sr, st, s)
     sr = info.sr
     clock = edit_clock(t, s, len(pcm) / sr) if span or t.edits else None
@@ -202,7 +207,7 @@ def save_job(job: Job, t: Track, s: Settings, cached, span=None, destination: Pa
         mix, part = mix - estimate[i:j], {**part, "guitar": part["guitar"] - estimate[i:j]}
     if rd.tone.native is not None and mix.dtype == np.float32 and mix.shape[1] in (1, 2):
         job.report(_("{name}: запись", name=t.path.name))
-        if part is None and _covers(cached, i, j) and cached[0] == 0 and (s.speed != 1 or s.semis):
+        if layer is None and part is None and _covers(cached, i, j) and cached[0] == 0 and (s.speed != 1 or s.semis):
             part = {k:v[i:j] for k,v in cached[1].items()}
         r = _file_mix(t, s, mix, part or {}, sr, clock, start, end, span, cached, memo,
                       getattr(job, "check_cancel", None))

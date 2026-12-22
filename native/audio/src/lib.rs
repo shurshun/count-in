@@ -369,7 +369,7 @@ impl WetBuffer {
 }
 #[pymodule]
 fn _countin_dsp(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("API_VERSION", 4)?;
+    m.add("API_VERSION", 6)?;
     m.add_class::<stretch::Stretch>()?;
     m.add_class::<scene::Clip>()?;
     m.add_class::<scene::MixPlan>()?;
