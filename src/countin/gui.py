@@ -841,9 +841,12 @@ class Segmented(QWidget):
 class MetronomeVoice(Segmented):
     """Keep less common voices accessible and preserve them in saved songs."""
 
+    QUICK = ("hihat", "stick", "cowbell")
+
     def __init__(self):
-        super().__init__([(_(rd.VOICES[key]), key) for key in ("hihat", "stick", "ping")],
+        super().__init__([(_(rd.VOICES[key]), key) for key in self.QUICK],
                          METRONOME_VOICE_DEFAULT, stretch=True, rounded=True)
+        self.changed.connect(self.set_value)
         self.setToolTip(_("Все звуки доступны по правому щелчку"))
         for button in self.group.buttons():
             button.setToolTip(self.toolTip())
@@ -854,7 +857,7 @@ class MetronomeVoice(Segmented):
         if voice not in rd.VOICES:
             voice = METRONOME_VOICE_DEFAULT
         # Always keep the two common sounds. Show a restored alternative in the third slot.
-        third = "ping" if voice in self.values[:2] else voice
+        third = self.QUICK[2] if voice in self.QUICK[:2] else voice
         self.values[2] = third
         self.group.button(2).setText(_(rd.VOICES[third]))
         super().set_value(voice)
@@ -6883,6 +6886,9 @@ class Window(QMainWindow):
 
     def _refresh(self, *_args):
         self._song_changed()
+        self._refresh_waveform()
+
+    def _refresh_waveform(self):
         t = self.current
         if not t or not t.analysis:
             return

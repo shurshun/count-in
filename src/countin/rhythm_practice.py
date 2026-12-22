@@ -51,6 +51,7 @@ def edit(w):
         if w.gap and not w.click_all.isChecked():
             w.click_all.setChecked(True)
         else:
+            w._refresh_waveform()
             w._swap_clicks()
     w.gap_b.setChecked(bool(w.gap))
     dialog.deleteLater()

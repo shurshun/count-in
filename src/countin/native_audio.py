@@ -217,7 +217,10 @@ class Control:
         p, c = self.player, self.cap
         if p is not None:
             bus = p.src[1].get("studio", (None,))[0]
+            # Live click edits replace the immutable bus without seeking the transport.
+            clicks = p.src[1].get("click", (None,))[0]
             key = (p._transport_revision, settings(p), p.volume, p.loop, id(p.loop_intro), p.single_lap,
+                   clicks if isinstance(clicks, render.ClickBus) else None,
                    id(p.periodic), id(p.ticks), mix_key(bus), getattr(p, "voice", None))
         else:
             key = (c.volume, c.wet, c.monitor, c.repeat, c.send_gain, c.with_mix, c.take_gain, id(c.input),
