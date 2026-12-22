@@ -877,6 +877,75 @@ def transport_window(wave_window):
     return w
 
 
+def test_live_metronome_voice_and_gap_follow_waveform(transport_window, qt_app):
+    from PySide6.QtWidgets import QCheckBox, QPushButton, QSpinBox
+    from countin import smoke
+
+    w = transport_window
+    w.pcm.fill(0)
+    w.fill.setChecked(False)
+    w.count_enabled.setChecked(False)
+    w.click_all.setChecked(True)
+    _press(w.click_voice.group.button(1))
+    w.wave.show_range(0., 6.)
+
+    def settle():
+        for _ in range(300):
+            QTest.qWait(10)
+            if w.play_start is not None and not (w.click_job or w.preview_task or w.want_play):
+                QTest.qWait(35)  # Let the native control timer publish the new mix.
+                return
+        pytest.fail(w.status.text())
+
+    def apply_gap():
+        dialog = qt_app.activeModalWidget()
+        dialog.findChildren(QCheckBox)[0].click()
+        for spin in dialog.findChildren(QSpinBox):
+            spin.setValue(1)
+        dialog.findChild(QPushButton, "go").click()
+
+    def marker_at(seconds):
+        grid = w.wave._grid[1].toImage()
+        dpr = grid.devicePixelRatio()
+        return grid.pixelColor(round(w.wave.x_of(seconds) * dpr), round(32 * dpr)).alpha()
+
+    with smoke.test_output() as output:
+        _press(w.play_b)
+        settle()
+        stream = output.current
+
+        def through(seconds):
+            start = w.player.pos
+            n = (round(seconds * w.sr) - start + stream.blocksize - 1) // stream.blocksize
+            data = np.concatenate([stream.read() for _ in range(n)])[:, 0]
+            assert output.current is stream and w.player.pos == start + len(data)
+            return data
+
+        assert np.any(through(.25)) and marker_at(2.5) == 255
+        pos = w.player.pos
+        _press(w.click_voice.group.button(0))
+        _press(w.click_voice.group.button(2))
+        settle()
+        assert w.player.pos == pos
+        hit = gui.rd.voice_samples("cowbell", w.sr)[1]
+        offset = w.sr // 2 - pos
+        actual = through(.9)[offset:offset + len(hit)]
+        assert np.corrcoef(actual, hit)[0, 1] > .999
+
+        for enabled in (True, False):
+            pos = w.player.pos
+            QTimer.singleShot(10, apply_gap)
+            _press(w.gap_b)
+            settle()
+            assert w.player.pos == pos and bool(w.gap) == enabled
+            assert w.wave.clicks == w.ready_preview.sound[2]
+            assert marker_at(4.5) == 255
+            assert (marker_at(2.5) < 255) == enabled
+            audio = through(2.8 if enabled else 3.8)
+            assert bool(np.any(audio[-int(.4 * w.sr):])) != enabled
+        _press(w.play_b)
+
+
 def test_tempo_warning_jumps_to_count_and_grid_without_seeking_active_audio(transport_window, qt_app):
     from countin import smoke
     w = transport_window
@@ -1475,7 +1544,7 @@ def test_click_switches_and_resets_are_independent(wave_window):
     assert not _button(w, "Вернуть отсчёт по умолчанию").isEnabled()
     _press(w.click_all)
     _press(w.click_voice.group.button(2))
-    assert w.settings().click_voice == "ping"
+    assert w.settings().click_voice == "cowbell"
     _press(_button(w, "Сбросить метроном"))
     assert w.click_db.value() == 0 and w.fill_db.value() == -8 and w.volume.value() == -9
     assert not w.count_enabled.isChecked()
@@ -1886,13 +1955,22 @@ def test_switches_keep_controls_and_wave_in_place(wave_window):
 
 
 @pytest.mark.parametrize("voice", ["beep", "cowbell", "hihat", "stick", "ping"])
-def test_metronome_voice_restore(wave_window, voice):
+def test_metronome_voice_restore(wave_window, voice, tmp_path, monkeypatch):
     w = wave_window
+    monkeypatch.setattr(songs, "folder", lambda: tmp_path / "songs")
+    w.current.key = "voice"
     w.click_all.setChecked(True)
     w.click_voice.set_value(voice)
+    w._save_song()
+    assert songs.load(w.current.key)["click_voice"] == voice
+    w.click_voice.set_value("hihat")
+    w._restore_song(w.current)
     assert w.settings().click_voice == voice
     w.click_voice.group.button(0).click()
     assert w.settings().click_voice == "hihat"
+    assert w.click_voice.values == ["hihat", "stick", "cowbell"]
+    w.click_voice.group.button(2).click()
+    assert w.settings().click_voice == "cowbell"
 
 def test_practice_chords_colours_and_low_notes():
     from countin.core import practice
