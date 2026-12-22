@@ -4532,8 +4532,8 @@ class Window(QMainWindow):
             # Qt clamps the first resize to the previous layout's minimum, including the footer.
             self.wave.setMinimumHeight(46 if short else 90)
             self.wave.overview.setFixedHeight(29 if short else 46)
-            self.editor_split.widget(0).layout().setSpacing(4 if short else 6)
-            self.editor_split.parentWidget().layout().setSpacing(4 if short else 8)
+            self.editor_split.widget(0).layout().setSpacing(2 if short else 6)
+            self.editor_split.parentWidget().layout().setSpacing(2 if short else 8)
             self._compact_studio()
             self._place_mixer()
             self.console.setMaximumHeight(372 if short else max(510, int(event.size().height() * .60)))
