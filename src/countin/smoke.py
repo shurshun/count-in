@@ -62,9 +62,31 @@ def run(app):
         w = Window()
         try:
             exercise(app, w, Path(directory))
+            _local_panels(app, w)
         finally:
             w.close()
     return 0
+
+
+def _local_panels(app, w):
+    from PySide6.QtCore import QTimer
+    from . import fx_rack, midi_out, remote
+    w._set_mode("play")
+    visited = []
+    def dismiss():
+        modal = app.activeModalWidget()
+        if modal:
+            visited.append(modal.windowTitle())
+            modal.reject()
+
+    for trigger in (w.gap_b.click, lambda: midi_out.edit(w), lambda: fx_rack.edit(w), w.live_button.click):
+        QTimer.singleShot(70, w, dismiss)
+        trigger()
+        app.processEvents()
+    if len(visited) != 4:
+        raise RuntimeError(f"Unavailable practice panels: {visited}")
+    remote.open_panel(w)
+    w.remote_panel.close()
 
 
 @contextmanager

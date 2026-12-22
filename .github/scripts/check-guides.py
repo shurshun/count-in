@@ -23,3 +23,8 @@ for name in ("guide", "ru/guide"):
         if url.fragment:
             assert f'id="{url.fragment}"' in target.read_text(encoding="utf-8"), (name, link)
 assert sections[0] == sections[1], "English and Russian guide sections differ"
+
+for lang in ("", "-en"):
+    for mode in ("", "-promo", "-guitar", "-vocals"):
+        image = docs / "screenshots" / f"main-light{mode}{lang}.png"
+        assert b"countin-footer\x00version-free" in image.read_bytes(), f"Regenerate {image.name} with docs/screenshots.py"

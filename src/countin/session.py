@@ -51,6 +51,7 @@ class Track:
     legacy_guitar_import: bool = False  # older song files did not record marker ownership
     fades: tuple[timeline.Fade, ...] = ()
     hide_cuts: bool = False
+    fx: tuple | None = field(default=None, repr=False, kw_only=True)
 
     @property
     def fade_key(self):
@@ -105,6 +106,7 @@ class Settings:
     train_limit: int = 100
     click_bus_db: float = 0.
     click_pan: int = 0
+    gap: tuple | None = None
 
     @property
     def needs_stems(self):

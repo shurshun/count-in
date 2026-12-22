@@ -27,7 +27,29 @@ class Cancelled(Exception):
 # --- the child process ---
 
 def _serve(requests, replies):
+    import os
+    import sys
     from . import stems
+
+    # This is the dedicated child, never the player or the GUI process.
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel.SetPriorityClass(ctypes.c_void_p(kernel.GetCurrentProcess()), 0x4000)  # BELOW_NORMAL
+        elif hasattr(os, "nice"):
+            os.nice(8 if sys.platform == "darwin" else 4)
+    except (AttributeError, OSError):
+        pass
+
+    if sys.platform == "darwin":
+        # Core ML runs the network. Keep the surrounding CPU transforms from
+        # occupying every core while the parent is recording at small buffers.
+        import torch
+        threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+        if torch.get_num_threads() > threads:
+            torch.set_num_threads(threads)
 
     waiting: list[tuple] = []  # requests read while a job ran, urgent ones first
     cancelled: set[int] = set()

@@ -157,8 +157,10 @@ class StemWave(QWidget):
     def follow(self, fraction):
         x = round(self.width() * fraction)
         if x != self.x:
-            self.x = x
-            self.update()
+            old, self.x = self.x, x
+            if self.isVisible():
+                self.update(old, 0, 2, self.height())
+                self.update(x, 0, 2, self.height())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

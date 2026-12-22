@@ -543,11 +543,17 @@ def sound_metrics(w, owner):
 
 
 def menu(w, file, play):
+    from . import projects
     file.addAction(_("Сет-листы"), lambda: setlists(w))
+    file.addAction(_("Импорт проекта…"), lambda: projects.import_project(w))
     from .controls import Controls, mini
     w.controls = Controls(w)
+    from . import midi_out, fx_rack
+    w.midi_out = midi_out.Output(w)
     tools = w.menuBar().addMenu(_("Репетиция"))
+    from . import remote
     tools.addAction(_("Мини-плеер"), lambda: mini(w))
+    tools.addAction(_("Пульт телефона"), lambda: remote.open_panel(w))
     tools.addAction(_("История занятий"), lambda: journal(w))
     tools.addAction(_("Гитара в миксе"), lambda: invoke(lambda window: window._pedal_eq()))
     tools.addAction(_("Клавиши и MIDI-педаль"), w.controls.edit)
@@ -562,7 +568,10 @@ def menu(w, file, play):
     def record(window):
         window._set_mode("record")
 
-    for title, action in [(_("Настроить тренажёр…"), trainer),
+    for title, action in [(_("Версии песни"), projects.versions),
+                          (_("MIDI-выход и сцены"), midi_out.edit),
+                          ("FX · VST3 / AU", fx_rack.edit),
+                          (_("Настроить тренажёр…"), trainer),
                           (_("Сценарий репетиции…"), routine),
                           (_("Эквалайзер дорожек…"), equalizer),
                           (_("Варианты микса…"), mixes),

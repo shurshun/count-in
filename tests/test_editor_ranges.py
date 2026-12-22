@@ -233,17 +233,49 @@ def test_desktop_timings(request, tmp_path, monkeypatch):
     beats = np.arange(0., 12., .5)
     analysis = analyze.Analysis(beats, beats[::4], 120., 0., 1., 1., 1., 4)
     songs.save_analysis(songs.key(source), sr, len(pcm), analysis, (9, False, 1.))
-    values = {"Cached open": [], "Play to signal": [], "MP3 export": []}
+    from countin.core import render
+    values = {"Cached open": [], "Reopen active source": [], "Play to signal": [],
+              "MP3 export": [], "FLAC export": [], "WAV export": [], "4K waveform": []}
+    from countin.waveform import Wave
+    wave = Wave()
+    wave.resize(3840, 864)
+    wave.set_env(np.linspace(.05, 1, 12000, dtype="f"), 12.)
+    if render.tone.native is not None:
+        values["Record backing 90% to 48 kHz"] = []
     for i in range(3):
+        recent = {}
         start = perf_counter()
-        track, audio, rate, _ = gui.analyze_job(Job(None), Track(source))
+        track, audio, rate, _ = gui.analyze_job(Job(None), Track(source), recent=recent)
         values["Cached open"].append(perf_counter() - start)
         assert not track.error and rate == sr and len(audio) == len(pcm)
-        dest = tmp_path / f"render{i}.mp3"
         start = perf_counter()
-        export.save_job(Job(None), track, settings(count_enabled=False), None, destination=dest)
-        values["MP3 export"].append(perf_counter() - start)
-        assert dest.stat().st_size and io.probe(dest).duration > 11.9
+        reopened, same, _, _ = gui.analyze_job(Job(None), Track(source), recent=recent)
+        values["Reopen active source"].append(perf_counter() - start)
+        assert not reopened.error and same is audio
+        wave.v0, wave.v1 = i / 10, 12.
+        start = perf_counter()
+        pixmap = wave._wave_pixmap()
+        values["4K waveform"].append(perf_counter() - start)
+        assert not pixmap.isNull()
+        if render.tone.native is not None:
+            parts = {"guitar": audio*.5}
+            start = perf_counter()
+            regions = [(0, len(audio), .9, round(len(audio)/.9), 0, 0)]
+            base, converted = render.studio_stream(audio, parts, sr, 48000, 0., regions, None)
+            values["Record backing 90% to 48 kHz"].append(perf_counter()-start)
+            assert len(base) == len(converted["guitar"]) == 640000
+            assert np.isfinite(base[-1024:]).all()
+            start = perf_counter()
+            switched, _ = preview.stretch_preview(audio, parts, None, sr, 0, 12, .95, 0.,
+                                                  urgent=True, stream_at=1.)
+            values.setdefault("Switch to 95%", []).append(perf_counter() - start)
+            assert np.isfinite(switched[-1024:]).all()
+        for fmt in ("mp3", "flac", "wav"):
+            dest = tmp_path / f"render{i}.{fmt}"
+            start = perf_counter()
+            export.save_job(Job(None), track, settings(count_enabled=False, fmt=fmt), None, destination=dest)
+            values[fmt.upper() + " export"].append(perf_counter() - start)
+            assert dest.stat().st_size and io.probe(dest).duration > 11.9
         window = gui.Window()
         try:
             values["Play to signal"].append(smoke.exercise(app, window, tmp_path / str(i)))
@@ -252,3 +284,76 @@ def test_desktop_timings(request, tmp_path, monkeypatch):
             window.deleteLater()
     report = {name: round(1000 * median(times), 1) for name, times in values.items()}
     Path(filename).write_text(json.dumps(report), encoding="utf-8")
+
+
+@pytest.mark.parametrize("height", [1, 50, 131])
+@pytest.mark.parametrize("solid", [True, False])
+def test_waveform_pixels_match_numpy(height, solid):
+    from countin.core import tone
+
+    if tone.native is None:
+        pytest.skip("native waveform")
+    half = np.array([0., .49, .5, 1., 1.51, 6., 88.], "f")
+    rgba = np.arange(1, 2 if solid else len(half)+1, dtype=np.uint32)
+    rows = np.abs(np.arange(height) + .5 - height/2)[:, None]
+    actual = tone.native.wave_pixels(half, rgba, height)
+    np.testing.assert_array_equal(actual, np.where(rows <= half[None, :], rgba, 0))
+    with pytest.raises(ValueError):
+        tone.native.wave_pixels(half, np.zeros(2, np.uint32), height)
+
+
+@pytest.mark.parametrize("channels,bits", [(1, 16), (2, 24)])
+def test_parallel_open_matches_ffmpeg_and_recovers_from_failed_seek(tmp_path, monkeypatch, channels, bits):
+    rate = 16000
+    path = tmp_path / "длинная песня.flac"
+    pcm = np.random.default_rng(182).uniform(-.8, .8, (rate * 25 + 37, channels)).astype("f")
+    sf.write(path, pcm, rate, subtype=f"PCM_{bits}")
+    expected, info = io.decode(path, stereo_mix=True)
+    pages = io._flac_pages(path, info, 3, None)
+    assert pages is not None and not pages.flags.writeable
+    np.testing.assert_array_equal(pages, expected)
+
+    def broken_seek(*args):
+        raise RuntimeError("bad seek table")
+
+    monkeypatch.setattr(sf.SoundFile, "seek", broken_seek)
+    assert io._flac_pages(path, info, 3, None) is None
+    fallback, _ = io.decode(path, stereo_mix=True, workers=3)
+    np.testing.assert_array_equal(fallback, expected)
+
+
+def test_parallel_open_respects_cancel(tmp_path):
+    from countin.jobs import Cancelled
+
+    path = tmp_path / "cancel.flac"
+    sf.write(path, np.ones(8000 * 20) * .1, 8000)
+
+    def cancel():
+        raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        io._flac_pages(path, io.probe(path), 2, cancel)
+
+
+def test_recent_source_invalidates_replaced_file_and_never_shares_tags(tmp_path):
+    from countin.export import source_revision
+
+    path = tmp_path / "edited.wav"
+    recent = {}
+
+    def read():
+        return gui._source_audio(Job(None), path, source_revision(path), None, recent)
+
+    sf.write(path, np.ones(44100)*.1, 44100)
+    key, keys, pcm, info, env, _, energy = read()
+    assert not any(x.flags.writeable for x in (pcm, env, energy))
+    info.tags["title"] = "unsaved"
+    keys.clear()
+    _, restored, again, metadata, *_ = read()
+    assert again is pcm and restored and "title" not in metadata.tags
+    other = tmp_path / "replacement.wav"
+    sf.write(other, np.ones(44100)*.2, 44100)
+    other.replace(path)
+    new_key, _, updated, *_ = read()
+    assert key != new_key and len(recent) == 1
+    assert updated[0, 0] == pytest.approx(.2, abs=1e-4)

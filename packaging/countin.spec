@@ -27,6 +27,7 @@ datas += [(str(icons / v / "png"), f"assets/icons/{v}/png") for v in ("light", "
 
 # MIT requires the license text to travel with every copy.
 datas.append((str(root / "LICENSE"), "."))
+datas.append((str(root / "packaging" / "fx_worker.py"), "."))
 datas.append((str(dsp / "LICENSE-DSP.txt"), "."))
 
 # Package metadata carries the version the update check compares against.

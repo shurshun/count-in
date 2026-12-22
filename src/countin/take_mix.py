@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .core.stems import balanced
-from .core import tone
+from .core import render, tone
 from .player import Player, stereo_peak
 
 
@@ -49,7 +49,7 @@ class LiveMix:
         self.scene = None
         self.pulse = self.stems.pop("pulse", (None, 0))[0]
         self.click = self.stems.pop("click", (None, 0))[0]
-        self.base = base if self.click is None else base-self.click
+        self.base = base if self.click is None or isinstance(base, render.Preroll) else base-self.click
         self.intro, self.repeat_count = intro, repeat_count
         self.cursor = 0
         self.with_mix = True
@@ -116,7 +116,8 @@ class LiveMix:
         if self.click is not None:
             gain = r._click_gain(solo, result.shape[1])
             if gain is not None:
-                result += self.click[start:start+count]*gain
+                block = self.click[start:start+count]
+                result[:len(block)] += block*gain
         self.cursor = start+count
         return result
 

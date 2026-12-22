@@ -112,6 +112,8 @@ def run(song: Path, lang: str, tmp: Path) -> None:
                         "-metadata", f"title={title}", str(imports / f"{mix}.mp3")], check=True)
 
     w = gui.Window()
+    # Guide images are shared between channels. Never advertise the machine's build.
+    w.version_l.hide()
     w.models_warm = True
     w._start_separation = lambda *_args, **_kwargs: None
     w._auto_zones = lambda: None
@@ -140,7 +142,9 @@ def run(song: Path, lang: str, tmp: Path) -> None:
             step["n"] = 1
         elif step["n"] == 1:
             step["n"] = 2  # processEvents below runs this timer again; the main shot must not be retaken
+            assert not w.version_l.isVisible()
             shot = w.grab().toImage()
+            shot.setText("countin-footer", "version-free")
             shot.save(str(OUT / f"main-light{sfx}.png"))
             social(shot, app.font(), lang)
             w.reveal_b.hide()
@@ -152,7 +156,10 @@ def run(song: Path, lang: str, tmp: Path) -> None:
                 w._set_speed(speed)
                 w.zone_timer.stop()
                 app.processEvents()
-                w.grab().save(str(OUT / f"main-light-{name}{sfx}.png"))
+                image = w.grab().toImage()
+                assert not w.version_l.isVisible()
+                image.setText("countin-footer", "version-free")
+                image.save(str(OUT / f"main-light-{name}{sfx}.png"))
             widgets = (w.lane, w.style_seg, w.click_voice, w.fill, w.guitar, w.speed_spin, w.vocals, w.import_gp_b)
             centers = [widget.mapTo(w, widget.rect().center()) for widget in widgets]
             centers[0] = w.lane.mapTo(w, w.lane._badge(0)[0].center().toPoint())

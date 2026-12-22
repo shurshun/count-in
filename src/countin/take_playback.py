@@ -37,10 +37,16 @@ def monitor(music, sr, track, settings, clock, start, gain):
     points = [(c, round((c.time-entry)*sr)) for c in clicks if c.time < entry+len(music)/sr]
     # Use the same padded origin as preview_mix and file render. Round each click separately.
     intro = max(0, -math.floor(min(((c.time-entry)*sr for c, _ in points), default=0)))
-    if intro:
+    hits = render.ClickBus(points, sr) if points and gain is not None else None
+    if isinstance(music, render.StreamTrack):
+        # A two-bar count-in must not allocate a song-length silent tail.
+        end = max((at+len(hit)+intro for lane, _, _tail in hits.lanes for at, hit in lane),
+                  default=0) if hits else 0
+        music = np.zeros((min(end, intro+len(music)), music.shape[1]), np.float32)
+    elif intro:
         music = np.pad(music, ((intro, 0), (0, 0)))
-    if points and gain is not None:
-        render.ClickBus(points, sr).mix(music, -intro, gain)
+    if hits:
+        hits.mix(music, -intro, gain)
     return music, intro
 
 
@@ -50,7 +56,7 @@ def metronome(settings):
 
 def pulse(music, sr, track, settings, clock, origin):
     """Render only the audible take interval, with no preroll inside a reamp loop."""
-    out = np.zeros_like(music)
+    out = np.zeros(music.shape, np.float32)
     clicks = loop_audio.song_clicks_for(track, metronome(settings), clock)
     points = [(c, round((c.time-origin)*sr)) for c in clicks if origin <= c.time < origin+len(out)/sr]
     if points:
@@ -61,6 +67,8 @@ def pulse(music, sr, track, settings, clock, origin):
 def passes(music, intro, count, repeat):
     """Intervals of DI to save, excluding every count-in. All indices at device rate."""
     lap = len(music)
+    if count == 1:
+        return music, (intro,), lap-intro
     tail = music if repeat else music[intro:]
     starts = tuple(intro + i*len(tail) for i in range(count))
     if count > 1:

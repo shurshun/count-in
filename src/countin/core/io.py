@@ -133,12 +133,59 @@ def cover_bytes(path: Path, index: int, check_cancel) -> bytes:
                                   if line[8:10] == b": ").decode("ascii"))
 
 
-def decode(path: str | Path, *, check_cancel=None, stereo_mix=False) -> tuple[np.ndarray, AudioInfo]:
+def _flac_pages(path, info, workers, check_cancel):
+    """Decode seekable FLAC into one shared buffer, using independent readers."""
+    from concurrent.futures import ThreadPoolExecutor
+    import soundfile as sf
+
+    try:
+        source = sf.info(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # Require a known, bounded sample count before allocating from a file header.
+    if (source.format != "FLAC" or source.subtype not in ("PCM_16", "PCM_24")
+            or (source.samplerate, source.channels) != (info.sr, info.channels)
+            or not 0 < source.frames * info.channels <= (128 << 20)
+            or abs(source.frames - info.sr * info.duration) > 1):
+        return None
+    workers = min(workers, source.frames // (8 * info.sr))
+    if workers < 2:
+        return None
+    pcm = np.empty((source.frames, info.channels), np.float32)
+
+    def read(start, stop):
+        with sf.SoundFile(path) as reader:
+            if reader.seek(start) != start:
+                raise ValueError("FLAC seek failed")
+            for pos in range(start, stop, 4 * info.sr):
+                if check_cancel:
+                    check_cancel()
+                out = pcm[pos:min(stop, pos + 4 * info.sr)]
+                if len(reader.read(out=out)) != len(out):
+                    raise ValueError("Short FLAC page")
+
+    edges = [i * source.frames // workers for i in range(workers + 1)]
+    try:
+        with ThreadPoolExecutor(workers, "countin-flac") as pool:
+            for _ in pool.map(read, edges[:-1], edges[1:]):
+                pass
+    except (OSError, RuntimeError, ValueError):
+        # A missing or broken seek table must still allow sequential decoding.
+        return None
+    pcm.flags.writeable = False
+    return pcm
+
+
+def decode(path: str | Path, *, check_cancel=None, stereo_mix=False, workers=1) -> tuple[np.ndarray, AudioInfo]:
     """Float32 PCM [n, channels] at the native rate.
 
     Clicks get placed on beats found in this same decoded stream, so the source's encoder delay never moves them.
     """
     info = probe(path, check_cancel=check_cancel)
+    if stereo_mix and workers > 1 and info.codec == "flac" and info.channels in (1, 2):
+        pcm = _flac_pages(path, info, workers, check_cancel)
+        if pcm is not None:
+            return pcm, info
     if stereo_mix and info.channels > 2:
         # Use the input channel layout for the downmix, including centre and surrounds.
         info.source_channels, info.channels = info.channels, 2
@@ -185,6 +232,7 @@ def export_rate(fmt, sr, requested):
 
 
 def _pipe_audio(args, blocks):
+    from concurrent.futures import ThreadPoolExecutor
     from tempfile import TemporaryFile
 
     # stderr must drain even if the encoder exits early or reports many warnings.
@@ -192,9 +240,17 @@ def _pipe_audio(args, blocks):
                                                   stderr=err, creationflags=_NO_WINDOW) as process:
         broken = False
         try:
-            with process.stdin as stream:
+            # FileMix yields independent buffers. Allow exactly one in flight while
+            # the next block is mixed, including when LAME applies back pressure.
+            with process.stdin as stream, ThreadPoolExecutor(1, "countin-encode") as writer:
+                pending = None
                 for block in blocks:
-                    stream.write(memoryview(np.ascontiguousarray(block, dtype="<f4")).cast("B"))
+                    if pending is not None:
+                        pending.result()
+                    data = memoryview(np.ascontiguousarray(block, dtype="<f4")).cast("B")
+                    pending = writer.submit(stream.write, data)
+                if pending is not None:
+                    pending.result()
         except BrokenPipeError:
             broken = True
         except BaseException:

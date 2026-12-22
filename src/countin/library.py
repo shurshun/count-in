@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
-from . import studio
+from . import studio, projects
 from .core import cloud, io, songs, stemcache
 from .export import source_revision
 from .i18n import _
@@ -176,6 +176,9 @@ def paint_cover(painter, rect, icon):
 
 class SongCard(QStyledItemDelegate):
     """Keep labels aligned even when a song has no cover or a very long title."""
+
+    def sizeHint(self, option, index):
+        return self.parent().gridSize()
 
     def paint(self, painter, option, index):
         painter.save()
@@ -428,7 +431,7 @@ def add_card(grid, p, data, icons, item=None):
     else:
         item.setIcon(icons[p])
         item.setText(text)
-    item.setSizeHint(grid.gridSize())
+
     state = data.get("availability")
     caption = {"local": _("На диске"), "cloud": _("В облаке"), "missing": _("Нужно разделить"),
                "pending": _("В очереди"), "unknown": _("Нет на диске"), "error": _("Ошибка проверки")}.get(state)
@@ -523,6 +526,9 @@ class LibraryDialog(QDialog):
         self.sort.setAccessibleName(_("Сортировка"))
         head = studio.row(layout, QLabel(self.windowTitle(), objectName="headline"), self.search, self.sort)
         head.setStretch(1, 1)
+        self.query = {}
+        self.filter_b = QPushButton(_("Фильтры"), checkable=True, clicked=lambda: projects.filters(self))
+        head.addWidget(self.filter_b)
         self.modes = QButtonGroup(self)
         tabs = QHBoxLayout()
         tabs.setSpacing(5)
@@ -538,7 +544,11 @@ class LibraryDialog(QDialog):
         self.cover_size = QSlider(Qt.Horizontal, minimum=64, maximum=200, accessibleName=_("Размер обложек"))
         self.cover_size.setFixedWidth(126)
         self.cover_size.setValue(QSettings().value("library/coverSize", 106, type=int))
-        self.cover_size.valueChanged.connect(self.resize_cards)
+        # Coalesce slider drag events. Keyboard changes and release stay immediate.
+        self.cover_timer = QTimer(self, singleShot=True, interval=16)
+        self.cover_timer.timeout.connect(self._apply_cover_size)
+        self.cover_size.valueChanged.connect(self._queue_cover_size)
+        self.cover_size.sliderReleased.connect(self._apply_cover_size)
         self.resize_cards(self.cover_size.value())
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self.card_menu)
@@ -602,16 +612,29 @@ class LibraryDialog(QDialog):
         if index.start(foreground=True) and index.files:
             self.updated(None)
 
+    def _queue_cover_size(self, _size):
+        if self.cover_size.isSliderDown():
+            if not self.cover_timer.isActive():
+                self.cover_timer.start()
+        else:
+            self._apply_cover_size()
+
+    def _apply_cover_size(self):
+        self.cover_timer.stop()
+        size = self.cover_size.value()
+        if self.grid.gridSize().width() != size + 93:
+            self.resize_cards(size)
+        if not self.cover_size.isSliderDown():
+            QSettings().setValue("library/coverSize", size)
+
     def resize_cards(self, size):
         dimensions = QSize(size+93, size+85)
         self.grid.setGridSize(dimensions)
-        for row in range(self.grid.count()):
-            self.grid.item(row).setSizeHint(dimensions)
+        # One layout pass for the whole grid, even for thousands of songs.
         self.grid.doItemsLayout()
         if self.grid.currentItem():
             self.grid.scrollToItem(self.grid.currentItem())
-        if self.sender() is self.cover_size:
-            QSettings().setValue("library/coverSize", size)
+
 
     def open_card(self, item):
         path = item.data(Qt.UserRole)
@@ -627,6 +650,7 @@ class LibraryDialog(QDialog):
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
         remove = menu.addAction(_("Убрать из библиотеки"))
+        menu.addAction(_("Организация песен"), lambda: projects.organize(self, paths))
         remove.setEnabled(not self.owner.library_index.batch)
         remove.triggered.connect(lambda: self.remove_selected(paths))
         menu.popup(self.grid.viewport().mapToGlobal(pos))
@@ -765,7 +789,10 @@ class LibraryDialog(QDialog):
             if (group == 1 and not data.get("star") or group in (2, 3) and group != data.get("status")
                     or group == 4 and p not in self.recent or group == 5 and p not in self.imported):
                 continue
-            if needle not in " ".join(str(data.get(k, "")) for k in ("title", "artist", "album", "bpm", "key")).casefold():
+            if self.query and not projects.matches(data, self.query):
+                continue
+            if needle not in " ".join(str(data.get(k, "")) for k in (
+                    "title", "artist", "album", "bpm", "key", "tags", "folder", "note", "tuning", "bar_notes")).casefold():
                 continue
             entries[p] = data
         mode = self.sort.currentIndex()
