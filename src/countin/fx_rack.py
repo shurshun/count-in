@@ -71,7 +71,7 @@ def render(job, t, pcm, sr, stems, banks, selected):
 def edit(w):
     from PySide6.QtWidgets import (QComboBox, QPushButton, QListWidget, QInputDialog, QLabel,
                                    QMessageBox, QListWidgetItem)
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import Qt, QTimer
     from .studio import panel, row, buttons
     t = w.current
     if not t or not t.key or w.job or (w.take_panel and w.take_panel.busy()):
@@ -165,7 +165,8 @@ def edit(w):
 
     if buttons(d, layout, _("Применить эффекты")):
         w._stop()
-        w._run(render, t, w.pcm, w.sr, stems, banks, bank.currentText(), on_done=ready)
+        w._run(render, t, w.pcm, w.sr, stems, banks, bank.currentText(),
+               on_done=lambda result: QTimer.singleShot(0, w, lambda: ready(result)))
     elif d.result() == 2:
         apply(None)
     d.deleteLater()

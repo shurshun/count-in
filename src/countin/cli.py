@@ -91,6 +91,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--bpm must be positive")
     if len(args.songs) > 1 and not args.dry_run:
         sys.exit("several files need --dry-run")
+    if sys.platform == "darwin" and any(v is not None and v < 0 for v in (args.guitar_db, args.vocals_db)):
+        # Keep the CLI's CPU overlap-add serial alongside the Core ML runtime.
+        # Set this before analysis initializes PyTorch's intra-op pool.
+        import torch
+        torch.set_num_threads(1)
     ensure_assets()
 
     rows = []

@@ -2136,8 +2136,9 @@ def record_panel(w, initial_mode):
         path = takes.currentItem().data(Qt.UserRole)
         bounds = tuple(wave.span)
         if op == "punch":
-            _, left, right = record_span()
+            selection, left, right = record_span()
             if (path.parent != group/f"{sr}-{left}-{right}" or passes.value() != 1
+                    or recording_speed(w, selection) != take_speed
                     or not route.input or editor.timing(path)[1] or bounds == (0, len(clip))):
                 status.setText(_("Выберите тот же фрагмент песни, один проход и границы замены в дубле."))
                 return
@@ -2156,13 +2157,17 @@ def record_panel(w, initial_mode):
                                            _("Номера PC через запятую. Будут переключены пресеты и записан Wet."))
             if not ok:
                 return
+            completed = []
             try:
                 numbers = [int(n.strip()) for n in text.split(",")]
-                job = Job(take_tools.batch, path, numbers, config, route, send_gain.value(), trim.value(), interval())
-                for saved in run_job(job, "Reamp · "+text):
-                    append_take(saved)
+                job = Job(take_tools.batch, path, numbers, config, route, send_gain.value(), trim.value(),
+                          interval(), completed)
+                run_job(job, "Reamp · "+text)
             except (ValueError, OSError, RuntimeError) as exc:
                 status.setText(str(exc))
+            finally:
+                for saved in completed.copy():
+                    append_take(saved)
             return
         files = [takes.item(i).data(Qt.UserRole) for i in range(takes.count())]
         same = [p for p in files if p != path and p.parent == path.parent and editor.timing(p) == editor.timing(path)]

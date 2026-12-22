@@ -48,9 +48,11 @@ def graph(parent):
     return chart
 
 
-def retry(w, track, position, output, remaining=15):
+def retry(w, track, position, output, token, remaining=15):
     """Resume only on the same output and only if the user hasn't moved on."""
     from PySide6.QtCore import QTimer
+    if token is not w._retry_token:
+        return
     if w.current is not track or w.play_start is not None or w.want_play or w.job or not w.isVisible():
         return
     if audio.Route.load().output != output or (w.take_panel and w.take_panel.busy()):
@@ -64,7 +66,7 @@ def retry(w, track, position, output, remaining=15):
             return
     except (RuntimeError, OSError, ValueError, audio.driver().PortAudioError):
         pass
-    QTimer.singleShot(1500, w, lambda: retry(w, track, position, output, remaining-1))
+    QTimer.singleShot(1500, w, lambda: retry(w, track, position, output, token, remaining-1))
 
 
 class Journal:

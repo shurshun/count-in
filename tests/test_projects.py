@@ -10,6 +10,8 @@ from countin.core import songs
 def test_queries():
     song = dict(bpm=131.5, key="Dm", folder="Band", tags="fast, Riff", tuning="Drop D", copies=["copy"])
     assert projects.matches(song, dict(low=130, high=132, tags="riff", tuning="drop D", folder="band", key="dm", duplicates=True))
+    assert projects.matches(song, dict(tags="riff, FAST"))
+    assert not projects.matches(song, dict(tags="riff, missing"))
     for q in (dict(high=131), dict(tags="ri"), dict(key="D"), dict(tuning="E")):
         assert not projects.matches(song, q)
 

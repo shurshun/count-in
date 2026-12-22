@@ -7978,7 +7978,8 @@ class Window(QMainWindow):
             key = audio_devices.Route.load().output
             if key:
                 t = self.current
-                QTimer.singleShot(1500, self, lambda: reliability.retry(self, t, pos, key))
+                token = self._retry_token
+                QTimer.singleShot(1500, self, lambda: reliability.retry(self, t, pos, key, token))
             self.status.setText(_("Аудиопоток остановлен. Проверьте интерфейс."), error=True)
             return
         if self.isMinimized():
@@ -8051,6 +8052,7 @@ class Window(QMainWindow):
             self._nav_changed()
 
     def _stop(self):
+        self._retry_token = object()
         if self.take_panel is not None:
             self.take_panel.cancel_prepare()
             if self.take_panel.busy():

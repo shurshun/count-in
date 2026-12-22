@@ -20,7 +20,11 @@ def matches(data, query):
     for key in ("folder", "tuning", "key", "tags"):
         needle = query.get(key, "").strip().casefold()
         actual = str(data.get(key, "")).casefold()
-        if needle and (needle not in {s.strip() for s in actual.split(",")} if key == "tags" else needle != actual):
+        if key == "tags":
+            wanted = {s.strip() for s in needle.split(",") if s.strip()}
+            if not wanted.issubset(s.strip() for s in actual.split(",")):
+                return False
+        elif needle and needle != actual:
             return False
     if query.get("duplicates") and not data.get("copies"):
         return False
